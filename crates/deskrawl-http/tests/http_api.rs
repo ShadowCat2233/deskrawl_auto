@@ -448,10 +448,42 @@ fn allowed_assets_are_served_with_types() {
         js.header("content-type"),
         Some("text/javascript; charset=utf-8")
     );
-    assert!(js.text().contains("/api/v1/ping"));
+    assert!(js.text().contains("from \"./api.js\""));
     let css = server.send("GET", "/assets/app.css", &[]);
     assert_eq!(css.status, 200);
     assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
+    let icon = server.send("GET", "/assets/favicon.svg", &[]);
+    assert_eq!(icon.status, 200);
+    assert_eq!(icon.header("content-type"), Some("image/svg+xml"));
+}
+
+#[test]
+fn scripts_avoid_html_injection_and_eval() {
+    let server = TestServer::start();
+    for name in [
+        "app.js",
+        "api.js",
+        "dom.js",
+        "logic.js",
+        "view-inventory.js",
+        "view-rules.js",
+        "view-adapt.js",
+        "view-logs.js",
+        "view-settings.js",
+    ] {
+        let response = server.send("GET", &format!("/assets/{name}"), &[]);
+        assert_eq!(response.status, 200, "{name}");
+        let text = response.text();
+        for banned in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "eval(",
+            "new Function",
+        ] {
+            assert!(!text.contains(banned), "{name} 含有 {banned}");
+        }
+    }
 }
 
 #[test]

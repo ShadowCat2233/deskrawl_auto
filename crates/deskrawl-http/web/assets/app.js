@@ -1,43 +1,331 @@
-"use strict";
+// 页面入口：全局状态、标签页、顶部连接栏与事件订阅。
 
-(function () {
-  const tokenMeta = document.querySelector('meta[name="assistant-token"]');
-  const token = tokenMeta ? tokenMeta.getAttribute("content") : "";
-  const statusEl = document.getElementById("status");
+import * as api from "./api.js";
+import { button, el, icon, replace, toast } from "./dom.js";
+import { documentWarnings, errorSummary, gameStatusText } from "./logic.js";
+import { createInventory } from "./view-inventory.js";
+import { createRules } from "./view-rules.js";
+import { createAdapt } from "./view-adapt.js";
+import { createLogs } from "./view-logs.js";
+import { createSettings } from "./view-settings.js";
 
-  function show(state, text) {
-    if (!statusEl) {
-      return;
-    }
-    statusEl.dataset.state = state;
-    statusEl.textContent = text;
+const TABS = ["inventory", "rules", "adapt", "logs", "settings"];
+
+const store = {
+  state: null,
+  catalog: null,
+  snapshot: null,
+  snapshotError: null,
+  rules: null,
+  settings: null,
+  events: "connecting",
+};
+
+const listeners = new Set();
+
+function notify(change) {
+  for (const listener of listeners) {
+    listener(change);
   }
+}
 
-  async function checkService() {
-    if (!token) {
-      show("error", "页面缺少会话令牌，请重新打开助手页面。");
+function reportError(err, prefix = "") {
+  if (err instanceof api.ApiError) {
+    if (err.info.sessionExpired) {
       return;
     }
+    toast(prefix + errorSummary(err.info), "error");
+  } else {
+    toast(prefix + String(err), "error");
+  }
+}
+
+const ctx = {
+  store,
+  api,
+  reportError,
+  onChange(listener) {
+    listeners.add(listener);
+  },
+  async loadState() {
     try {
-      const response = await fetch("/api/v1/ping", {
-        method: "GET",
-        cache: "no-store",
-        headers: { "X-Assistant-Token": token },
-      });
-      if (!response.ok) {
-        show("error", "本机服务响应异常（HTTP " + response.status + "）。");
-        return;
-      }
-      const info = await response.json();
-      if (info.app !== "deskrawl_auto") {
-        show("error", "端口被其他程序占用。");
-        return;
-      }
-      show("ok", "本机服务运行正常（版本 " + info.version + "，进程 " + info.pid + "）。");
+      store.state = await api.get("/state");
+      notify("state");
     } catch (err) {
-      show("error", "无法连接本机服务。");
+      reportError(err);
+    }
+  },
+  async loadCatalog() {
+    try {
+      store.catalog = await api.get("/catalog");
+    } catch (err) {
+      store.catalog = null;
+      if (!(err instanceof api.ApiError && err.info.code === "not_connected")) {
+        reportError(err);
+      }
+    }
+    notify("catalog");
+  },
+  async loadSnapshot() {
+    try {
+      store.snapshot = await api.get("/game/snapshot");
+      store.snapshotError = null;
+    } catch (err) {
+      store.snapshot = null;
+      store.snapshotError = err instanceof api.ApiError ? err.info : null;
+      if (!(err instanceof api.ApiError && err.info.code === "not_connected")) {
+        reportError(err, "读取快照失败：");
+      }
+    }
+    notify("snapshot");
+  },
+  async loadRules() {
+    try {
+      store.rules = await api.get("/rules");
+      notify("rules");
+    } catch (err) {
+      reportError(err, "读取规则失败：");
+    }
+  },
+  async loadSettings() {
+    try {
+      store.settings = await api.get("/settings");
+      notify("settings");
+    } catch (err) {
+      reportError(err, "读取设置失败：");
+    }
+  },
+  connected() {
+    return store.state?.game?.status === "connected";
+  },
+  // 带忙碌状态的按钮操作：执行期间禁用按钮。
+  async run(buttonNode, action) {
+    if (buttonNode) buttonNode.disabled = true;
+    try {
+      return await action();
+    } catch (err) {
+      reportError(err);
+      return undefined;
+    } finally {
+      if (buttonNode) buttonNode.disabled = false;
+    }
+  },
+};
+
+// ---- 顶部连接栏 ----
+
+function renderGameBar() {
+  const host = document.getElementById("game-bar");
+  const state = store.state;
+  const game = state?.game ?? { status: "disconnected" };
+  const busy = state?.operation?.status === "running";
+  const pill = el(
+    "span",
+    { class: "status-pill", data: { status: game.status } },
+    icon("plug"),
+    el("span", { text: gameStatusText(game) }),
+  );
+  const parts = [pill];
+  if (game.status === "connected") {
+    parts.push(
+      button("刷新快照", (e) => ctx.run(e.currentTarget, () => api.post("/game/refresh")), {
+        iconName: "refresh",
+        disabled: busy,
+      }),
+      button("断开", (e) => ctx.run(e.currentTarget, () => api.post("/game/disconnect")), {
+        disabled: busy,
+      }),
+    );
+  } else {
+    parts.push(
+      button("连接游戏", (e) => ctx.run(e.currentTarget, () => api.post("/game/connect")), {
+        iconName: "plug",
+        kind: "primary",
+        disabled: busy || game.status === "connecting",
+      }),
+    );
+  }
+  if (store.events !== "open") {
+    parts.push(el("span", { class: "muted small", text: "事件连接中断，正在重连……" }));
+  }
+  replace(host, ...parts);
+}
+
+function renderBanners() {
+  const host = document.getElementById("banners");
+  const state = store.state;
+  const items = [];
+  for (const text of documentWarnings(state?.documents)) {
+    items.push(el("p", { class: "banner banner-warn" }, icon("warn"), el("span", { text })));
+  }
+  if (state?.game?.status === "failed" && state.game.message) {
+    items.push(
+      el("p", { class: "banner banner-error" }, icon("warn"), el("span", { text: `连接失败：${state.game.message}` })),
+    );
+  }
+  if (state?.catalog?.status === "loading") {
+    items.push(el("p", { class: "banner" }, el("span", { text: "正在加载物品目录，物品名稍后显示……" })));
+  } else if (state?.catalog?.status === "failed") {
+    items.push(
+      el(
+        "p",
+        { class: "banner banner-warn" },
+        icon("warn"),
+        el("span", { text: `物品目录加载失败，暂时只显示常量名：${state.catalog.message ?? ""}` }),
+      ),
+    );
+  }
+  if (state?.monitor?.error) {
+    items.push(
+      el("p", { class: "banner banner-warn" }, icon("warn"), el("span", { text: `自动刷新失败：${state.monitor.error}` })),
+    );
+  }
+  replace(host, ...items);
+}
+
+// ---- 标签页 ----
+
+const views = {};
+let activeTab = "inventory";
+
+function selectTab(name, focus = false) {
+  if (!TABS.includes(name)) {
+    return;
+  }
+  activeTab = name;
+  for (const tab of TABS) {
+    const tabButton = document.getElementById(`tab-${tab}`);
+    const panel = document.getElementById(`panel-${tab}`);
+    const selected = tab === name;
+    tabButton.setAttribute("aria-selected", selected ? "true" : "false");
+    tabButton.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+    if (selected && focus) {
+      tabButton.focus();
     }
   }
+  views[name]?.show?.();
+}
 
-  document.addEventListener("DOMContentLoaded", checkService);
-})();
+function setupTabs() {
+  const list = document.getElementById("tabs");
+  list.addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-tab]");
+    if (tab) {
+      selectTab(tab.dataset.tab);
+    }
+  });
+  list.addEventListener("keydown", (event) => {
+    const index = TABS.indexOf(activeTab);
+    let next = null;
+    if (event.key === "ArrowRight") next = TABS[(index + 1) % TABS.length];
+    if (event.key === "ArrowLeft") next = TABS[(index + TABS.length - 1) % TABS.length];
+    if (event.key === "Home") next = TABS[0];
+    if (event.key === "End") next = TABS[TABS.length - 1];
+    if (next) {
+      event.preventDefault();
+      selectTab(next, true);
+    }
+  });
+}
+
+// ---- 事件 ----
+
+let lastSnapshotAt = null;
+let lastGameStatus = null;
+let lastLanguage = null;
+
+function applyState(state) {
+  store.state = state;
+  const status = state.game?.status;
+  const snapshotAt = state.game?.snapshot_at ?? null;
+  const language = state.catalog?.language ?? null;
+  const catalogStatus = state.catalog?.status;
+  if (status !== lastGameStatus) {
+    lastGameStatus = status;
+    if (status === "connected") {
+      ctx.loadCatalog();
+      ctx.loadRules();
+    } else {
+      store.catalog = null;
+      store.snapshot = null;
+      notify("catalog");
+      notify("snapshot");
+    }
+  }
+  if (status === "connected" && (snapshotAt !== lastSnapshotAt || language !== lastLanguage)) {
+    ctx.loadSnapshot();
+  }
+  if (catalogStatus === "ready" && store.catalog && language !== lastLanguage) {
+    ctx.loadCatalog();
+  }
+  lastSnapshotAt = snapshotAt;
+  lastLanguage = language;
+  notify("state");
+}
+
+let lastCatalogStatus = null;
+
+function handleEvent(name, data) {
+  if (name === "state") {
+    const catalogStatus = data.catalog?.status;
+    applyState(data);
+    if (catalogStatus !== lastCatalogStatus) {
+      lastCatalogStatus = catalogStatus;
+      if (catalogStatus === "ready") {
+        ctx.loadCatalog();
+        ctx.loadSnapshot();
+      }
+    }
+  } else if (name === "operation") {
+    if (data.status === "failed") {
+      toast(`操作失败：${data.message ?? ""}`, "error");
+    } else if (data.status === "done" && data.message) {
+      toast(data.message, "ok");
+    }
+    notify("operation");
+  } else if (name === "snapshot") {
+    if (data.captured_at !== store.snapshot?.snapshot?.captured_at) {
+      ctx.loadSnapshot();
+    }
+  }
+}
+
+function showExpired() {
+  document.getElementById("expired").hidden = false;
+  document.body.classList.add("is-expired");
+}
+
+async function start() {
+  api.onSessionExpired(showExpired);
+  if (!api.hasToken()) {
+    showExpired();
+    return;
+  }
+  setupTabs();
+  views.inventory = createInventory(ctx, document.getElementById("panel-inventory"));
+  views.rules = createRules(ctx, document.getElementById("panel-rules"));
+  views.adapt = createAdapt(ctx, document.getElementById("panel-adapt"));
+  views.logs = createLogs(ctx, document.getElementById("panel-logs"));
+  views.settings = createSettings(ctx, document.getElementById("panel-settings"));
+  ctx.onChange((change) => {
+    if (change === "state" || change === "operation") {
+      renderGameBar();
+      renderBanners();
+    }
+  });
+  selectTab("inventory");
+  renderGameBar();
+  await Promise.all([ctx.loadRules(), ctx.loadSettings()]);
+  try {
+    applyState(await api.get("/state"));
+  } catch (err) {
+    reportError(err);
+  }
+  api.subscribe(handleEvent, (status) => {
+    store.events = status === "open" ? "open" : "retry";
+    renderGameBar();
+  });
+}
+
+document.addEventListener("DOMContentLoaded", start);

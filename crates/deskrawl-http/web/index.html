@@ -5,15 +5,44 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="assistant-token" content="{{ASSISTANT_TOKEN}}">
 <title>Deskrawl Auto（非官方）</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/app.css">
-<script src="/assets/app.js" defer></script>
+<script type="module" src="/assets/app.js"></script>
 </head>
 <body>
-<main class="panel">
-<h1 class="title">Deskrawl Auto <span class="badge">非官方</span></h1>
-<p class="version">版本 {{APP_VERSION}}</p>
-<p class="status" id="status" data-state="pending">正在检查本机服务……</p>
-<p class="note">本页面只在本机运行，与游戏开发者无关联。</p>
+<header class="topbar">
+  <div class="brand">
+    <img class="brand-mark" src="/assets/favicon.svg" alt="" width="28" height="28">
+    <div>
+      <h1 class="brand-name">Deskrawl Auto <span class="badge">非官方</span></h1>
+      <p class="brand-version">版本 {{APP_VERSION}} · 只读预览</p>
+    </div>
+  </div>
+  <div class="game-bar" id="game-bar" aria-live="polite"></div>
+</header>
+<nav class="tabs" role="tablist" aria-label="页面" id="tabs">
+  <button type="button" role="tab" id="tab-inventory" aria-controls="panel-inventory" data-tab="inventory">背包</button>
+  <button type="button" role="tab" id="tab-rules" aria-controls="panel-rules" data-tab="rules">规则</button>
+  <button type="button" role="tab" id="tab-adapt" aria-controls="panel-adapt" data-tab="adapt">适配</button>
+  <button type="button" role="tab" id="tab-logs" aria-controls="panel-logs" data-tab="logs">日志</button>
+  <button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" data-tab="settings">设置</button>
+</nav>
+<div class="banners" id="banners" aria-live="polite"></div>
+<main class="panels">
+  <section class="panel" role="tabpanel" id="panel-inventory" aria-labelledby="tab-inventory" tabindex="-1"></section>
+  <section class="panel" role="tabpanel" id="panel-rules" aria-labelledby="tab-rules" tabindex="-1" hidden></section>
+  <section class="panel" role="tabpanel" id="panel-adapt" aria-labelledby="tab-adapt" tabindex="-1" hidden></section>
+  <section class="panel" role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" tabindex="-1" hidden></section>
+  <section class="panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" tabindex="-1" hidden></section>
 </main>
+<footer class="footer">本工具只在本机运行，与游戏开发商无关联。当前版本只读取游戏数据，不会修改游戏。</footer>
+<div class="toast" id="toast" role="status" hidden></div>
+<div class="expired" id="expired" role="alertdialog" aria-labelledby="expired-title" hidden>
+  <div class="expired-card">
+    <h2 id="expired-title">会话已失效，请重新打开助手页面</h2>
+    <p>助手可能已经重新启动。请关闭本页面，从助手窗口重新打开。</p>
+  </div>
+</div>
+<noscript><p class="noscript">需要启用 JavaScript 才能使用本页面。</p></noscript>
 </body>
 </html>

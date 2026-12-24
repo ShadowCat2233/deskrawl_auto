@@ -29,6 +29,17 @@ jobs:
       - name: cargo build --release
         run: cargo build --release --workspace --locked
 
+  web:
+    name: 前端逻辑测试
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: node --test
+        run: node --test "crates/deskrawl-http/web-tests/*.test.mjs"
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest

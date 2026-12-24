@@ -1,0 +1,527 @@
+// 界面的纯函数：格式化、筛选、错误映射、事件流解析。不访问 DOM 与网络，
+// 由 `node --test` 直接测试（见 crates/deskrawl-http/web-tests）。
+
+export const MAX_STATS = 16;
+export const MAX_BACKOFF_MS = 30000;
+export const CAPACITY_MIN = 1;
+export const CAPACITY_MAX = 32;
+export const MONITOR_MIN = 2;
+export const MONITOR_MAX = 60;
+
+export const ACTIONS = [
+  { value: "lock", label: "锁定" },
+  { value: "move_to_storage", label: "移到仓库" },
+  { value: "move_to_inventory", label: "移到背包" },
+  { value: "mark", label: "仅标记" },
+];
+
+export const OPS = [
+  { value: "gte", label: "≥" },
+  { value: "lte", label: "≤" },
+  { value: "between", label: "区间" },
+];
+
+export const CONTAINERS = [
+  { value: "inventory", label: "背包" },
+  { value: "storage", label: "仓库" },
+];
+
+const OUTCOME_TEXT = { match: "命中", unknown: "未知", no_match: "无规则命中" };
+const VERDICT_TEXT = { match: "命中", unknown: "未知", no_match: "未命中" };
+const RESULT_MARK = { true: "✓", false: "✗", unknown: "?" };
+
+const SUBJECT_TEXT = {
+  container: "容器",
+  item: "物品数据",
+  item_type: "物品类型",
+  equip_slot: "装备部位",
+  class: "职业",
+  instance: "装备实例",
+  rarity: "品质",
+  level: "等级",
+  locked: "锁定状态",
+  ancient: "远古",
+};
+
+const FIELD_TEXT = {
+  id: "编号",
+  name: "名称",
+  enabled: "启用",
+  action: "动作",
+  filter: "筛选",
+  containers: "容器",
+  item_types: "物品类型",
+  equip_slots: "装备部位",
+  rarities: "品质",
+  classes: "职业",
+  level: "等级",
+  min: "下限",
+  max: "上限",
+  locked: "锁定状态",
+  ancient: "远古",
+  stats: "条件",
+  stat: "属性",
+  kind: "数值类型",
+  op: "运算",
+  value: "数值",
+  value2: "上限",
+  min_hits: "命中数量",
+  affix_capacity: "词条容量",
+  schema: "版本",
+  rules: "规则",
+};
+
+const CODE_TEXT = {
+  invalid_request: "请求格式无效。",
+  rule_invalid: "规则校验失败。",
+  forbidden_host: "仅限本机访问。",
+  forbidden_origin: "操作来源无效，请重新打开助手页面。",
+  invalid_token: "会话已失效，请重新打开助手页面。",
+  not_found: "资源不存在。",
+  method_not_allowed: "不支持的请求方法。",
+  busy: "当前操作尚未完成，请稍候。",
+  conflict: "文档已被修改或无法写入，请刷新后重试。",
+  not_connected: "尚未连接游戏，或还没有读取到快照。",
+  disabled: "该功能已关闭。",
+  payload_too_large: "请求过大。",
+  internal: "内部错误。",
+};
+
+export function actionText(action) {
+  const found = ACTIONS.find((a) => a.value === action);
+  return found ? found.label : String(action ?? "");
+}
+
+export function opText(op) {
+  const found = OPS.find((o) => o.value === op);
+  return found ? found.label : String(op ?? "");
+}
+
+export function outcomeText(outcome) {
+  return OUTCOME_TEXT[outcome] ?? String(outcome ?? "");
+}
+
+export function verdictText(verdict) {
+  return VERDICT_TEXT[verdict] ?? String(verdict ?? "");
+}
+
+// 词条数值按 f32 保存，显示时去掉浮点误差：最多 4 位小数，去掉末尾的 0。
+export function formatValue(value) {
+  if (value === null || value === undefined) {
+    return "数值无效";
+  }
+  if (!Number.isFinite(value)) {
+    return String(value);
+  }
+  const rounded = Math.round(value * 10000) / 10000;
+  return Object.is(rounded, -0) ? "0" : String(rounded);
+}
+
+// 枚举值 `{value, name, label?}` 的显示文本：显示名 → 常量名 → 数值。
+export function namedText(named) {
+  if (!named) {
+    return "";
+  }
+  return named.label || named.name || `#${named.value}`;
+}
+
+// 一项判定检查的说明，例如“品质 ✓”“条件 2 ✗”“命中 1/2（未知 1）”。
+export function checkText(check) {
+  const mark = RESULT_MARK[check.result] ?? "?";
+  if (check.subject === "stat") {
+    return `条件 ${check.index + 1} ${mark}`;
+  }
+  if (check.subject === "hits") {
+    const unknown = check.unknown ? `，未知 ${check.unknown}` : "";
+    return `命中 ${check.hits}/${check.min_hits}${unknown} ${mark}`;
+  }
+  return `${SUBJECT_TEXT[check.subject] ?? check.subject} ${mark}`;
+}
+
+// 一条条件的摘要，例如“力量 ≥ 10”“暴击 区间 0.05–0.2”。
+export function conditionText(stat, label) {
+  const name = label || stat.stat;
+  const kind = stat.kind ? `（${stat.kind}）` : "";
+  if (stat.op === "between") {
+    return `${name}${kind} 区间 ${formatValue(stat.value)}–${formatValue(stat.value2)}`;
+  }
+  return `${name}${kind} ${opText(stat.op)} ${formatValue(stat.value)}`;
+}
+
+// 把后端的 JSON 路径（如 `rule.stats[1].value2`）转成中文位置说明。
+export function describePath(path) {
+  if (!path || path === "$") {
+    return "整个文档";
+  }
+  const parts = [];
+  for (const segment of path.split(".")) {
+    const match = /^(.*?)(?:\[(\d+)\])?$/.exec(segment);
+    const [, key, index] = match;
+    if (key === "rule" && parts.length === 0) {
+      parts.push("规则");
+      continue;
+    }
+    if (key === "document" && parts.length === 0) {
+      parts.push("导入文档");
+      continue;
+    }
+    const text = FIELD_TEXT[key] ?? key;
+    parts.push(index === undefined ? text : `${text} ${Number(index) + 1}`);
+  }
+  return parts.join(" · ");
+}
+
+// 统一的错误对象：code、固定文案、具体原因、规则错误列表、是否会话失效。
+export function errorFromResponse(status, body) {
+  const error = body && typeof body === "object" ? body.error : null;
+  const code = error && typeof error.code === "string" ? error.code : "http_" + status;
+  const message =
+    (error && typeof error.message === "string" && error.message) ||
+    CODE_TEXT[code] ||
+    `请求失败（HTTP ${status}）。`;
+  const errors = Array.isArray(body?.errors)
+    ? body.errors.map((e) => ({
+        path: String(e.path ?? ""),
+        message: String(e.message ?? ""),
+        where: describePath(String(e.path ?? "")),
+      }))
+    : [];
+  return {
+    status,
+    code,
+    message,
+    detail: typeof body?.detail === "string" ? body.detail : "",
+    errors,
+    sessionExpired: body?.session_expired === true || code === "invalid_token",
+  };
+}
+
+// 一行可读的错误说明。
+export function errorSummary(error) {
+  if (!error) {
+    return "";
+  }
+  return error.detail ? `${error.message}${error.detail}` : error.message;
+}
+
+// 事件流重连的等待时间：1、2、4……秒，最长 30 秒。
+export function backoffDelay(attempt) {
+  const n = Math.max(0, Math.floor(attempt));
+  return Math.min(MAX_BACKOFF_MS, 1000 * 2 ** Math.min(n, 15));
+}
+
+// text/event-stream 解析器：按块喂入文本，返回完整的事件 `{event, data}`；
+// 注释行（心跳）与没有 data 的事件被忽略。
+export class SseParser {
+  constructor() {
+    this.buffer = "";
+    this.event = "";
+    this.data = [];
+  }
+
+  push(chunk) {
+    this.buffer += chunk;
+    const out = [];
+    let newline;
+    while ((newline = this.buffer.search(/\r\n|\r|\n/)) !== -1) {
+      const line = this.buffer.slice(0, newline);
+      const width = this.buffer.startsWith("\r\n", newline) ? 2 : 1;
+      // 末尾单独的 \r 可能是 \r\n 的前半，等待下一块。
+      if (width === 1 && this.buffer[newline] === "\r" && newline === this.buffer.length - 1) {
+        break;
+      }
+      this.buffer = this.buffer.slice(newline + width);
+      this.line(line, out);
+    }
+    return out;
+  }
+
+  line(line, out) {
+    if (line === "") {
+      if (this.data.length > 0) {
+        out.push({ event: this.event || "message", data: this.data.join("\n") });
+      }
+      this.event = "";
+      this.data = [];
+      return;
+    }
+    if (line.startsWith(":")) {
+      return;
+    }
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) {
+      value = value.slice(1);
+    }
+    if (field === "event") {
+      this.event = value;
+    } else if (field === "data") {
+      this.data.push(value);
+    }
+  }
+}
+
+// 格子的品质：有装备实例时用实例品质，否则用物品定义的基础品质。
+export function slotRarity(slot) {
+  return slot?.item?.instance?.rarity ?? slot?.item?.definition?.base_rarity ?? null;
+}
+
+// 品质常量名到档位（目录中按数值排序后的位置），用于配色。
+export function rarityTiers(rarities) {
+  const sorted = [...(rarities ?? [])].sort((a, b) => a.value - b.value);
+  const tiers = new Map();
+  sorted.forEach((entry, index) => tiers.set(entry.name, index));
+  return tiers;
+}
+
+export function slotName(slot) {
+  const definition = slot?.item?.definition;
+  return slot?.name || definition?.item_type?.label || definition?.item_type?.name || "未知物品";
+}
+
+export function slotLocked(slot) {
+  return Boolean(slot?.item?.instance?.locked || slot?.item?.slot_locked);
+}
+
+// 背包格子筛选。`filter`：`{outcome: "all"|"match"|"unknown", rarity: 常量名|"", text}`。
+export function filterSlots(slots, filter) {
+  const outcome = filter?.outcome ?? "all";
+  const rarity = filter?.rarity ?? "";
+  const text = (filter?.text ?? "").trim().toLowerCase();
+  return (slots ?? []).filter((slot) => {
+    if (outcome !== "all" && slot.outcome !== outcome) {
+      return false;
+    }
+    if (rarity && slotRarity(slot)?.name !== rarity) {
+      return false;
+    }
+    if (text && !slotName(slot).toLowerCase().includes(text)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function filterActive(filter) {
+  return Boolean(
+    (filter?.outcome && filter.outcome !== "all") || filter?.rarity || (filter?.text ?? "").trim(),
+  );
+}
+
+// 快照中每个品质出现过的最多词条数，供设置词条容量时参考。
+export function observedCapacity(slots) {
+  const out = {};
+  for (const slot of slots ?? []) {
+    const instance = slot?.item?.instance;
+    const name = instance?.rarity?.name;
+    if (!name) {
+      continue;
+    }
+    out[name] = Math.max(out[name] ?? 0, instance.affixes?.length ?? 0);
+  }
+  return out;
+}
+
+// 枚举下拉选项：`[{name, label}]`，保持目录顺序；`extra` 中目录没有的名称追加在后面。
+export function enumOptions(entries, extra = []) {
+  const out = (entries ?? []).map((e) => ({ name: e.name, label: e.label || e.name }));
+  for (const name of extra) {
+    if (name && !out.some((o) => o.name === name)) {
+      out.push({ name, label: `${name}（目录中没有）` });
+    }
+  }
+  return out;
+}
+
+export function labelOf(entries, name) {
+  const found = (entries ?? []).find((e) => e.name === name);
+  return found?.label || name;
+}
+
+// 新规则 ID：`r-` 加 6 位十六进制；与已有 ID 冲突时重试。
+export function newRuleId(existing, random = Math.random) {
+  const taken = new Set(existing ?? []);
+  for (let i = 0; i < 1000; i += 1) {
+    const hex = Math.floor(random() * 0x1000000)
+      .toString(16)
+      .padStart(6, "0");
+    const id = `r-${hex}`;
+    if (!taken.has(id)) {
+      return id;
+    }
+  }
+  return `r-${Date.now().toString(16)}`;
+}
+
+export function emptyRule(id) {
+  return {
+    id,
+    name: "新规则",
+    enabled: true,
+    action: "mark",
+    filter: {
+      containers: [],
+      item_types: [],
+      equip_slots: [],
+      rarities: [],
+      classes: [],
+      level: { min: null, max: null },
+      locked: null,
+      ancient: null,
+    },
+    stats: [],
+    min_hits: 0,
+  };
+}
+
+function numberOrNull(text) {
+  if (text === null || text === undefined) {
+    return null;
+  }
+  const trimmed = String(text).trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : trimmed;
+}
+
+// 编辑器草稿转成提交给后端的规则：数字字段转为数字（无法转换的原样保留，由后端报错），
+// 非区间条件去掉 value2。
+export function ruleFromDraft(draft) {
+  const filter = draft.filter;
+  return {
+    id: draft.id,
+    name: draft.name,
+    enabled: Boolean(draft.enabled),
+    action: draft.action,
+    filter: {
+      containers: [...filter.containers],
+      item_types: [...filter.item_types],
+      equip_slots: [...filter.equip_slots],
+      rarities: [...filter.rarities],
+      classes: [...filter.classes],
+      level: { min: numberOrNull(filter.level.min), max: numberOrNull(filter.level.max) },
+      locked: filter.locked,
+      ancient: filter.ancient,
+    },
+    stats: draft.stats.map((s) => {
+      const out = { stat: s.stat, kind: s.kind || null, op: s.op, value: numberOrNull(s.value) };
+      if (s.op === "between") {
+        out.value2 = numberOrNull(s.value2);
+      }
+      return out;
+    }),
+    min_hits: Number(draft.min_hits),
+  };
+}
+
+// 深拷贝规则作为草稿。
+export function draftFromRule(rule) {
+  return JSON.parse(JSON.stringify(rule));
+}
+
+// 命中数量步进：限制在 0…条件数之间。
+export function clampHits(value, statCount) {
+  const n = Number.isFinite(value) ? Math.trunc(value) : 0;
+  return Math.max(0, Math.min(statCount, n));
+}
+
+// 词条容量表单：`{品质名: 文本}` → `{品质名: 整数}`，空白表示不设；返回 `{capacity, invalid}`。
+export function capacityFromInputs(inputs) {
+  const capacity = {};
+  const invalid = [];
+  for (const [name, text] of Object.entries(inputs ?? {})) {
+    const trimmed = String(text ?? "").trim();
+    if (trimmed === "") {
+      continue;
+    }
+    const n = Number(trimmed);
+    if (!Number.isInteger(n) || n < CAPACITY_MIN || n > CAPACITY_MAX) {
+      invalid.push(name);
+      continue;
+    }
+    capacity[name] = n;
+  }
+  return { capacity, invalid };
+}
+
+export function moveItem(list, index, delta) {
+  const target = index + delta;
+  if (index < 0 || index >= list.length || target < 0 || target >= list.length) {
+    return [...list];
+  }
+  const out = [...list];
+  const [item] = out.splice(index, 1);
+  out.splice(target, 0, item);
+  return out;
+}
+
+export function logQueryString({ category, query, before, limit } = {}) {
+  const params = new URLSearchParams();
+  if (category) params.set("category", category);
+  if (query) params.set("query", query);
+  if (before) params.set("before", before);
+  if (limit) params.set("limit", String(limit));
+  const text = params.toString();
+  return text ? `?${text}` : "";
+}
+
+function pad(n, width = 2) {
+  return String(n).padStart(width, "0");
+}
+
+// RFC 3339 时间显示为本地时间 `YYYY-MM-DD HH:MM:SS`；无法解析时原样返回。
+export function formatTime(text) {
+  if (!text) {
+    return "";
+  }
+  const date = new Date(text);
+  if (Number.isNaN(date.getTime())) {
+    return String(text);
+  }
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  );
+}
+
+export function gameStatusText(game) {
+  switch (game?.status) {
+    case "connected":
+      return `已连接（PID ${game.pid}）`;
+    case "connecting":
+      return "正在连接……";
+    case "failed":
+      return "连接失败";
+    default:
+      return "未连接";
+  }
+}
+
+export function documentWarnings(documents) {
+  const out = [];
+  const names = { settings: "设置", rules: "规则" };
+  for (const [key, label] of Object.entries(names)) {
+    const status = documents?.[key];
+    if (status === "corrupt") {
+      out.push(`${label}文件已损坏，当前使用默认值运行；可在数据目录的备份中恢复。`);
+    } else if (status === "too_new") {
+      out.push(`${label}文件由更新版本的助手写入，当前使用默认值运行且不会覆盖它。`);
+    }
+  }
+  return out;
+}
+
+// 按格子序号把预览格子排进容器的全部格子位置；空位为 `null`。
+export function layoutContainer(container, slots) {
+  const count = Math.max(0, Number(container?.slot_count ?? 0));
+  const cells = new Array(count).fill(null);
+  for (const slot of slots ?? []) {
+    if (slot.container === container?.kind && slot.index >= 0 && slot.index < count) {
+      cells[slot.index] = slot;
+    }
+  }
+  return cells;
+}
