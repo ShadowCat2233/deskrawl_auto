@@ -1,0 +1,386 @@
+//! 游戏安装定位（`docs/game-spec.md` 第 1 节）。
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::{GameError, io_error};
+use crate::sys;
+
+/// 游戏可执行文件名。
+pub const GAME_EXE: &str = "Deskrawl.exe";
+/// IL2CPP 代码文件名。
+pub const GAME_ASSEMBLY: &str = "GameAssembly.dll";
+/// Unity 运行时文件名。
+pub const UNITY_PLAYER: &str = "UnityPlayer.dll";
+/// metadata 相对游戏目录的路径。
+pub const GLOBAL_METADATA: &str = "Deskrawl_Data/il2cpp_data/Metadata/global-metadata.dat";
+
+const STEAM_KEY: &str = "Software\\Valve\\Steam";
+const STEAM_PATH_VALUE: &str = "SteamPath";
+const MAX_VDF_DEPTH: u32 = 16;
+const MAX_VDF_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 已确认的游戏安装目录与关键文件路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameInstall {
+    /// 游戏目录。
+    pub root: PathBuf,
+    /// `GameAssembly.dll`。
+    pub game_assembly: PathBuf,
+    /// `UnityPlayer.dll`。
+    pub unity_player: PathBuf,
+    /// `global-metadata.dat`。
+    pub global_metadata: PathBuf,
+}
+
+impl GameInstall {
+    /// 校验给定目录包含全部关键文件。
+    pub fn from_dir(dir: &Path) -> Result<Self, GameError> {
+        let install = Self {
+            root: dir.to_path_buf(),
+            game_assembly: dir.join(GAME_ASSEMBLY),
+            unity_player: dir.join(UNITY_PLAYER),
+            global_metadata: dir.join(GLOBAL_METADATA),
+        };
+        for (name, path) in [
+            (GAME_ASSEMBLY, &install.game_assembly),
+            (UNITY_PLAYER, &install.unity_player),
+            (GLOBAL_METADATA, &install.global_metadata),
+        ] {
+            if !path.is_file() {
+                return Err(GameError::InvalidGameDir {
+                    path: dir.to_path_buf(),
+                    missing: name.to_owned(),
+                });
+            }
+        }
+        Ok(install)
+    }
+
+    /// 使用调用方给出的目录；未给出时通过 Steam 库自动查找。
+    pub fn locate(explicit: Option<&Path>) -> Result<Self, GameError> {
+        match explicit {
+            Some(dir) => Self::from_dir(dir),
+            None => Self::discover(),
+        }
+    }
+
+    /// 从注册表 `HKCU\Software\Valve\Steam\SteamPath` 出发，在所有 Steam 库中查找游戏。
+    pub fn discover() -> Result<Self, GameError> {
+        let steam = sys::read_current_user_string(STEAM_KEY, STEAM_PATH_VALUE)
+            .map_err(|code| GameError::SteamNotFound {
+                reason: format!("读取注册表失败（错误码 {code}）"),
+            })?
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| GameError::SteamNotFound {
+                reason: "注册表中没有 SteamPath".to_owned(),
+            })?;
+        let libraries = steam_libraries(Path::new(&steam))?;
+        let dir = find_game_dir(&libraries)?;
+        Self::from_dir(&dir)
+    }
+}
+
+/// Steam 安装目录本身以及 `steamapps/libraryfolders.vdf` 列出的全部库（去重）。
+pub fn steam_libraries(steam: &Path) -> Result<Vec<PathBuf>, GameError> {
+    let mut libraries = vec![steam.to_path_buf()];
+    let vdf = steam.join("steamapps").join("libraryfolders.vdf");
+    if vdf.is_file() {
+        let size = fs::metadata(&vdf).map_err(io_error(&vdf))?.len();
+        if size > MAX_VDF_BYTES {
+            return Err(GameError::LibraryFolders {
+                path: vdf,
+                reason: format!("文件大小 {size} 超过上限"),
+            });
+        }
+        let text = fs::read_to_string(&vdf).map_err(io_error(&vdf))?;
+        let paths = parse_library_folders(&text).map_err(|reason| GameError::LibraryFolders {
+            path: vdf.clone(),
+            reason,
+        })?;
+        libraries.extend(paths);
+    }
+    let mut seen = HashSet::new();
+    libraries.retain(|p| seen.insert(normalize(p)));
+    Ok(libraries)
+}
+
+/// 在各库的 `steamapps/common/` 下查找同时包含 `Deskrawl.exe` 与 `GameAssembly.dll` 的目录；
+/// 恰好找到一个才返回。
+pub fn find_game_dir(libraries: &[PathBuf]) -> Result<PathBuf, GameError> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for library in libraries {
+        let common = library.join("steamapps").join("common");
+        let Ok(entries) = fs::read_dir(&common) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if dir.join(GAME_EXE).is_file()
+                && dir.join(GAME_ASSEMBLY).is_file()
+                && seen.insert(normalize(&dir))
+            {
+                found.push(dir);
+            }
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(GameError::GameNotFound {
+            searched: libraries.to_vec(),
+        }),
+        _ => Err(GameError::GameAmbiguous { candidates: found }),
+    }
+}
+
+fn normalize(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+#[derive(Debug)]
+enum Vdf {
+    Text(String),
+    Object(Vec<(String, Vdf)>),
+}
+
+/// 解析 `libraryfolders.vdf`，返回其中的库路径。兼容新格式（`"0" { "path" "..." }`）
+/// 与旧格式（`"1" "D:\\SteamLibrary"`）。
+pub(crate) fn parse_library_folders(text: &str) -> Result<Vec<PathBuf>, String> {
+    let mut tokens = Tokenizer {
+        chars: text.trim_start_matches('\u{feff}').chars().peekable(),
+    };
+    let key = match tokens.next()? {
+        Some(Token::Text(key)) => key,
+        _ => return Err("缺少根键".to_owned()),
+    };
+    if !key.eq_ignore_ascii_case("libraryfolders") {
+        return Err(format!("根键 {key} 不是 libraryfolders"));
+    }
+    let Some(Token::Open) = tokens.next()? else {
+        return Err("根键后缺少 {".to_owned());
+    };
+    let Vdf::Object(entries) = parse_object(&mut tokens, 1)? else {
+        return Err("根值不是对象".to_owned());
+    };
+    let mut paths = Vec::new();
+    for (key, value) in entries {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        match value {
+            Vdf::Text(path) if !path.is_empty() => paths.push(PathBuf::from(path)),
+            Vdf::Object(fields) => {
+                if let Some((_, Vdf::Text(path))) =
+                    fields.iter().find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                    && !path.is_empty()
+                {
+                    paths.push(PathBuf::from(path));
+                }
+            }
+            Vdf::Text(_) => {}
+        }
+    }
+    Ok(paths)
+}
+
+fn parse_object(tokens: &mut Tokenizer<'_>, depth: u32) -> Result<Vdf, String> {
+    if depth > MAX_VDF_DEPTH {
+        return Err("嵌套过深".to_owned());
+    }
+    let mut entries = Vec::new();
+    loop {
+        match tokens.next()? {
+            Some(Token::Close) => return Ok(Vdf::Object(entries)),
+            Some(Token::Text(key)) => {
+                let value = match tokens.next()? {
+                    Some(Token::Text(value)) => Vdf::Text(value),
+                    Some(Token::Open) => parse_object(tokens, depth + 1)?,
+                    _ => return Err(format!("键 {key} 缺少值")),
+                };
+                entries.push((key, value));
+            }
+            Some(Token::Open) => return Err("意外的 {".to_owned()),
+            None => return Err("对象未闭合".to_owned()),
+        }
+    }
+}
+
+enum Token {
+    Text(String),
+    Open,
+    Close,
+}
+
+struct Tokenizer<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+}
+
+impl Tokenizer<'_> {
+    fn next(&mut self) -> Result<Option<Token>, String> {
+        loop {
+            match self.chars.next() {
+                None => return Ok(None),
+                Some(c) if c.is_whitespace() => {}
+                Some('/') if self.chars.peek() == Some(&'/') => {
+                    for c in self.chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                Some('{') => return Ok(Some(Token::Open)),
+                Some('}') => return Ok(Some(Token::Close)),
+                Some('"') => {
+                    let mut text = String::new();
+                    loop {
+                        match self.chars.next() {
+                            None => return Err("字符串未闭合".to_owned()),
+                            Some('"') => break,
+                            Some('\\') => match self.chars.next() {
+                                Some('n') => text.push('\n'),
+                                Some('t') => text.push('\t'),
+                                Some(c) => text.push(c),
+                                None => return Err("转义序列不完整".to_owned()),
+                            },
+                            Some(c) => text.push(c),
+                        }
+                    }
+                    return Ok(Some(Token::Text(text)));
+                }
+                Some(c) => return Err(format!("意外的字符 {c:?}")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("deskrawl-game-test-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_game(dir: &Path) {
+        fs::create_dir_all(dir.join("Deskrawl_Data/il2cpp_data/Metadata")).unwrap();
+        for file in [GAME_EXE, GAME_ASSEMBLY, UNITY_PLAYER, GLOBAL_METADATA] {
+            fs::write(dir.join(file), b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn parses_new_and_old_library_formats() {
+        let new = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+		"label"		""
+		"apps" { "1" "2" }
+	}
+	"1"
+	{
+		"path"		"D:\\SteamLibrary"
+	}
+}"#;
+        assert_eq!(
+            parse_library_folders(new).unwrap(),
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Steam"),
+                PathBuf::from(r"D:\SteamLibrary")
+            ]
+        );
+        let old = "\u{feff}\"LibraryFolders\" { \"TimeNextStatsReport\" \"123\" // 注释\n \"1\" \"E:\\\\Games\" }";
+        assert_eq!(
+            parse_library_folders(old).unwrap(),
+            vec![PathBuf::from(r"E:\Games")]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_library_files() {
+        for bad in [
+            "",
+            "\"other\" { }",
+            "\"libraryfolders\" { \"0\" ",
+            "\"libraryfolders\" { \"0\" { \"path\" \"x }",
+            "\"libraryfolders\" x",
+            "\"libraryfolders\" { { } }",
+        ] {
+            assert!(parse_library_folders(bad).is_err(), "{bad:?} 应失败");
+        }
+        let deep = format!(
+            "\"libraryfolders\" {}{}",
+            "{ \"a\" ".repeat(40),
+            "}".repeat(41)
+        );
+        assert!(parse_library_folders(&deep).is_err());
+    }
+
+    #[test]
+    fn finds_exactly_one_game_across_libraries() {
+        let tmp = TempDir::new();
+        let steam = tmp.0.join("Steam");
+        let lib = tmp.0.join("Lib2");
+        fs::create_dir_all(steam.join("steamapps/common/Other")).unwrap();
+        make_game(&lib.join("steamapps/common/Deskrawl"));
+        let vdf = format!(
+            "\"libraryfolders\" {{ \"0\" {{ \"path\" \"{}\" }} \"1\" {{ \"path\" \"{}\" }} }}",
+            steam.display().to_string().replace('\\', "\\\\"),
+            lib.display().to_string().replace('\\', "\\\\"),
+        );
+        fs::write(steam.join("steamapps/libraryfolders.vdf"), vdf).unwrap();
+
+        let libraries = steam_libraries(&steam).unwrap();
+        assert_eq!(libraries.len(), 2, "Steam 目录与 vdf 中的同一路径应去重");
+        let dir = find_game_dir(&libraries).unwrap();
+        assert_eq!(dir, lib.join("steamapps/common/Deskrawl"));
+        let install = GameInstall::from_dir(&dir).unwrap();
+        assert!(install.global_metadata.ends_with("global-metadata.dat"));
+
+        make_game(&steam.join("steamapps/common/DeskrawlCopy"));
+        assert!(matches!(
+            find_game_dir(&libraries),
+            Err(GameError::GameAmbiguous { candidates }) if candidates.len() == 2
+        ));
+        assert!(matches!(
+            find_game_dir(&[tmp.0.join("nowhere")]),
+            Err(GameError::GameNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn explicit_dir_must_contain_key_files() {
+        let tmp = TempDir::new();
+        make_game(&tmp.0);
+        assert_eq!(GameInstall::locate(Some(&tmp.0)).unwrap().root, tmp.0);
+        fs::remove_file(tmp.0.join(GLOBAL_METADATA)).unwrap();
+        assert!(matches!(
+            GameInstall::from_dir(&tmp.0),
+            Err(GameError::InvalidGameDir { missing, .. }) if missing == GLOBAL_METADATA
+        ));
+    }
+}

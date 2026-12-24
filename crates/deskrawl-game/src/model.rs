@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::error::GameError;
+use crate::install::GameInstall;
 use crate::metadata::{ConstantValue, Metadata, element};
 use crate::pe::PeImage;
 use crate::registration::{Il2CppType, MetadataRegistration, read_type_at_va};
@@ -111,6 +112,11 @@ pub struct GameModel {
 }
 
 impl GameModel {
+    /// 从已确认的游戏安装加载。
+    pub fn load(install: &GameInstall) -> Result<Self, GameError> {
+        Self::open(&install.game_assembly, &install.global_metadata)
+    }
+
     /// 读取两个文件并定位注册结构。
     pub fn open(game_assembly: &Path, global_metadata: &Path) -> Result<Self, GameError> {
         let metadata = Metadata::open(global_metadata)?;

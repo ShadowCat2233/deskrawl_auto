@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use deskrawl_game::{EnumConstant, FieldInfo, GameModel, MethodInfo, TypeInfo};
+use deskrawl_game::{EnumConstant, FieldInfo, GameInstall, GameModel, MethodInfo, TypeInfo};
 use serde::Serialize;
 
 struct Args {
@@ -68,12 +68,7 @@ struct Dump {
 }
 
 fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    let model = GameModel::open(
-        &args.game.join("GameAssembly.dll"),
-        &args
-            .game
-            .join("Deskrawl_Data/il2cpp_data/Metadata/global-metadata.dat"),
-    )?;
+    let model = GameModel::load(&GameInstall::from_dir(&args.game)?)?;
     let needle = args.filter.as_deref().map(str::to_lowercase);
     let mut types = Vec::new();
     for index in 0..model.type_count() {

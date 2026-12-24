@@ -13,6 +13,46 @@ pub enum GameError {
         #[source]
         source: io::Error,
     },
+    /// 无法从注册表找到 Steam。
+    #[error("未找到 Steam 安装（{reason}），请手动指定游戏目录")]
+    SteamNotFound {
+        /// 原因。
+        reason: String,
+    },
+    /// `libraryfolders.vdf` 无法解析。
+    #[error("无法解析 Steam 库列表 {}：{reason}", path.display())]
+    LibraryFolders {
+        /// 文件路径。
+        path: PathBuf,
+        /// 原因。
+        reason: String,
+    },
+    /// 各 Steam 库中都没有找到游戏。
+    #[error(
+        "在以下 Steam 库中未找到 Deskrawl，请手动指定游戏目录：{}",
+        join_paths(searched)
+    )]
+    GameNotFound {
+        /// 已搜索的库目录。
+        searched: Vec<PathBuf>,
+    },
+    /// 找到多个游戏目录。
+    #[error(
+        "找到多个 Deskrawl 安装目录，请手动指定其中一个：{}",
+        join_paths(candidates)
+    )]
+    GameAmbiguous {
+        /// 候选目录。
+        candidates: Vec<PathBuf>,
+    },
+    /// 指定的目录缺少关键文件。
+    #[error("{} 不是有效的 Deskrawl 游戏目录：缺少 {missing}", path.display())]
+    InvalidGameDir {
+        /// 目录。
+        path: PathBuf,
+        /// 缺少的文件（相对路径）。
+        missing: String,
+    },
     /// 读取范围超出数据边界（文件被截断或偏移损坏）。
     #[error("读取{context}越界：偏移 {offset}，长度 {len}，数据大小 {size}")]
     OutOfBounds {
@@ -79,6 +119,14 @@ pub enum GameError {
         /// 原因。
         reason: String,
     },
+}
+
+fn join_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("；")
 }
 
 pub(crate) fn io_error(path: &Path) -> impl FnOnce(io::Error) -> GameError + '_ {

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use deskrawl_game::pe::function_containing;
-use deskrawl_game::{GameModel, Metadata, PeImage};
+use deskrawl_game::{GameInstall, GameModel, Metadata, PeImage};
 
 const GAME_DIR_ENV: &str = "DESKRAWL_GAME_DIR";
 
@@ -17,6 +17,22 @@ fn game_dir(test: &str) -> Option<PathBuf> {
             None
         }
     }
+}
+
+#[test]
+fn discovers_game_through_steam_libraries() {
+    let Some(dir) = game_dir("discovers_game_through_steam_libraries") else {
+        return;
+    };
+    let explicit = GameInstall::locate(Some(&dir)).unwrap();
+    let discovered = GameInstall::locate(None).unwrap();
+    let norm = |p: &std::path::Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    assert_eq!(norm(&discovered.root), norm(&explicit.root));
 }
 
 #[test]
@@ -48,11 +64,7 @@ fn locates_registration_and_checks_all_offsets() {
     let Some(dir) = game_dir("locates_registration_and_checks_all_offsets") else {
         return;
     };
-    let model = GameModel::open(
-        &dir.join("GameAssembly.dll"),
-        &dir.join("Deskrawl_Data/il2cpp_data/Metadata/global-metadata.dat"),
-    )
-    .unwrap();
+    let model = GameModel::load(&GameInstall::from_dir(&dir).unwrap()).unwrap();
     assert!(model.registration().type_count() > model.type_count() as usize);
     let (checked, failures) = model.check_all_offsets();
     println!(
