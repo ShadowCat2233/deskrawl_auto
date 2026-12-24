@@ -40,3 +40,4 @@ All notable changes to this project are documented here. The format follows [Kee
 - `deskrawl-core`：规则编译（名称无法解析的规则标记为无效，任一已启用规则无效时 `write_allowed()` 为 `false`）；带逐项解释的三值判定（数据缺失只会得到 `Unknown`）；按文档顺序的规则组合；预览计算与附常量名的 JSON 序列化。
 - `deskrawl-core` 的规则文档正反例、可达性暴力枚举对比、三值判定与组合的属性测试（各数千组），以及虚构夹具的完整预览输出测试。
 - `deskrawl-game`：从 metadata 按快照字段的声明类型构建 6 个枚举的目录（`GameConnection::catalog`）；快照到 `deskrawl_core::Snapshot` 的转换（快照 JSON 格式不变）；`snapshot` 示例新增 `--rules` 预览摘要与 `--preview-out`。
+- M5b 物品目录预研（`docs/catalog-spike.md`）：`deskrawl-game` 新增 Unity SerializedFile（格式 22）只读解析 `assets`，以及从资源文件构建物品资源名与本地化文本目录的原型 `item_catalog`（运行时构建，不入库）；`catalog_probe` 示例统计文件路线与内存路线的覆盖情况。
