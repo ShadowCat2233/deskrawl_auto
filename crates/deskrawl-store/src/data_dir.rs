@@ -23,6 +23,8 @@ const CONFIG_DIR: &str = "config";
 const BACKUPS_DIR: &str = "backups";
 const LOGS_DIR: &str = "logs";
 const RUNTIME_DIR: &str = "runtime";
+const GAME_SAVES_DIR: &str = "game-saves";
+const RECEIPTS_DIR: &str = "receipts";
 
 /// 数据目录路径的来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +60,7 @@ pub struct DataDirLocation {
 ///
 /// ```text
 /// <root>/
-///   .lock  config/  backups/<文档名>/  logs/  runtime/
+///   .lock  config/  backups/<文档名>/  backups/game-saves/  logs/  logs/receipts/  runtime/
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDir {
@@ -178,12 +180,24 @@ impl DataDir {
         self.root.join(LOGS_DIR)
     }
 
+    /// 游戏存档备份目录 `backups/game-saves`；本程序从不自动删除其中内容。
+    pub fn game_saves_backup_dir(&self) -> PathBuf {
+        self.root.join(BACKUPS_DIR).join(GAME_SAVES_DIR)
+    }
+
+    /// 写入回执目录 `logs/receipts`；本程序从不自动删除其中内容。
+    pub fn receipts_dir(&self) -> PathBuf {
+        self.logs_dir().join(RECEIPTS_DIR)
+    }
+
     pub(crate) fn ensure_layout(&self) -> Result<(), StoreError> {
         let mut dirs = vec![
             self.root.clone(),
             self.config_dir(),
             self.root.join(BACKUPS_DIR),
+            self.game_saves_backup_dir(),
             self.logs_dir(),
+            self.receipts_dir(),
             self.runtime_dir(),
         ];
         dirs.extend(DocumentKind::ALL.iter().map(|&kind| self.backup_dir(kind)));

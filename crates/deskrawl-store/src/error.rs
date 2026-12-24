@@ -116,6 +116,29 @@ pub enum StoreError {
         /// 原因。
         reason: String,
     },
+    /// 游戏存档备份失败；已删除本次的临时目录。
+    #[error("备份游戏存档失败：{reason}")]
+    GameSaveBackup {
+        /// 原因。
+        reason: String,
+    },
+    /// 回执 ID 不是 [`crate::Store::new_receipt_id`] 返回的格式。
+    #[error("回执 ID 无效")]
+    InvalidReceiptId,
+    /// 回执查询参数无效。
+    #[error("回执查询无效：{reason}")]
+    InvalidReceiptQuery {
+        /// 原因。
+        reason: String,
+    },
+    /// 回执无法序列化或文件已损坏。
+    #[error("回执 {id} 无效：{reason}")]
+    CorruptReceipt {
+        /// 回执 ID。
+        id: String,
+        /// 原因（不含文件内容）。
+        reason: String,
+    },
     /// 操作系统安全随机数不可用。
     #[error("无法生成随机文件名：{0}")]
     Random(#[from] getrandom::Error),

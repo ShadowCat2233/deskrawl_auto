@@ -91,7 +91,9 @@ fn resolve_creates_layout() {
         "backups\\rules",
         "backups\\managed",
         "backups\\trust",
+        "backups\\game-saves",
         "logs",
+        "logs\\receipts",
         "runtime",
     ] {
         assert!(root.join(sub).is_dir(), "{sub}");

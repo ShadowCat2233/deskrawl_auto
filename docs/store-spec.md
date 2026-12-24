@@ -1,4 +1,4 @@
-# 存储规范（deskrawl-store，M2）
+# 存储规范（deskrawl-store，M2；M7 增加第 9–10 节）
 
 负责本机数据的位置、读写、备份、恢复、迁移与操作日志。其他 crate 不得直接写数据目录。
 
@@ -23,7 +23,9 @@
   .lock                 单写者锁文件
   config/               用户配置文档
   backups/<文档名>/     每个文档的历史备份
+  backups/game-saves/   写入前的游戏存档备份（M7，第 9 节）
   logs/                 操作日志 JSONL
+  logs/receipts/        写入回执（M7，第 10 节）
   runtime/              可再生的运行时文件（快照缓存等），丢失无害
 ```
 
@@ -110,7 +112,7 @@ JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶�
 
 ## 7. 错误类型
 
-`StoreError`（thiserror）至少包含：`InvalidDataDir`、`AlreadyLocked`、`Io { path, source }`、`Corrupt { kind, reason, backups }`、`TooNew { kind, found, supported }`、`WriteRefused { kind }`、`Migration { kind, from, reason }`、`InvalidBackupId`、`Serialize`。错误信息为简体中文，包含相关文档名但不泄露文件内容。
+`StoreError`（thiserror）至少包含：`InvalidDataDir`、`AlreadyLocked`、`Io { path, source }`、`Corrupt { kind, reason, backups }`、`TooNew { kind, found, supported }`、`WriteRefused { kind }`、`Migration { kind, from, reason }`、`InvalidBackupId`、`Serialize`；M7 增加 `GameSaveBackup { reason }`、`InvalidReceiptId`、`InvalidReceiptQuery { reason }`、`CorruptReceipt { id, reason }`。错误信息为简体中文，包含相关文档名但不泄露文件内容。
 
 ## 8. 验收测试（至少）
 
@@ -122,3 +124,27 @@ JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶�
 - 迁移：测试迁移表 v1→v2→v3 顺序执行；对当前版本幂等；迁移函数报错时返回 `Migration` 且不写盘。
 - 备份：去重；ID 校验拒绝 `..\x`、绝对路径和非本格式名称；不存在自动删除逻辑。
 - 日志：脱敏（含嵌套对象）；按天文件名；查询过滤、排序、limit 边界、损坏行跳过；多线程并发追加不产生交错行。
+- 游戏存档备份（M7，临时目录中的合成文件）：清单字段与每个文件的 SHA-256 正确；成功后只剩改名后的目录；复制中途失败（源文件被独占打开）、来源为空、不存在、相对路径或没有文件时都报错且不留下任何目录。
+- 回执（M7）：ID 格式与按时间排序；写入、覆盖、读取；列表新到旧、`before` 分页、`limit` 边界；损坏文件在列表中带原因、单独读取报错；非法 ID 与非对象内容被拒绝。
+
+## 9. 游戏存档备份（M7）
+
+`write-spec.md` 1.3 第 3 步要求每个 apply 批次写入前备份游戏存档。存档目录由 `deskrawl-game` 在运行时得出，由 `deskrawl-app` 传入；复制在本 crate 完成，其他 crate 不直接写数据目录。
+
+`Store::backup_game_saves(sources, context) -> GameSaveBackup { id, path, files, bytes }`：
+
+- `sources` 必须是存在的绝对目录路径；为空、不存在或不是绝对路径时报 `GameSaveBackup`。源文件只读打开。
+- ID 为 `<UTC 时间 YYYYMMDDTHHMMSSZ>-<8 位随机十六进制>`，与已有目录或临时目录重名时换一个。
+- 先在 `backups/game-saves/.tmp-<id>/` 下按 `s<来源序号>/<相对路径>` 复制全部文件（递归，最多 16 层，不跟随符号链接与目录联接），边复制边计算 SHA-256，每个文件 `sync_all`。
+- 单个文件复制前后的大小或修改时间不同时重试一次，仍不同则失败（游戏可能正在保存）。
+- 全部复制完成后写入 `manifest.json`：`{schema:1, id, created_at, context, sources:[{dir, path}], files:[{path, size, modified, sha256}]}`。一个文件都没有时失败。
+- 最后把临时目录重命名为 `<id>`。任一步失败都删除本次的临时目录（只删本次创建的目录），返回错误。
+- **不自动删除任何游戏存档备份。**
+
+## 10. 写入回执（M7）
+
+- 位置：`logs/receipts/<id>.json`，`<id>` 为 `<UTC 时间 YYYYMMDDTHHMMSSmmmZ>-<8 位随机十六进制>`，字典序即时间序。`Store::new_receipt_id()` 生成，`is_receipt_id` 校验；不接受路径。
+- `write_receipt(id, value)`：内容必须是 JSON 对象；两空格缩进，按 3.2 原子写，同一 ID 可覆盖（持久化观察结束后更新）；同进程内串行。
+- `read_receipt(id)`：不存在返回 `None`；损坏返回 `CorruptReceipt`，不改动文件。
+- `list_receipts(limit, before)`：`limit` 1–200；`before` 为回执 ID 上界（不含）；新到旧返回 `ReceiptFile { id, content }`，损坏文件的 `content` 为原因说明，不报错；其他文件忽略。
+- 回执内容由 `deskrawl-app` 决定（`write-spec.md` 1.6），本 crate 不解释。**不自动删除任何回执。**

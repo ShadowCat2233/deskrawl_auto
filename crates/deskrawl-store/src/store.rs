@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
@@ -10,11 +11,14 @@ use crate::backup::{self, BackupInfo, BackupUsage};
 use crate::data_dir::DataDir;
 use crate::document::{self, DocumentKind, DocumentValue};
 use crate::error::{StoreError, io_error};
+use crate::game_saves::{self, GameSaveBackup};
 use crate::migration::MigrationTable;
+use crate::receipts::{self, ReceiptFile};
 use crate::time::{Clock, SystemClock};
 
 // 同一进程内对同一文档的保存与恢复必须串行；放在进程级而非实例级，多个 Store 实例同样互斥。
 static DOCUMENT_LOCKS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+static RECEIPT_LOCK: Mutex<()> = Mutex::new(());
 
 /// 打开 [`Store`] 的可选参数。
 pub struct StoreOptions {
@@ -275,6 +279,49 @@ impl Store {
         }
         write_atomic(&dir.join(&id), current)?;
         Ok(Some(id))
+    }
+
+    /// 把游戏存档目录完整复制到 `backups/game-saves/<id>/`，并写入含每个文件 SHA-256 的清单。
+    ///
+    /// `sources` 必须是存在的绝对目录路径，只读访问；`context` 原样写入清单。先复制到临时目录，
+    /// 成功后再重命名；失败时删除临时目录并返回 [`StoreError::GameSaveBackup`] 或
+    /// [`StoreError::Io`]。不自动删除任何游戏存档备份。
+    pub fn backup_game_saves(
+        &self,
+        sources: &[PathBuf],
+        context: &serde_json::Value,
+    ) -> Result<GameSaveBackup, StoreError> {
+        game_saves::backup(
+            &self.dir.game_saves_backup_dir(),
+            sources,
+            context,
+            self.clock.now(),
+        )
+    }
+
+    /// 生成新的回执 ID。
+    pub fn new_receipt_id(&self) -> Result<String, StoreError> {
+        receipts::new_id(self.clock.now())
+    }
+
+    /// 原子写入（或覆盖）回执 `logs/receipts/<id>.json`；内容必须是 JSON 对象。
+    pub fn write_receipt(&self, id: &str, value: &serde_json::Value) -> Result<(), StoreError> {
+        let _guard = RECEIPT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        receipts::write(&self.dir.receipts_dir(), id, value)
+    }
+
+    /// 读取回执；不存在时返回 `None`，损坏时返回 [`StoreError::CorruptReceipt`]。
+    pub fn read_receipt(&self, id: &str) -> Result<Option<serde_json::Value>, StoreError> {
+        receipts::read(&self.dir.receipts_dir(), id)
+    }
+
+    /// 列出 ID 小于 `before` 的最多 `limit`（1–[`crate::MAX_RECEIPT_LIMIT`]）份回执，新到旧。
+    pub fn list_receipts(
+        &self,
+        limit: usize,
+        before: Option<&str>,
+    ) -> Result<Vec<ReceiptFile>, StoreError> {
+        receipts::list(&self.dir.receipts_dir(), limit, before)
     }
 
     fn refused_flags(&self) -> MutexGuard<'_, [bool; 4]> {

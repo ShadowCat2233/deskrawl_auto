@@ -136,6 +136,32 @@ impl UtcTime {
         )
     }
 
+    /// 格式化为回执 ID 使用的 `YYYYMMDDTHHMMSSmmmZ`。
+    pub(crate) fn to_compact_millis(self) -> String {
+        let c = self.civil();
+        format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}{:03}Z",
+            c.year, c.month, c.day, c.hour, c.minute, c.second, c.milli
+        )
+    }
+
+    /// 解析 `YYYYMMDDTHHMMSSmmmZ`。
+    pub(crate) fn parse_compact_millis(text: &str) -> Option<Self> {
+        let b = text.as_bytes();
+        if b.len() != 19 || b[8] != b'T' || b[18] != b'Z' {
+            return None;
+        }
+        Self::from_ymd_hms_milli(
+            i32::try_from(digits(&b[0..4])?).ok()?,
+            digits(&b[4..6])?,
+            digits(&b[6..8])?,
+            digits(&b[9..11])?,
+            digits(&b[11..13])?,
+            digits(&b[13..15])?,
+            digits(&b[15..18])?,
+        )
+    }
+
     /// 格式化为日志文件名使用的 `YYYYMMDD`。
     pub(crate) fn to_compact_date(self) -> String {
         let c = self.civil();
@@ -270,6 +296,12 @@ mod tests {
         assert_eq!(t.to_rfc3339(), "2026-12-24T06:30:00.123Z");
         assert_eq!(t.to_compact(), "20261224T063000Z");
         assert_eq!(t.to_compact_date(), "20261224");
+        assert_eq!(t.to_compact_millis(), "20261224T063000123Z");
+        assert_eq!(
+            UtcTime::parse_compact_millis("20261224T063000123Z"),
+            Some(t)
+        );
+        assert!(UtcTime::parse_compact_millis("20261224T063000Z").is_none());
         assert_eq!(UtcTime::parse_rfc3339("2026-12-24T06:30:00.123Z"), Some(t));
         assert_eq!(
             UtcTime::parse_compact("20261224T063000Z"),

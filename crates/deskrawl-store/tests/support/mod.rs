@@ -63,8 +63,20 @@ impl Clock for ManualClock {
     }
 }
 
-/// 列出目录下的文件名（排序）。
+/// 列出目录下的文件名（排序，不含子目录）。
 pub fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// 列出目录下的全部条目名（排序，含子目录）。
+pub fn entry_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
