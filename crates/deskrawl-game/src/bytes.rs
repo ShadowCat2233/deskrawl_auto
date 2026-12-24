@@ -39,6 +39,10 @@ pub(crate) fn u32_at(data: &[u8], offset: u64, context: &'static str) -> Result<
     array(data, offset, context).map(u32::from_le_bytes)
 }
 
+pub(crate) fn i32_at(data: &[u8], offset: u64, context: &'static str) -> Result<i32, GameError> {
+    array(data, offset, context).map(i32::from_le_bytes)
+}
+
 pub(crate) fn u64_at(data: &[u8], offset: u64, context: &'static str) -> Result<u64, GameError> {
     array(data, offset, context).map(u64::from_le_bytes)
 }

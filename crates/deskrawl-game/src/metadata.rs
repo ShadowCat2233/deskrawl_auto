@@ -1131,7 +1131,7 @@ pub(crate) mod tests {
             methods.push(0); // parameter start (1 字节)
             methods.push(0xFF); // generic container (1 字节，空)
             methods.extend_from_slice(&0x0600_0001u32.to_le_bytes());
-            methods.extend_from_slice(&0x0086u16.to_le_bytes());
+            methods.extend_from_slice(&0x0096u16.to_le_bytes());
             methods.extend_from_slice(&0u16.to_le_bytes());
             methods.extend_from_slice(&0xFFFFu16.to_le_bytes());
             methods.extend_from_slice(&1u16.to_le_bytes());

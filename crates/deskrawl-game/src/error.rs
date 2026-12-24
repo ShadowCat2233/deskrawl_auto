@@ -45,6 +45,34 @@ pub enum GameError {
         /// 原因。
         reason: String,
     },
+    /// 未能在 GameAssembly.dll 中找到 IL2CPP 元数据注册结构。
+    #[error("未能在 GameAssembly.dll 中定位 IL2CPP 元数据注册结构：{reason}")]
+    RegistrationNotFound {
+        /// 原因。
+        reason: String,
+    },
+    /// 找到多个都通过校验的注册结构候选，无法唯一确认。
+    #[error("GameAssembly.dll 中有 {count} 个元数据注册结构候选，无法唯一确认")]
+    RegistrationAmbiguous {
+        /// 候选数量。
+        count: usize,
+    },
+    /// IL2CPP 运行时数据结构内容无效。
+    #[error("GameAssembly.dll 中的 IL2CPP 数据无效：{reason}")]
+    InvalidIl2Cpp {
+        /// 原因。
+        reason: String,
+    },
+    /// 字段偏移未通过自检。
+    #[error("类型 {type_name} 的字段 {field} 偏移未通过自检：{reason}")]
+    OffsetCheck {
+        /// 类型全名。
+        type_name: String,
+        /// 字段名。
+        field: String,
+        /// 原因。
+        reason: String,
+    },
     /// PE 文件格式不符合要求。
     #[error("GameAssembly.dll 不是有效的 x64 PE 文件：{reason}")]
     InvalidPe {

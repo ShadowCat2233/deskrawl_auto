@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use deskrawl_game::pe::function_containing;
-use deskrawl_game::{Metadata, PeImage};
+use deskrawl_game::{GameModel, Metadata, PeImage};
 
 const GAME_DIR_ENV: &str = "DESKRAWL_GAME_DIR";
 
@@ -41,6 +41,29 @@ fn parses_real_global_metadata() {
     let int32 = md.find_types("System", "Int32").unwrap();
     assert_eq!(int32.len(), 1);
     assert!(md.type_definition(int32[0]).unwrap().is_value_type());
+}
+
+#[test]
+fn locates_registration_and_checks_all_offsets() {
+    let Some(dir) = game_dir("locates_registration_and_checks_all_offsets") else {
+        return;
+    };
+    let model = GameModel::open(
+        &dir.join("GameAssembly.dll"),
+        &dir.join("Deskrawl_Data/il2cpp_data/Metadata/global-metadata.dat"),
+    )
+    .unwrap();
+    assert!(model.registration().type_count() > model.type_count() as usize);
+    let (checked, failures) = model.check_all_offsets();
+    println!(
+        "偏移自检：检查 {checked} 个类型，失败 {} 个",
+        failures.len()
+    );
+    for failure in failures.iter().take(40) {
+        println!("  {failure}");
+    }
+    assert!(checked > 1000);
+    assert!(failures.is_empty());
 }
 
 #[test]
