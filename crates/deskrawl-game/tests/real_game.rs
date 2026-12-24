@@ -4,10 +4,12 @@
 
 use std::path::PathBuf;
 
+use deskrawl_core::EnumKind;
 use deskrawl_game::install::{GAME_ASSEMBLY, GLOBAL_METADATA};
 use deskrawl_game::pe::function_containing;
 use deskrawl_game::{
-    GameInstall, GameModel, LogicalKey, Metadata, PeImage, generate_layouts, identify, sha256_file,
+    GameInstall, GameModel, LogicalKey, Metadata, PeImage, build_layouts, enum_catalog,
+    generate_layouts, identify, sha256_file,
 };
 
 const GAME_DIR_ENV: &str = "DESKRAWL_GAME_DIR";
@@ -172,6 +174,31 @@ fn generates_layouts_with_file_hashes() {
     assert_eq!(layouts.enums.enums[0].key, "stat_type");
     assert!(!layouts.enums.enums[0].values.is_empty());
     println!("stat_type 常量 {} 个", layouts.enums.enums[0].values.len());
+}
+
+#[test]
+fn builds_enum_catalog_from_metadata() {
+    let Some(dir) = game_dir("builds_enum_catalog_from_metadata") else {
+        return;
+    };
+    let model = GameModel::load(&GameInstall::from_dir(&dir).unwrap()).unwrap();
+    let logical = identify(&model).unwrap();
+    let catalog = enum_catalog(&model, &logical).unwrap();
+    for kind in EnumKind::ALL {
+        let constants = catalog.constants(kind);
+        println!("{kind:?}：{} 个常量", constants.len());
+        assert!(!constants.is_empty(), "{kind:?} 没有常量");
+    }
+    let layouts = build_layouts(&model, &logical).unwrap();
+    assert_eq!(
+        catalog.constants(EnumKind::Stat),
+        layouts.enums.enums[0].values.as_slice()
+    );
+    let (first_name, first_value) = &catalog.constants(EnumKind::Rarity)[0];
+    assert_eq!(
+        catalog.value_of(EnumKind::Rarity, first_name),
+        Some(*first_value)
+    );
 }
 
 #[test]

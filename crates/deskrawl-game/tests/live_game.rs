@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use deskrawl_core::{EnumKind, RuleSet, observed_capacity, preview};
 use deskrawl_game::runtime::REQUIRED_AT_CONNECT;
 use deskrawl_game::{GameConnection, LogicalKey};
 
@@ -82,4 +83,29 @@ fn connects_and_captures_consistent_snapshot() {
         again.containers.storage.slot_count,
         snapshot.containers.storage.slot_count
     );
+}
+
+#[test]
+fn previews_live_snapshot_with_empty_rules() {
+    let Some(dir) = live("previews_live_snapshot_with_empty_rules") else {
+        return;
+    };
+    let mut connection = GameConnection::connect(dir.as_deref(), None).unwrap();
+    let snapshot = connection.snapshot().unwrap();
+    let catalog = connection.catalog();
+    for kind in EnumKind::ALL {
+        assert!(!catalog.constants(kind).is_empty(), "{kind:?} 没有常量");
+    }
+    let core = snapshot.to_core();
+    let compiled = RuleSet::default().compile(catalog).unwrap();
+    let result = preview(&core, &compiled, catalog);
+    let non_empty =
+        snapshot.containers.inventory.slots.len() + snapshot.containers.storage.slots.len();
+    assert_eq!(result.slots.len(), non_empty);
+    assert_eq!(result.totals.matched, 0);
+    assert_eq!(result.totals.no_match as usize, non_empty);
+    assert!(result.write_allowed);
+    for (rarity, count) in observed_capacity(&core, catalog) {
+        println!("{rarity}：最多 {count} 条词条");
+    }
 }

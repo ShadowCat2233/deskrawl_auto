@@ -5,9 +5,12 @@
 //!   v39），在 DLL 中定位 IL2CPP 元数据注册结构以取得字段偏移，按结构规则识别逻辑类型并生成布局；
 //! - M3b：以只读权限连接运行中的游戏，定位并核对逻辑类型的运行时类，读取背包与仓库的一致快照。
 //!   对游戏进程只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`，从不写入。
+//! - M5a：从 metadata 构建规则引擎的枚举目录，并把快照转换为 `deskrawl_core::Snapshot`。
 
 mod bytes;
+pub mod catalog;
 pub mod connection;
+mod convert;
 mod error;
 pub mod identify;
 pub mod il2cpp;
@@ -24,6 +27,7 @@ pub mod runtime;
 pub mod snapshot;
 mod sys;
 
+pub use catalog::enum_catalog;
 pub use connection::GameConnection;
 pub use error::GameError;
 pub use identify::{LogicalKey, LogicalTypes, identify};

@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use deskrawl_core::EnumCatalog;
+
 use crate::bytes::{u16_at, u32_at};
+use crate::catalog::enum_catalog;
 use crate::error::GameError;
 use crate::identify::{LogicalKey, identify};
 use crate::il2cpp::{ExpectedClass, RuntimeOffsets, type_info_slots};
@@ -64,15 +67,16 @@ pub fn verify_module_image(
     Ok(())
 }
 
-/// 从游戏文件重新计算布局，核对进程中的模块，推导运行时偏移并定位逻辑类型。
+/// 从游戏文件重新计算布局与枚举目录，核对进程中的模块，推导运行时偏移并定位逻辑类型。
 fn locate(
     process: &GameProcess,
     install: &GameInstall,
     base: u64,
-) -> Result<RuntimeTypes, GameError> {
+) -> Result<(RuntimeTypes, EnumCatalog), GameError> {
     let model = GameModel::load(install)?;
     let logical = identify(&model)?;
     build_layouts(&model, &logical)?;
+    let catalog = enum_catalog(&model, &logical)?;
     verify_module_image(process, base, model.pe())?;
     let offsets = RuntimeOffsets::derive(model.pe())?;
     let plan = ReadPlan::build(&model, &logical)?;
@@ -86,7 +90,7 @@ fn locate(
         .collect();
     let runtime = RuntimeTypes::new(offsets, plan, expected);
     runtime.locate(process, &slots)?;
-    Ok(runtime)
+    Ok((runtime, catalog))
 }
 
 /// 与运行中游戏的只读连接。类型定位在连接时完成并缓存；游戏进程退出后失效，
@@ -97,6 +101,7 @@ pub struct GameConnection {
     process: GameProcess,
     base: u64,
     runtime: RuntimeTypes,
+    catalog: EnumCatalog,
 }
 
 impl GameConnection {
@@ -106,12 +111,13 @@ impl GameConnection {
         let pid = find_game_process(pid)?;
         let process = GameProcess::open(pid)?;
         let module = process.verify_paths(&install.root)?;
-        let runtime = locate(&process, &install, module.base)?;
+        let (runtime, catalog) = locate(&process, &install, module.base)?;
         Ok(Self {
             install,
             process,
             base: module.base,
             runtime,
+            catalog,
         })
     }
 
@@ -135,6 +141,11 @@ impl GameConnection {
         &self.runtime
     }
 
+    /// 规则引擎的枚举目录（连接时从 metadata 读出）。
+    pub fn catalog(&self) -> &EnumCatalog {
+        &self.catalog
+    }
+
     /// 读取快照。
     pub fn snapshot(&mut self) -> Result<Snapshot, GameError> {
         if !self.process.is_running() {
@@ -142,7 +153,7 @@ impl GameConnection {
         }
         let module = self.process.verify_paths(&self.install.root)?;
         if module.base != self.base {
-            self.runtime = locate(&self.process, &self.install, module.base)?;
+            (self.runtime, self.catalog) = locate(&self.process, &self.install, module.base)?;
             self.base = module.base;
         }
         capture(&self.process, &self.runtime, self.pid())
