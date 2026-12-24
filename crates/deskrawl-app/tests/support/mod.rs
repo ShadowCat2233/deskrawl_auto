@@ -1,0 +1,642 @@
+//! 接口集成测试的支撑：虚构数据的 `GameBackend` 测试替身、桌面替身、启动服务与原始 HTTP 客户端。
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use deskrawl_adapt::generate::build_package;
+use deskrawl_adapt::manifest::GAME_FILE_KEYS;
+use deskrawl_adapt::{
+    AdaptationData, GenerateOptions, RuntimeField, RuntimeType, SecretKey, sign_package,
+};
+use deskrawl_app::{App, AppError, AppParts, ConnectInfo, Desktop, GameBackend, routes};
+use deskrawl_core::{
+    Affix, Container, ContainerKind, EnumCatalog, EnumKind, Instance, InstanceState, ItemCatalog,
+    ItemDef, Slot, Snapshot,
+};
+use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
+use deskrawl_store::{DataDir, Store};
+use serde_json::Value;
+
+pub const CHINESE: &str = "Chinese (Simplified)";
+
+// ---- 临时目录 ----
+
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("deskrawl-app-test-{name}-{suffix}"));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---- 适配夹具 ----
+
+pub fn adapt_fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("deskrawl-adapt")
+        .join("tests")
+        .join("fixtures")
+}
+
+pub fn fixture_game_dir() -> PathBuf {
+    adapt_fixtures().join("game")
+}
+
+pub fn fixture_data() -> AdaptationData {
+    let mut files = BTreeMap::new();
+    for name in ["layouts.json", "statics.json", "enums.json"] {
+        let bytes = std::fs::read(adapt_fixtures().join("data").join(name)).unwrap();
+        files.insert(format!("data/{name}"), bytes);
+    }
+    AdaptationData::parse(&files).unwrap()
+}
+
+/// 在 `dir` 下写出由夹具生成、以新密钥签名的包目录；返回来源文本、签名者 id 与公钥。
+pub fn signed_package(dir: &Path, key_id: &str) -> (String, String) {
+    let game = fixture_game_dir();
+    let game_files = GAME_FILE_KEYS
+        .iter()
+        .map(|key| {
+            let path = game.join(key.replace('/', "\\"));
+            (
+                (*key).to_owned(),
+                deskrawl_game::sha256_file(&path).unwrap(),
+            )
+        })
+        .collect();
+    let options = GenerateOptions {
+        id: None,
+        revision: 1,
+        created_at: Some("2026-12-24T00:00:00Z".to_owned()),
+    };
+    let files = build_package(fixture_data(), game_files, "12345".to_owned(), &options)
+        .unwrap()
+        .files;
+    let key = SecretKey::generate().unwrap();
+    let signed = sign_package(files, &key, key_id, true).unwrap();
+    let out = dir.join(format!("package-{key_id}"));
+    signed.write_dir(&out).unwrap();
+    (
+        format!("dir:{}", out.display()),
+        key.public_key().to_base64(),
+    )
+}
+
+// ---- 游戏替身（全部为虚构数据） ----
+
+pub fn enum_catalog() -> EnumCatalog {
+    let mut catalog = EnumCatalog::new();
+    let list = |items: &[(&str, i64)]| -> Vec<(String, i64)> {
+        items.iter().map(|(n, v)| ((*n).to_owned(), *v)).collect()
+    };
+    catalog.insert(
+        EnumKind::ItemType,
+        list(&[("KindBlade", 1), ("KindPebble", 2)]),
+    );
+    catalog.insert(
+        EnumKind::EquipSlot,
+        list(&[("SlotNone", 0), ("SlotHand", 1)]),
+    );
+    catalog.insert(
+        EnumKind::Rarity,
+        list(&[("TierPlain", 0), ("TierGrand", 3)]),
+    );
+    catalog.insert(
+        EnumKind::HeroClass,
+        list(&[("ClassNone", 0), ("ClassFighter", 1)]),
+    );
+    catalog.insert(EnumKind::Stat, list(&[("StatMight", 1), ("StatGuard", 2)]));
+    catalog.insert(EnumKind::ModifierKind, list(&[("ModFlat", 0)]));
+    catalog
+}
+
+pub fn item_catalog() -> ItemCatalog {
+    let text = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(l, t)| ((*l).to_owned(), (*t).to_owned()))
+            .collect()
+    };
+    let mut catalog = ItemCatalog {
+        languages: vec!["English".to_owned(), CHINESE.to_owned()],
+        ..ItemCatalog::default()
+    };
+    catalog.definitions.insert(
+        "blade_alpha".to_owned(),
+        text(&[("English", "Alpha Blade"), (CHINESE, "阿尔法之刃")]),
+    );
+    catalog.definitions.insert(
+        "pebble_beta".to_owned(),
+        text(&[("English", "Beta Pebble"), (CHINESE, "贝塔石子")]),
+    );
+    catalog.stat_names.insert(
+        "StatMight".to_owned(),
+        text(&[("English", "Might"), (CHINESE, "力量")]),
+    );
+    catalog
+}
+
+pub fn snapshot(counter: u32) -> Snapshot {
+    let blade = Slot {
+        index: 0,
+        count: 1,
+        uid: Some("uid-1".to_owned()),
+        slot_locked: false,
+        item: Some(ItemDef {
+            asset: Some("blade_alpha".to_owned()),
+            item_type: 1,
+            equip_slot: 1,
+            base_rarity: 3,
+            class_mask: 1,
+            max_stack: 1,
+        }),
+        instance: InstanceState::Present(Instance {
+            item_level: 10,
+            rarity: 3,
+            locked: false,
+            affixes: vec![Affix {
+                stat: 1,
+                kind: 0,
+                value: Some(12.0),
+            }],
+            upgrade_level: None,
+            is_ancient: None,
+            is_black_mist: None,
+        }),
+        issues: Vec::new(),
+    };
+    let pebble = Slot {
+        index: 3,
+        count: 5,
+        uid: None,
+        slot_locked: false,
+        item: Some(ItemDef {
+            asset: Some("pebble_beta".to_owned()),
+            item_type: 2,
+            equip_slot: 0,
+            base_rarity: 0,
+            class_mask: 0,
+            max_stack: 99,
+        }),
+        instance: InstanceState::None,
+        issues: Vec::new(),
+    };
+    Snapshot {
+        captured_at: format!(
+            "2026-12-24T00:{:02}:{:02}.000Z",
+            counter / 60 % 60,
+            counter % 60
+        ),
+        complete: true,
+        issues: Vec::new(),
+        containers: vec![
+            Container {
+                kind: ContainerKind::Inventory,
+                available: true,
+                slot_count: 8,
+                slots: vec![blade, pebble],
+            },
+            Container {
+                kind: ContainerKind::Storage,
+                available: true,
+                slot_count: 4,
+                slots: Vec::new(),
+            },
+        ],
+    }
+}
+
+#[derive(Default)]
+pub struct Gate {
+    closed: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Gate {
+    pub fn hold(&self) {
+        *self.closed.lock().unwrap() = true;
+    }
+
+    pub fn release(&self) {
+        *self.closed.lock().unwrap() = false;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let guard = self.closed.lock().unwrap();
+        let _ = self
+            .changed
+            .wait_timeout_while(guard, Duration::from_secs(20), |closed| *closed)
+            .unwrap();
+    }
+}
+
+#[derive(Default)]
+pub struct FakeBackend {
+    pub connected: AtomicBool,
+    pub fail_connect: Mutex<Option<String>>,
+    pub lose_game: AtomicBool,
+    pub mismatched_runtime: AtomicBool,
+    pub snapshots: AtomicU32,
+    pub connects: AtomicU32,
+    pub gate: Gate,
+}
+
+impl FakeBackend {
+    fn require(&self) -> Result<(), AppError> {
+        if self.connected.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(AppError::NotConnected)
+        }
+    }
+}
+
+impl GameBackend for FakeBackend {
+    fn connect(&self, _pid: Option<u32>) -> Result<ConnectInfo, AppError> {
+        self.gate.pass();
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        if let Some(message) = self.fail_connect.lock().unwrap().clone() {
+            return Err(AppError::Game(message));
+        }
+        self.connected.store(true, Ordering::SeqCst);
+        Ok(ConnectInfo {
+            pid: 4242,
+            game_build: Some("777".to_owned()),
+        })
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, AppError> {
+        self.require()?;
+        if self.lose_game.load(Ordering::SeqCst) {
+            self.connected.store(false, Ordering::SeqCst);
+            return Err(AppError::GameLost { pid: 4242 });
+        }
+        let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
+        Ok(snapshot(n))
+    }
+
+    fn enum_catalog(&self) -> Result<EnumCatalog, AppError> {
+        self.require()?;
+        Ok(enum_catalog())
+    }
+
+    fn item_catalog(&self) -> Result<ItemCatalog, AppError> {
+        self.require()?;
+        Ok(item_catalog())
+    }
+
+    fn runtime_types(&self) -> Result<Vec<RuntimeType>, AppError> {
+        self.require()?;
+        let mut types: Vec<RuntimeType> = fixture_data()
+            .layouts
+            .types
+            .iter()
+            .map(|ty| RuntimeType {
+                key: ty.key.clone(),
+                namespace: ty.namespace.clone(),
+                name: ty.name.clone(),
+                fields: ty
+                    .fields
+                    .iter()
+                    .map(|f| RuntimeField {
+                        name: f.name.clone(),
+                        offset: f.offset,
+                        token: f.token,
+                        is_static: f.is_static,
+                    })
+                    .collect(),
+            })
+            .collect();
+        if self.mismatched_runtime.load(Ordering::SeqCst)
+            && let Some(field) = types.first_mut().and_then(|t| t.fields.first_mut())
+        {
+            field.offset += 8;
+        }
+        Ok(types)
+    }
+
+    fn game_dir(&self) -> Option<PathBuf> {
+        Some(fixture_game_dir())
+    }
+
+    fn disconnect(&self) {
+        self.connected.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+pub struct FakeDesktop {
+    pub window: AtomicBool,
+    pub activations: AtomicU32,
+    pub opened: Mutex<Vec<PathBuf>>,
+}
+
+impl Desktop for FakeDesktop {
+    fn open_folder(&self, path: &Path) -> Result<(), String> {
+        self.opened.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn activate_window(&self) -> bool {
+        self.activations.fetch_add(1, Ordering::SeqCst);
+        self.window.load(Ordering::SeqCst)
+    }
+}
+
+// ---- 服务 ----
+
+pub struct Harness {
+    pub port: u16,
+    pub token: String,
+    pub app: Arc<App>,
+    pub backend: Arc<FakeBackend>,
+    pub desktop: Arc<FakeDesktop>,
+    handle: ShutdownHandle,
+    thread: Option<JoinHandle<()>>,
+    pub dir: TempDir,
+}
+
+impl Harness {
+    pub fn start(name: &str) -> Self {
+        Self::start_with(TempDir::new(name), false)
+    }
+
+    pub fn start_with(dir: TempDir, offline: bool) -> Self {
+        let data = DataDir::resolve_from(Some(&dir.path().join("data")), None).unwrap();
+        let store = Store::open(data).unwrap();
+        let bound = Server::bind(ServerConfig {
+            port: 0,
+            version: "0.0.0-test".to_owned(),
+        })
+        .unwrap();
+        let backend = Arc::new(FakeBackend::default());
+        let desktop = Arc::new(FakeDesktop::default());
+        let app = App::new(AppParts {
+            store,
+            backend: backend.clone(),
+            desktop: desktop.clone(),
+            shutdown: bound.shutdown_handle(),
+            offline,
+        })
+        .unwrap();
+        let port = bound.local_port();
+        let token = bound.token().to_owned();
+        let handle = bound.shutdown_handle();
+        let bound = bound.with_api(routes::router(app.clone()));
+        let monitor_app = app.clone();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                monitor_app.spawn_monitor();
+                bound.serve().await.unwrap();
+            });
+        });
+        Self {
+            port,
+            token,
+            app,
+            backend,
+            desktop,
+            handle,
+            thread: Some(thread),
+            dir,
+        }
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    pub fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    pub fn get(&self, path: &str) -> Response {
+        self.send("GET", path, None)
+    }
+
+    pub fn post(&self, path: &str, body: &Value) -> Response {
+        self.send("POST", path, Some(body.to_string().as_bytes()))
+    }
+
+    pub fn send(&self, method: &str, path: &str, body: Option<&[u8]>) -> Response {
+        let host = self.host();
+        let token = self.token.clone();
+        request(
+            self.port,
+            method,
+            path,
+            &[("Host", &host), ("X-Assistant-Token", &token)],
+            body,
+        )
+    }
+
+    pub fn send_without_token(&self, method: &str, path: &str) -> Response {
+        let host = self.host();
+        request(self.port, method, path, &[("Host", &host)], Some(b"{}"))
+    }
+
+    pub fn state(&self) -> Value {
+        let response = self.get("/api/v1/state");
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json()
+    }
+
+    /// 等待某个操作结束，返回其记录。
+    pub fn wait_operation(&self, id: &str) -> Value {
+        let mut last = Value::Null;
+        let ok = wait_until(Duration::from_secs(20), || {
+            last = self.state()["operation"].clone();
+            last["id"] == id && last["status"] != "running"
+        });
+        assert!(ok, "操作 {id} 未结束：{last}");
+        last
+    }
+
+    pub fn connect(&self) -> Value {
+        let response = self.post("/api/v1/game/connect", &serde_json::json!({}));
+        assert_eq!(response.status, 202, "{}", response.text());
+        let id = response.json()["operation_id"].as_str().unwrap().to_owned();
+        let op = self.wait_operation(&id);
+        assert_eq!(op["status"], "done", "{op}");
+        assert!(wait_until(Duration::from_secs(10), || {
+            self.state()["catalog"]["status"] == "ready"
+        }));
+        op
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.backend.gate.release();
+        self.handle.trigger();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+// ---- HTTP 客户端 ----
+
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("响应体不是 JSON：{e}；{:?}", self.text()))
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn assert_error(&self, status: u16, code: &str) -> Value {
+        assert_eq!(self.status, status, "body: {}", self.text());
+        assert_eq!(
+            self.header("content-type"),
+            Some("application/json; charset=utf-8")
+        );
+        let value = self.json();
+        assert_eq!(value["error"]["code"], code, "{value}");
+        assert!(value["error"]["message"].is_string());
+        value
+    }
+}
+
+pub fn connect_stream(port: u16) -> TcpStream {
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+}
+
+pub fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Response {
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(body) = body {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let mut raw = head.into_bytes();
+    if let Some(body) = body {
+        raw.extend_from_slice(body);
+    }
+    let mut stream = connect_stream(port);
+    stream.write_all(&raw).unwrap();
+    read_response(&mut stream)
+}
+
+fn read_response(stream: &mut TcpStream) -> Response {
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("响应缺少头部结束标记");
+    let head = String::from_utf8(raw[..header_end].to_vec()).unwrap();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers: Vec<(String, String)> = lines
+        .map(|line| {
+            let (n, v) = line.split_once(':').unwrap();
+            (n.trim().to_owned(), v.trim().to_owned())
+        })
+        .collect();
+    let mut body = raw[header_end + 4..].to_vec();
+    let chunked = headers
+        .iter()
+        .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
+    if chunked {
+        body = dechunk(&body);
+    }
+    Response {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn dechunk(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let size_text = std::str::from_utf8(&data[..pos]).unwrap();
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap().trim(), 16).unwrap();
+        if size == 0 {
+            break;
+        }
+        let start = pos + 2;
+        out.extend_from_slice(&data[start..start + size]);
+        data = &data[start + size + 2..];
+    }
+    out
+}

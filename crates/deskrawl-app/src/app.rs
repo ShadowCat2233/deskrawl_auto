@@ -1,0 +1,1181 @@
+//! 应用状态（`docs/app-spec.md` 第 2 节）：文档、游戏连接、耗时操作、适配、监控与事件。
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use deskrawl_adapt::data::LayoutsData;
+use deskrawl_adapt::{
+    PackageInput, PackageSource, SignatureState, StepStatus, TrustDocument, TrustStore,
+    VerifyOptions, check_runtime, verify,
+};
+use deskrawl_core::{EnumCatalog, ItemCatalog, Preview, RuleSet, Snapshot, label_preview, preview};
+use deskrawl_http::ShutdownHandle;
+use deskrawl_store::{
+    ActionLog, DocumentKind, DocumentValue, Loaded, LogLevel, LogRecord, Store, StoreError,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, broadcast};
+
+use crate::backend::{Desktop, GameBackend};
+use crate::error::AppError;
+use crate::revision::{DocStatus, check_revision, current_revision};
+use crate::settings::{MonitorSettings, Settings, WindowSettings};
+
+const EVENT_CAPACITY: usize = 64;
+const MONITOR_IDLE: Duration = Duration::from_secs(3600);
+
+/// 推送给 `GET /api/v1/events` 订阅者的事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    /// 事件名：`state`、`operation` 或 `snapshot`。
+    pub name: &'static str,
+    /// JSON 文本。
+    pub data: String,
+}
+
+/// 耗时操作的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    /// 进行中。
+    Running,
+    /// 成功结束。
+    Done,
+    /// 失败。
+    Failed,
+}
+
+/// 一次耗时操作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperationRecord {
+    /// 操作 ID（UUID v4）。
+    pub id: String,
+    /// 种类：`connect`、`refresh`、`adapt_load` 或 `adapt_verify`。
+    pub kind: &'static str,
+    /// 状态。
+    pub status: OperationStatus,
+    /// 结果说明。
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GameState {
+    Disconnected,
+    Connecting,
+    Connected {
+        pid: u32,
+        game_build: Option<String>,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CatalogStatus {
+    None,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// 一条校验步骤记录，供 `GET /api/v1/adapt` 展示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepView {
+    /// 步骤序号（1–7）。
+    pub number: u8,
+    /// 机器可读的步骤名。
+    pub code: &'static str,
+    /// 步骤名称。
+    pub title: &'static str,
+    /// `passed`、`skipped` 或 `failed`。
+    pub status: &'static str,
+    /// 说明。
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePackage {
+    id: String,
+    revision: u64,
+    signer: Vec<String>,
+    source: String,
+    runtime_verified: bool,
+    layouts: LayoutsData,
+}
+
+impl ActivePackage {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "revision": self.revision,
+            "signer": self.signer,
+            "source": self.source,
+            "runtime_verified": self.runtime_verified,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct AdaptState {
+    package: Option<ActivePackage>,
+    message: Option<String>,
+    steps: Vec<StepView>,
+    checked_source: Option<String>,
+}
+
+struct Inner {
+    game: GameState,
+    snapshot: Option<Snapshot>,
+    enum_catalog: Option<EnumCatalog>,
+    item_catalog: Option<ItemCatalog>,
+    catalog: CatalogStatus,
+    settings: Settings,
+    settings_status: DocStatus,
+    rules: RuleSet,
+    rules_status: DocStatus,
+    operation: Option<OperationRecord>,
+    adapt: AdaptState,
+    monitor_error: Option<String>,
+    session: u64,
+}
+
+/// 构造 [`App`] 所需的组件。
+pub struct AppParts {
+    /// 数据目录中的文档存储。
+    pub store: Store,
+    /// 游戏访问。
+    pub backend: Arc<dyn GameBackend>,
+    /// 桌面集成。
+    pub desktop: Arc<dyn Desktop>,
+    /// 服务退出句柄（SSE 在退出时结束）。
+    pub shutdown: ShutdownHandle,
+    /// 命令行 `--offline`。
+    pub offline: bool,
+}
+
+/// 应用状态，由 `Arc` 共享；内部状态只在短时间内加锁，从不跨越 `.await` 持有。
+pub struct App {
+    store: Store,
+    log: ActionLog,
+    backend: Arc<dyn GameBackend>,
+    desktop: Arc<dyn Desktop>,
+    shutdown: ShutdownHandle,
+    offline_cli: bool,
+    inner: Mutex<Inner>,
+    documents: Mutex<()>,
+    events: broadcast::Sender<Event>,
+    monitor_wake: Notify,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 读取 settings；损坏或版本过新时使用默认值并报告状态。
+fn load_settings(store: &Store) -> Result<(Settings, DocStatus), AppError> {
+    match store.load(DocumentKind::Settings) {
+        Ok(Loaded::Missing) => Ok((Settings::default(), DocStatus::Ok)),
+        Ok(Loaded::Present(doc)) => match &doc.value {
+            DocumentValue::Json(value) => Ok(match Settings::from_value(value) {
+                Ok(settings) => (settings, DocStatus::Ok),
+                Err(_) => (Settings::default(), DocStatus::Corrupt),
+            }),
+            DocumentValue::Toml(_) => Ok((Settings::default(), DocStatus::Corrupt)),
+        },
+        Err(StoreError::Corrupt { .. } | StoreError::Migration { .. }) => {
+            Ok((Settings::default(), DocStatus::Corrupt))
+        }
+        Err(StoreError::TooNew { .. }) => Ok((Settings::default(), DocStatus::TooNew)),
+        Err(other) => Err(AppError::from_store(other)),
+    }
+}
+
+/// 读取规则文档；无法通过校验的文档视为损坏。
+fn load_rules(store: &Store) -> Result<(RuleSet, DocStatus), AppError> {
+    match store.load(DocumentKind::Rules) {
+        Ok(Loaded::Missing) => Ok((RuleSet::default(), DocStatus::Ok)),
+        Ok(Loaded::Present(doc)) => match &doc.value {
+            DocumentValue::Json(value) => Ok(match RuleSet::from_value(value) {
+                Ok(rules) => (rules, DocStatus::Ok),
+                Err(_) => (RuleSet::default(), DocStatus::Corrupt),
+            }),
+            DocumentValue::Toml(_) => Ok((RuleSet::default(), DocStatus::Corrupt)),
+        },
+        Err(StoreError::Corrupt { .. } | StoreError::Migration { .. }) => {
+            Ok((RuleSet::default(), DocStatus::Corrupt))
+        }
+        Err(StoreError::TooNew { .. }) => Ok((RuleSet::default(), DocStatus::TooNew)),
+        Err(other) => Err(AppError::from_store(other)),
+    }
+}
+
+/// 生成 UUID v4 文本。
+pub fn new_operation_id() -> Result<String, AppError> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| AppError::Internal(format!("无法生成随机数：{e}")))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+fn step_views(steps: &[deskrawl_adapt::StepRecord]) -> Vec<StepView> {
+    steps
+        .iter()
+        .map(|record| {
+            let (status, detail) = match &record.status {
+                StepStatus::Passed(d) => ("passed", d.clone()),
+                StepStatus::Skipped(d) => ("skipped", d.clone()),
+                StepStatus::Failed(d) => ("failed", d.clone()),
+            };
+            StepView {
+                number: record.step.number(),
+                code: record.step.code(),
+                title: record.step.title(),
+                status,
+                detail,
+            }
+        })
+        .collect()
+}
+
+fn runtime_step(result: &Result<(), deskrawl_adapt::AdaptError>) -> StepView {
+    let step = deskrawl_adapt::Step::Runtime;
+    let (status, detail) = match result {
+        Ok(()) => ("passed", "运行时布局与 layouts.json 一致".to_owned()),
+        Err(deskrawl_adapt::AdaptError::Rejected { reason, .. }) => ("failed", reason.clone()),
+        Err(other) => ("failed", other.to_string()),
+    };
+    StepView {
+        number: step.number(),
+        code: step.code(),
+        title: step.title(),
+        status,
+        detail,
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))?
+}
+
+impl App {
+    /// 加载 settings 与规则文档并构造应用状态。文档损坏时以默认值运行，不覆盖文件。
+    pub fn new(parts: AppParts) -> Result<Arc<Self>, AppError> {
+        let (settings, settings_status) = load_settings(&parts.store)?;
+        let (rules, rules_status) = load_rules(&parts.store)?;
+        let log = ActionLog::new(parts.store.data_dir());
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        Ok(Arc::new(Self {
+            store: parts.store,
+            log,
+            backend: parts.backend,
+            desktop: parts.desktop,
+            shutdown: parts.shutdown,
+            offline_cli: parts.offline,
+            inner: Mutex::new(Inner {
+                game: GameState::Disconnected,
+                snapshot: None,
+                enum_catalog: None,
+                item_catalog: None,
+                catalog: CatalogStatus::None,
+                settings,
+                settings_status,
+                rules,
+                rules_status,
+                operation: None,
+                adapt: AdaptState::default(),
+                monitor_error: None,
+                session: 0,
+            }),
+            documents: Mutex::new(()),
+            events,
+            monitor_wake: Notify::new(),
+        }))
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        lock(&self.inner)
+    }
+
+    /// 文档存储。
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// 桌面集成。
+    pub fn desktop(&self) -> &dyn Desktop {
+        self.desktop.as_ref()
+    }
+
+    /// 服务退出句柄。
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    /// 订阅事件。
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, name: &'static str, data: String) {
+        // 没有订阅者时发送失败，属于正常情况。
+        let _ = self.events.send(Event { name, data });
+    }
+
+    fn publish_state(&self) {
+        self.emit("state", self.state_json().to_string());
+    }
+
+    fn publish_operation(&self, op: &OperationRecord) {
+        self.emit("operation", json!(op).to_string());
+    }
+
+    fn publish_snapshot(&self, captured_at: &str) {
+        self.emit(
+            "snapshot",
+            json!({ "captured_at": captured_at }).to_string(),
+        );
+    }
+
+    /// 写操作日志。写入失败不影响已经完成的操作，因此忽略错误。
+    pub fn log(&self, category: &str, event: &str, message: String, fields: Value) {
+        let mut record = LogRecord::new(LogLevel::Info, category, event, message);
+        if let Value::Object(map) = fields {
+            record.fields = map;
+        }
+        let _ = self.log.append(record);
+    }
+
+    /// 操作日志。
+    pub fn action_log(&self) -> &ActionLog {
+        &self.log
+    }
+
+    /// 本次运行是否禁止远程请求（`--offline` 或 `network.enabled = false`）。
+    pub fn offline(&self) -> bool {
+        self.offline_cli || !self.inner().settings.network.enabled
+    }
+
+    /// 完整 state（`GET /api/v1/state` 与 `state` 事件）。
+    pub fn state_json(&self) -> Value {
+        let inner = self.inner();
+        let game = match &inner.game {
+            GameState::Disconnected => json!({ "status": "disconnected" }),
+            GameState::Connecting => json!({ "status": "connecting" }),
+            GameState::Connected { pid, game_build } => json!({
+                "status": "connected",
+                "pid": pid,
+                "game_build": game_build,
+                "snapshot_at": inner.snapshot.as_ref().map(|s| s.captured_at.clone()),
+            }),
+            GameState::Failed { message } => json!({ "status": "failed", "message": message }),
+        };
+        let (catalog_status, catalog_message) = match &inner.catalog {
+            CatalogStatus::None => ("none", None),
+            CatalogStatus::Loading => ("loading", None),
+            CatalogStatus::Ready => ("ready", None),
+            CatalogStatus::Failed(message) => ("failed", Some(message.clone())),
+        };
+        let languages = inner
+            .item_catalog
+            .as_ref()
+            .map(|c| c.languages.clone())
+            .unwrap_or_default();
+        json!({
+            "game": game,
+            "monitor": {
+                "enabled": inner.settings.monitor.enabled,
+                "interval_secs": inner.settings.monitor.interval_secs,
+                "error": inner.monitor_error,
+            },
+            "operation": inner.operation,
+            "adapt": adapt_json(&inner.adapt),
+            "catalog": {
+                "status": catalog_status,
+                "languages": languages,
+                "language": effective_language(&inner),
+                "message": catalog_message,
+            },
+            "documents": {
+                "settings": inner.settings_status,
+                "rules": inner.rules_status,
+            },
+            "offline": self.offline_cli || !inner.settings.network.enabled,
+            "write_allowed": false,
+        })
+    }
+
+    // ---- 耗时操作 ----
+
+    fn begin(&self, kind: &'static str) -> Result<OperationRecord, AppError> {
+        let op = {
+            let mut inner = self.inner();
+            if inner
+                .operation
+                .as_ref()
+                .is_some_and(|op| op.status == OperationStatus::Running)
+            {
+                return Err(AppError::Busy);
+            }
+            let op = OperationRecord {
+                id: new_operation_id()?,
+                kind,
+                status: OperationStatus::Running,
+                message: None,
+            };
+            inner.operation = Some(op.clone());
+            op
+        };
+        self.publish_operation(&op);
+        self.publish_state();
+        Ok(op)
+    }
+
+    fn finish(&self, id: &str, result: Result<String, String>) {
+        let op = {
+            let mut inner = self.inner();
+            let Some(op) = inner.operation.as_mut().filter(|op| op.id == id) else {
+                return;
+            };
+            match result {
+                Ok(message) => {
+                    op.status = OperationStatus::Done;
+                    op.message = Some(message);
+                }
+                Err(message) => {
+                    op.status = OperationStatus::Failed;
+                    op.message = Some(message);
+                }
+            }
+            op.clone()
+        };
+        self.publish_operation(&op);
+        self.publish_state();
+    }
+
+    fn require_idle(&self) -> Result<(), AppError> {
+        let busy = self
+            .inner()
+            .operation
+            .as_ref()
+            .is_some_and(|op| op.status == OperationStatus::Running);
+        if busy { Err(AppError::Busy) } else { Ok(()) }
+    }
+
+    // ---- 游戏连接 ----
+
+    /// 开始连接操作，返回操作 ID。
+    pub fn start_connect(self: &Arc<Self>, pid: Option<u32>) -> Result<String, AppError> {
+        let op = self.begin("connect")?;
+        let session = {
+            let mut inner = self.inner();
+            inner.session += 1;
+            inner.game = GameState::Connecting;
+            inner.snapshot = None;
+            inner.enum_catalog = None;
+            inner.item_catalog = None;
+            inner.catalog = CatalogStatus::None;
+            inner.monitor_error = None;
+            if let Some(package) = inner.adapt.package.as_mut() {
+                package.runtime_verified = false;
+            }
+            inner.session
+        };
+        self.publish_state();
+        let app = Arc::clone(self);
+        let id = op.id.clone();
+        tokio::spawn(async move {
+            let result = app.run_connect(pid, session).await;
+            app.finish(&id, result);
+        });
+        Ok(op.id)
+    }
+
+    async fn run_connect(
+        self: &Arc<Self>,
+        pid: Option<u32>,
+        session: u64,
+    ) -> Result<String, String> {
+        let backend = Arc::clone(&self.backend);
+        let outcome = blocking(move || {
+            let info = backend.connect(pid)?;
+            let catalog = backend.enum_catalog()?;
+            let snapshot = backend.snapshot()?;
+            let runtime = backend.runtime_types()?;
+            Ok((info, catalog, snapshot, runtime))
+        })
+        .await;
+        let (info, catalog, snapshot, runtime) = match outcome {
+            Ok(values) => values,
+            Err(error) => {
+                self.backend.disconnect();
+                let message = error.to_string();
+                let mut inner = self.inner();
+                if inner.session == session {
+                    inner.game = GameState::Failed {
+                        message: message.clone(),
+                    };
+                }
+                return Err(message);
+            }
+        };
+        let captured_at = snapshot.captured_at.clone();
+        let mut runtime_note = None;
+        {
+            let mut inner = self.inner();
+            inner.game = GameState::Connected {
+                pid: info.pid,
+                game_build: info.game_build.clone(),
+            };
+            inner.snapshot = Some(snapshot);
+            inner.enum_catalog = Some(catalog);
+            inner.catalog = CatalogStatus::Loading;
+            if let Some(package) = inner.adapt.package.clone() {
+                let result = check_runtime(&package.layouts, &runtime);
+                inner.adapt.steps.retain(|s| s.number != 7);
+                inner.adapt.steps.push(runtime_step(&result));
+                match result {
+                    Ok(()) => {
+                        if let Some(active) = inner.adapt.package.as_mut() {
+                            active.runtime_verified = true;
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!(
+                            "适配包 {} 未通过第 7 步，已回退到本机生成：{error}",
+                            package.id
+                        );
+                        inner.adapt.package = None;
+                        inner.adapt.message = Some(message.clone());
+                        runtime_note = Some(message);
+                    }
+                }
+            }
+        }
+        if let Some(note) = &runtime_note {
+            self.log("adapt", "package_rejected", note.clone(), json!({}));
+        }
+        self.publish_snapshot(&captured_at);
+        self.spawn_item_catalog(session);
+        self.monitor_wake.notify_one();
+        let mut message = format!("已连接游戏（PID {}）", info.pid);
+        if let Some(note) = runtime_note {
+            message.push('；');
+            message.push_str(&note);
+        }
+        Ok(message)
+    }
+
+    fn spawn_item_catalog(self: &Arc<Self>, session: u64) {
+        let app = Arc::clone(self);
+        tokio::spawn(async move {
+            let backend = Arc::clone(&app.backend);
+            let result = blocking(move || backend.item_catalog()).await;
+            {
+                let mut inner = app.inner();
+                if inner.session != session {
+                    return;
+                }
+                match result {
+                    Ok(catalog) => {
+                        inner.item_catalog = Some(catalog);
+                        inner.catalog = CatalogStatus::Ready;
+                    }
+                    Err(error) => inner.catalog = CatalogStatus::Failed(error.to_string()),
+                }
+            }
+            app.publish_state();
+        });
+    }
+
+    /// 断开连接。有操作进行中时返回 `busy`。
+    pub fn disconnect(&self) -> Result<(), AppError> {
+        self.require_idle()?;
+        self.backend.disconnect();
+        {
+            let mut inner = self.inner();
+            inner.session += 1;
+            inner.game = GameState::Disconnected;
+            inner.snapshot = None;
+            inner.enum_catalog = None;
+            inner.item_catalog = None;
+            inner.catalog = CatalogStatus::None;
+            inner.monitor_error = None;
+            if let Some(package) = inner.adapt.package.as_mut() {
+                package.runtime_verified = false;
+            }
+        }
+        self.publish_state();
+        Ok(())
+    }
+
+    fn connected_session(&self) -> Option<u64> {
+        let inner = self.inner();
+        matches!(inner.game, GameState::Connected { .. }).then_some(inner.session)
+    }
+
+    /// 开始刷新快照操作。
+    pub fn start_refresh(self: &Arc<Self>) -> Result<String, AppError> {
+        if self.connected_session().is_none() {
+            return Err(AppError::NotConnected);
+        }
+        let op = self.begin("refresh")?;
+        let app = Arc::clone(self);
+        let id = op.id.clone();
+        tokio::spawn(async move {
+            let result = app.refresh_snapshot().await.map_err(|e| e.to_string());
+            app.finish(&id, result.map(|at| format!("快照已更新（{at}）")));
+        });
+        Ok(op.id)
+    }
+
+    /// 读取一次快照并保存；返回快照时间。游戏退出时进入失败状态。
+    async fn refresh_snapshot(&self) -> Result<String, AppError> {
+        let session = self.connected_session().ok_or(AppError::NotConnected)?;
+        let backend = Arc::clone(&self.backend);
+        let result = blocking(move || backend.snapshot()).await;
+        let captured_at = {
+            let mut inner = self.inner();
+            if inner.session != session {
+                return Err(AppError::NotConnected);
+            }
+            match result {
+                Ok(snapshot) => {
+                    let at = snapshot.captured_at.clone();
+                    inner.snapshot = Some(snapshot);
+                    inner.monitor_error = None;
+                    at
+                }
+                Err(error) => {
+                    if let AppError::GameLost { .. } = error {
+                        inner.session += 1;
+                        inner.game = GameState::Failed {
+                            message: error.to_string(),
+                        };
+                        inner.snapshot = None;
+                        inner.enum_catalog = None;
+                        inner.item_catalog = None;
+                        inner.catalog = CatalogStatus::None;
+                    }
+                    drop(inner);
+                    self.publish_state();
+                    return Err(error);
+                }
+            }
+        };
+        self.publish_snapshot(&captured_at);
+        self.publish_state();
+        Ok(captured_at)
+    }
+
+    // ---- 监控 ----
+
+    /// 启动定时刷新任务；服务退出时结束。需要在 tokio 运行时中调用。
+    pub fn spawn_monitor(self: &Arc<Self>) {
+        let app = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let MonitorSettings {
+                    enabled,
+                    interval_secs,
+                } = app.inner().settings.monitor;
+                let wait = if enabled {
+                    Duration::from_secs(u64::from(interval_secs))
+                } else {
+                    MONITOR_IDLE
+                };
+                tokio::select! {
+                    () = app.shutdown.triggered() => break,
+                    () = app.monitor_wake.notified() => continue,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                if !enabled || app.connected_session().is_none() || app.require_idle().is_err() {
+                    continue;
+                }
+                if let Err(error) = app.refresh_snapshot().await {
+                    app.inner().monitor_error = Some(error.to_string());
+                    app.publish_state();
+                }
+            }
+        });
+    }
+
+    /// 修改监控设置：运行时立即生效，并尽量写入 settings。
+    pub fn set_monitor(&self, monitor: MonitorSettings) -> Result<Value, AppError> {
+        self.update_settings(None, false, |settings| {
+            settings.monitor = monitor;
+            Ok(())
+        })?;
+        self.log(
+            "settings",
+            "monitor_changed",
+            format!(
+                "监控{}，间隔 {} 秒",
+                if monitor.enabled { "开启" } else { "关闭" },
+                monitor.interval_secs
+            ),
+            json!({ "enabled": monitor.enabled, "interval_secs": monitor.interval_secs }),
+        );
+        Ok(json!({ "enabled": monitor.enabled, "interval_secs": monitor.interval_secs }))
+    }
+
+    // ---- 快照与预览 ----
+
+    /// 当前快照与按设置语言附加显示名的预览。
+    pub fn snapshot_with_preview(&self) -> Result<Value, AppError> {
+        let inner = self.inner();
+        let preview = labelled_preview(&inner, &inner.rules)?;
+        let snapshot = inner.snapshot.as_ref().ok_or(AppError::NotConnected)?;
+        Ok(json!({ "snapshot": snapshot, "preview": preview }))
+    }
+
+    /// 草稿规则集对当前快照的预览。
+    pub fn preview_rules(&self, rules: &RuleSet) -> Result<Value, AppError> {
+        let inner = self.inner();
+        let preview = labelled_preview(&inner, rules)?;
+        Ok(json!({ "preview": preview }))
+    }
+
+    /// 枚举目录（无连接时为 `None`）。
+    pub fn enum_catalog(&self) -> Option<EnumCatalog> {
+        self.inner().enum_catalog.clone()
+    }
+
+    /// `GET /api/v1/catalog` 的内容。
+    pub fn catalog_json(&self) -> Result<Value, AppError> {
+        let inner = self.inner();
+        let enums = inner.enum_catalog.as_ref().ok_or(AppError::NotConnected)?;
+        let language = effective_language(&inner);
+        let mut out = serde_json::Map::new();
+        for kind in deskrawl_core::EnumKind::ALL {
+            let name = match serde_json::to_value(kind) {
+                Ok(Value::String(name)) => name,
+                _ => continue,
+            };
+            let entries: Vec<Value> = enums
+                .constants(kind)
+                .iter()
+                .map(|(constant, value)| {
+                    let label = (kind == deskrawl_core::EnumKind::Stat)
+                        .then(|| {
+                            let catalog = inner.item_catalog.as_ref()?;
+                            catalog.stat_name(constant, language.as_deref()?)
+                        })
+                        .flatten();
+                    match label {
+                        Some(label) => json!({ "name": constant, "value": value, "label": label }),
+                        None => json!({ "name": constant, "value": value }),
+                    }
+                })
+                .collect();
+            out.insert(name, Value::Array(entries));
+        }
+        let languages = inner
+            .item_catalog
+            .as_ref()
+            .map(|c| c.languages.clone())
+            .unwrap_or_default();
+        Ok(json!({ "enums": out, "languages": languages, "language": language }))
+    }
+
+    // ---- 文档 ----
+
+    /// 当前规则文档。
+    pub fn rules(&self) -> RuleSet {
+        self.inner().rules.clone()
+    }
+
+    /// `GET /api/v1/rules` 的内容。
+    pub fn rules_json(&self) -> Result<Value, AppError> {
+        let revision = current_revision(&self.store, DocumentKind::Rules)?;
+        let inner = self.inner();
+        let compiled = match &inner.enum_catalog {
+            Some(catalog) => Some(
+                inner
+                    .rules
+                    .compile(catalog)
+                    .map_err(AppError::RuleInvalid)?,
+            ),
+            None => None,
+        };
+        let status: Vec<Value> = inner
+            .rules
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                let entry = compiled.as_ref().and_then(|c| c.rules.get(index));
+                let (valid, errors) = match entry.map(|e| &e.status) {
+                    Some(deskrawl_core::RuleStatus::Valid(_)) => (json!(true), json!([])),
+                    Some(deskrawl_core::RuleStatus::Invalid(errors)) => {
+                        (json!(false), json!(errors))
+                    }
+                    None => (Value::Null, json!([])),
+                };
+                json!({ "id": rule.id, "valid": valid, "errors": errors })
+            })
+            .collect();
+        Ok(json!({
+            "document": inner.rules,
+            "revision": revision,
+            "status": status,
+            "document_status": inner.rules_status,
+        }))
+    }
+
+    /// 在文档锁内核对 revision、计算新规则文档并保存；返回新 revision 与 `edit` 的附带结果。
+    pub fn update_rules<T>(
+        &self,
+        expected_revision: &str,
+        edit: impl FnOnce(&RuleSet, Option<&EnumCatalog>) -> Result<(RuleSet, T), AppError>,
+    ) -> Result<(String, T), AppError> {
+        let _guard = lock(&self.documents);
+        check_revision(&self.store, DocumentKind::Rules, expected_revision)?;
+        let (current, catalog) = {
+            let inner = self.inner();
+            (inner.rules.clone(), inner.enum_catalog.clone())
+        };
+        let (next, extra) = edit(&current, catalog.as_ref())?;
+        self.store.save_as(DocumentKind::Rules, &next)?;
+        let revision = current_revision(&self.store, DocumentKind::Rules)?;
+        {
+            let mut inner = self.inner();
+            inner.rules = next;
+            inner.rules_status = DocStatus::Ok;
+        }
+        self.publish_state();
+        Ok((revision, extra))
+    }
+
+    /// 当前 settings、revision 与状态。
+    pub fn settings_json(&self) -> Result<Value, AppError> {
+        let revision = current_revision(&self.store, DocumentKind::Settings)?;
+        let inner = self.inner();
+        Ok(json!({
+            "settings": inner.settings,
+            "revision": revision,
+            "status": inner.settings_status,
+        }))
+    }
+
+    /// 在文档锁内修改 settings 并保存。`expected_revision` 为 `None` 时不核对。
+    ///
+    /// `explicit` 表示用户明确要求保存（保存设置、重置区块）：此时总是写盘，损坏的文件由存储层
+    /// 先备份，版本过新的文件被拒绝。其他修改（监控开关、窗口位置）只在文档正常时写盘，
+    /// 否则只在内存中生效，以免覆盖待恢复的文件。
+    pub fn update_settings(
+        &self,
+        expected_revision: Option<&str>,
+        explicit: bool,
+        edit: impl FnOnce(&mut Settings) -> Result<(), AppError>,
+    ) -> Result<(Settings, String), AppError> {
+        let _guard = lock(&self.documents);
+        if let Some(expected) = expected_revision {
+            check_revision(&self.store, DocumentKind::Settings, expected)?;
+        }
+        let (mut next, status) = {
+            let inner = self.inner();
+            (inner.settings.clone(), inner.settings_status)
+        };
+        edit(&mut next)?;
+        next.validate().map_err(AppError::InvalidRequest)?;
+        let persist = explicit || status == DocStatus::Ok;
+        if persist {
+            self.store.save_as(DocumentKind::Settings, &next)?;
+        }
+        let revision = current_revision(&self.store, DocumentKind::Settings)?;
+        {
+            let mut inner = self.inner();
+            inner.settings = next.clone();
+            if persist {
+                inner.settings_status = DocStatus::Ok;
+            }
+        }
+        self.monitor_wake.notify_one();
+        self.publish_state();
+        Ok((next, revision))
+    }
+
+    /// 保存窗口位置与大小（窗口关闭时调用）；未变化时不写盘。
+    pub fn save_window(&self, window: WindowSettings) -> Result<(), AppError> {
+        if self.inner().settings.window == window {
+            return Ok(());
+        }
+        self.update_settings(None, false, |settings| {
+            settings.window = window;
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// 当前 settings。
+    pub fn settings(&self) -> Settings {
+        self.inner().settings.clone()
+    }
+
+    // ---- 适配与信任库 ----
+
+    /// 读取信任库；文件不存在时使用内置公钥。
+    pub fn load_trust(&self) -> Result<TrustStore, AppError> {
+        let unusable = |reason: String| AppError::Conflict(format!("信任库无法使用：{reason}"));
+        match self.store.load(DocumentKind::Trust) {
+            Ok(Loaded::Missing) => TrustStore::builtin(&deskrawl_adapt::time::now_rfc3339())
+                .map_err(|e| AppError::Internal(e.to_string())),
+            Ok(Loaded::Present(doc)) => {
+                let document: TrustDocument =
+                    doc.deserialize().map_err(|e| unusable(e.to_string()))?;
+                TrustStore::from_document(document).map_err(|e| unusable(e.to_string()))
+            }
+            Err(error) => Err(unusable(error.to_string())),
+        }
+    }
+
+    /// 修改并保存信任库。
+    pub fn update_trust<T>(
+        &self,
+        edit: impl FnOnce(&mut TrustStore) -> Result<T, AppError>,
+    ) -> Result<(TrustStore, T), AppError> {
+        let _guard = lock(&self.documents);
+        let mut trust = self.load_trust()?;
+        let extra = edit(&mut trust)?;
+        self.store
+            .save_as(DocumentKind::Trust, &trust.to_document())?;
+        Ok((trust, extra))
+    }
+
+    /// `GET /api/v1/adapt` 的内容。
+    pub fn adapt_json(&self) -> Value {
+        let inner = self.inner();
+        let mut value = adapt_json(&inner.adapt);
+        if let Value::Object(map) = &mut value {
+            map.insert("steps".to_owned(), json!(inner.adapt.steps));
+            map.insert(
+                "checked_source".to_owned(),
+                json!(inner.adapt.checked_source),
+            );
+            map.insert("sources".to_owned(), json!(inner.settings.adapt.sources));
+        }
+        value
+    }
+
+    /// 卸载适配包，回到本机生成。
+    pub fn unload_package(&self) -> Result<Value, AppError> {
+        self.require_idle()?;
+        let previous = {
+            let mut inner = self.inner();
+            inner.adapt.message = None;
+            inner.adapt.package.take()
+        };
+        if let Some(package) = previous {
+            self.log(
+                "adapt",
+                "package_unloaded",
+                format!("已卸载适配包 {}，回到本机生成", package.id),
+                json!({ "id": package.id }),
+            );
+        }
+        self.publish_state();
+        Ok(self.adapt_json())
+    }
+
+    /// 开始适配包校验（`load = false`）或加载（`load = true`）操作。
+    pub fn start_adapt(
+        self: &Arc<Self>,
+        source: PackageSource,
+        load: bool,
+    ) -> Result<String, AppError> {
+        if source.is_remote() && self.offline() {
+            return Err(AppError::Disabled(
+                "当前处于离线模式，不能使用 https: 来源".to_owned(),
+            ));
+        }
+        let op = self.begin(if load { "adapt_load" } else { "adapt_verify" })?;
+        let app = Arc::clone(self);
+        let id = op.id.clone();
+        tokio::spawn(async move {
+            let result = app.run_adapt(source, load).await;
+            app.finish(&id, result);
+        });
+        Ok(op.id)
+    }
+
+    async fn run_adapt(&self, source: PackageSource, load: bool) -> Result<String, String> {
+        let text = source.to_string();
+        let result = self.adapt_steps(&source, load).await;
+        let (event, level_message) = match (&result, load) {
+            (Ok(message), true) => ("package_loaded", message.clone()),
+            (Ok(message), false) => ("package_verified", message.clone()),
+            (Err(message), true) => ("package_load_failed", message.clone()),
+            (Err(message), false) => ("package_verify_failed", message.clone()),
+        };
+        self.log("adapt", event, level_message, json!({ "source": text }));
+        self.publish_state();
+        result
+    }
+
+    async fn adapt_steps(&self, source: &PackageSource, load: bool) -> Result<String, String> {
+        let text = source.to_string();
+        let input: PackageInput = if source.is_remote() {
+            source.fetch().await.map_err(|e| e.to_string())?
+        } else {
+            let local = source.clone();
+            blocking(move || Ok(local.read_local()))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?
+        };
+        let trust = self.load_trust().map_err(|e| e.to_string())?;
+        let backend = Arc::clone(&self.backend);
+        let report = blocking(move || {
+            let game_dir = backend.game_dir();
+            let options = VerifyOptions {
+                game_dir: game_dir.as_deref(),
+                ..VerifyOptions::trusted(&trust)
+            };
+            Ok(verify(&input, &options))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let steps = step_views(&report.steps);
+        {
+            let mut inner = self.inner();
+            inner.adapt.steps = steps;
+            inner.adapt.checked_source = Some(text.clone());
+        }
+        let package = match report.outcome {
+            Ok(package) => package,
+            Err(error) => {
+                let message = format!("适配包未通过校验：{error}");
+                if load {
+                    self.inner().adapt.message = Some(message.clone());
+                }
+                return Err(message);
+            }
+        };
+        if !package.game_verified {
+            let message = "找不到游戏安装目录，未执行第 6 步".to_owned();
+            if load {
+                self.inner().adapt.message = Some(format!("适配包未加载：{message}"));
+                return Err(message);
+            }
+            return Ok(format!(
+                "适配包 {} 通过第 1–5 步；{message}",
+                package.manifest.id
+            ));
+        }
+        if !load {
+            return Ok(format!(
+                "适配包 {} 修订 {} 通过第 1–6 步",
+                package.manifest.id, package.manifest.revision
+            ));
+        }
+        let mut active = ActivePackage {
+            id: package.manifest.id.clone(),
+            revision: package.manifest.revision,
+            signer: package
+                .signatures
+                .iter()
+                .filter(|s| s.state == SignatureState::Verified)
+                .map(|s| s.key_id.clone())
+                .collect(),
+            source: text,
+            runtime_verified: false,
+            layouts: package.data.layouts,
+        };
+        if self.connected_session().is_some() {
+            let backend = Arc::clone(&self.backend);
+            let runtime = blocking(move || backend.runtime_types())
+                .await
+                .map_err(|e| e.to_string())?;
+            let result = check_runtime(&active.layouts, &runtime);
+            let mut inner = self.inner();
+            inner.adapt.steps.retain(|s| s.number != 7);
+            inner.adapt.steps.push(runtime_step(&result));
+            if let Err(error) = result {
+                let message = format!("适配包未通过第 7 步，继续使用本机生成：{error}");
+                inner.adapt.message = Some(message.clone());
+                return Err(message);
+            }
+            active.runtime_verified = true;
+        }
+        let message = format!(
+            "已加载适配包 {} 修订 {}{}",
+            active.id,
+            active.revision,
+            if active.runtime_verified {
+                ""
+            } else {
+                "；连接游戏时执行第 7 步"
+            }
+        );
+        let mut inner = self.inner();
+        inner.adapt.package = Some(active);
+        inner.adapt.message = None;
+        Ok(message)
+    }
+}
+
+fn adapt_json(adapt: &AdaptState) -> Value {
+    match &adapt.package {
+        Some(package) => json!({
+            "source": "package",
+            "package": package.to_json(),
+            "message": adapt.message,
+        }),
+        None => json!({ "source": "local", "package": null, "message": adapt.message }),
+    }
+}
+
+fn effective_language(inner: &Inner) -> Option<String> {
+    inner.settings.language.clone().or_else(|| {
+        inner
+            .item_catalog
+            .as_ref()
+            .and_then(|c| c.default_language().map(str::to_owned))
+    })
+}
+
+fn labelled_preview(inner: &Inner, rules: &RuleSet) -> Result<Preview, AppError> {
+    let (Some(snapshot), Some(catalog)) = (&inner.snapshot, &inner.enum_catalog) else {
+        return Err(AppError::NotConnected);
+    };
+    let compiled = rules.compile(catalog).map_err(AppError::RuleInvalid)?;
+    let result = preview(snapshot, &compiled, catalog);
+    Ok(match &inner.item_catalog {
+        Some(items) => label_preview(result, items, inner.settings.language.as_deref()),
+        None => result,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_ids_are_uuid_v4() {
+        let id = new_operation_id().unwrap();
+        assert_eq!(id.len(), 36);
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
+        assert!(parts[2].starts_with('4'));
+        assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
+        assert_ne!(id, new_operation_id().unwrap());
+    }
+}

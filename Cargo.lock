@@ -288,6 +288,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskrawl-app"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "deskrawl-adapt",
+ "deskrawl-core",
+ "deskrawl-game",
+ "deskrawl-http",
+ "deskrawl-store",
+ "getrandom 0.4.4",
+ "http-body",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "deskrawl-core"
 version = "0.1.0"
 dependencies = [

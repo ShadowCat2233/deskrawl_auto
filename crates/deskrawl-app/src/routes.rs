@@ -1,0 +1,480 @@
+//! `docs/app-spec.md` 第 3.2 节的接口。由 `deskrawl-http` 挂到 `/api/v1/` 下，
+//! 安全检查、请求体规范化（POST 请求体总是 JSON 对象）与通用响应头由其统一处理。
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::response::Response;
+use axum::routing::{get, post};
+use deskrawl_adapt::{PackageSource, TrustedKey};
+use deskrawl_http::json_value_response;
+use serde_json::{Map, Value, json};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::app::App;
+use crate::error::AppError;
+use crate::query::parse_log_query;
+use crate::rules_ops::{self, ImportMode};
+use crate::settings::{MonitorSettings, Settings, check_interval};
+use crate::sse::{self, SseBody};
+
+type AppState = State<Arc<App>>;
+type ApiResult = Result<Response, AppError>;
+
+const SSE_BUFFER: usize = 16;
+
+/// 构造全部接口的路由（路径相对 `/api/v1`）。
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/state", get(state))
+        .route("/events", get(events))
+        .route("/game/connect", post(game_connect))
+        .route("/game/disconnect", post(game_disconnect))
+        .route("/game/refresh", post(game_refresh))
+        .route("/game/snapshot", get(game_snapshot))
+        .route("/catalog", get(catalog))
+        .route("/rules", get(rules))
+        .route("/rules/save", post(rules_save))
+        .route("/rules/delete", post(rules_delete))
+        .route("/rules/reorder", post(rules_reorder))
+        .route("/rules/import", post(rules_import))
+        .route("/rules/export", get(rules_export))
+        .route("/rules/preview", post(rules_preview))
+        .route("/adapt", get(adapt_get).post(adapt_post))
+        .route("/adapt/trust", get(trust_get).post(trust_post))
+        .route("/monitor", post(monitor))
+        .route("/settings", get(settings_get).post(settings_post))
+        .route("/settings/reset", post(settings_reset))
+        .route("/settings/open-folder", post(open_folder))
+        .route("/logs", get(logs))
+        .route("/window/activate", post(window_activate))
+        .with_state(app)
+}
+
+fn ok(value: &Value) -> ApiResult {
+    Ok(json_value_response(StatusCode::OK, value))
+}
+
+fn accepted(operation_id: &str) -> ApiResult {
+    Ok(json_value_response(
+        StatusCode::ACCEPTED,
+        &json!({ "operation_id": operation_id }),
+    ))
+}
+
+fn object(body: &[u8]) -> Result<Map<String, Value>, AppError> {
+    match serde_json::from_slice(body) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(AppError::InvalidRequest("请求体应为 JSON 对象".to_owned())),
+    }
+}
+
+fn required<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, AppError> {
+    map.get(key)
+        .ok_or_else(|| AppError::InvalidRequest(format!("缺少字段 {key}")))
+}
+
+fn string<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, AppError> {
+    required(map, key)?
+        .as_str()
+        .ok_or_else(|| AppError::InvalidRequest(format!("{key} 应为字符串")))
+}
+
+fn optional_string<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, AppError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(AppError::InvalidRequest(format!("{key} 应为字符串"))),
+    }
+}
+
+fn boolean(map: &Map<String, Value>, key: &str) -> Result<bool, AppError> {
+    required(map, key)?
+        .as_bool()
+        .ok_or_else(|| AppError::InvalidRequest(format!("{key} 应为布尔值")))
+}
+
+fn optional_u32(map: &Map<String, Value>, key: &str) -> Result<Option<u32>, AppError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| AppError::InvalidRequest(format!("{key} 应为非负整数"))),
+    }
+}
+
+fn require_object<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, AppError> {
+    let value = required(map, key)?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err(AppError::InvalidRequest(format!("{key} 应为 JSON 对象")))
+    }
+}
+
+// ---- 状态与事件 ----
+
+async fn state(State(app): AppState) -> ApiResult {
+    ok(&app.state_json())
+}
+
+async fn events(State(app): AppState) -> Response {
+    let mut receiver = app.subscribe();
+    let (sender, body) = mpsc::channel(SSE_BUFFER);
+    let initial = sse::frame("state", &app.state_json().to_string());
+    let shutdown = app.shutdown_handle();
+    tokio::spawn(async move {
+        if sender.send(initial).await.is_err() {
+            return;
+        }
+        let start = tokio::time::Instant::now() + sse::HEARTBEAT;
+        let mut heartbeat = tokio::time::interval_at(start, sse::HEARTBEAT);
+        loop {
+            let frame = tokio::select! {
+                () = shutdown.triggered() => break,
+                _ = heartbeat.tick() => Bytes::from_static(sse::PING_FRAME),
+                event = receiver.recv() => match event {
+                    Ok(event) => sse::frame(event.name, &event.data),
+                    // 订阅者落后时丢失的中间事件以一次完整 state 补齐。
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        sse::frame("state", &app.state_json().to_string())
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            if sender.send(frame).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut response = Response::new(Body::new(SseBody::new(body)));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response
+}
+
+// ---- 游戏 ----
+
+async fn game_connect(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let pid = optional_u32(&map, "pid")?;
+    if pid == Some(0) {
+        return Err(AppError::InvalidRequest("pid 应为正整数".to_owned()));
+    }
+    accepted(&app.start_connect(pid)?)
+}
+
+async fn game_disconnect(State(app): AppState) -> ApiResult {
+    app.disconnect()?;
+    ok(&json!({ "ok": true }))
+}
+
+async fn game_refresh(State(app): AppState) -> ApiResult {
+    accepted(&app.start_refresh()?)
+}
+
+async fn game_snapshot(State(app): AppState) -> ApiResult {
+    ok(&app.snapshot_with_preview()?)
+}
+
+async fn catalog(State(app): AppState) -> ApiResult {
+    ok(&app.catalog_json()?)
+}
+
+// ---- 规则 ----
+
+async fn rules(State(app): AppState) -> ApiResult {
+    ok(&app.rules_json()?)
+}
+
+async fn rules_save(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let rule = require_object(&map, "rule")?;
+    let expected = string(&map, "expected_revision")?;
+    let (revision, saved) = app.update_rules(expected, |current, catalog| {
+        let (next, index) = rules_ops::upsert(current, rule)?;
+        if let Some(catalog) = catalog {
+            let compiled = next.compile(catalog).map_err(AppError::RuleInvalid)?;
+            rules_ops::require_resolved(&compiled, index, "rule")?;
+        }
+        let saved = next.rules.get(index).cloned();
+        Ok((next, saved))
+    })?;
+    let id = saved.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+    app.log(
+        "rules",
+        "rule_saved",
+        format!("保存规则 {id}"),
+        json!({ "id": id, "revision": revision }),
+    );
+    ok(&json!({ "rule": saved, "revision": revision }))
+}
+
+async fn rules_delete(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let ids = rules_ops::parse_ids(map.get("ids"))?;
+    let expected = string(&map, "expected_revision")?;
+    let (revision, ()) = app.update_rules(expected, |current, _| {
+        Ok((rules_ops::delete(current, &ids)?, ()))
+    })?;
+    app.log(
+        "rules",
+        "rules_deleted",
+        format!("删除规则 {}", ids.join("、")),
+        json!({ "ids": ids, "revision": revision }),
+    );
+    ok(&json!({ "deleted": ids.len(), "revision": revision }))
+}
+
+async fn rules_reorder(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let ids = rules_ops::parse_ids(map.get("ids"))?;
+    let expected = string(&map, "expected_revision")?;
+    let (revision, ()) = app.update_rules(expected, |current, _| {
+        Ok((rules_ops::reorder(current, &ids)?, ()))
+    })?;
+    app.log(
+        "rules",
+        "rules_reordered",
+        "调整规则顺序".to_owned(),
+        json!({ "ids": ids, "revision": revision }),
+    );
+    ok(&json!({ "revision": revision }))
+}
+
+async fn rules_import(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let document = required(&map, "document")?;
+    let mode = match string(&map, "mode")? {
+        "append" => ImportMode::Append,
+        "replace" => ImportMode::Replace,
+        other => {
+            return Err(AppError::InvalidRequest(format!(
+                "mode 应为 append 或 replace，实际为 {other}"
+            )));
+        }
+    };
+    let expected = string(&map, "expected_revision")?;
+    let (revision, (imported, renamed)) = app.update_rules(expected, |current, _| {
+        let result = rules_ops::import(current, document, mode)?;
+        Ok((result.rules, (result.imported, result.renamed)))
+    })?;
+    let renamed: Vec<Value> = renamed
+        .iter()
+        .map(|(from, to)| json!({ "from": from, "to": to }))
+        .collect();
+    app.log(
+        "rules",
+        "rules_imported",
+        format!(
+            "导入 {imported} 条规则（{}）",
+            if mode == ImportMode::Append {
+                "追加"
+            } else {
+                "替换"
+            }
+        ),
+        json!({ "imported": imported, "renamed": renamed, "revision": revision }),
+    );
+    ok(&json!({ "imported": imported, "renamed": renamed, "revision": revision }))
+}
+
+async fn rules_export(State(app): AppState) -> ApiResult {
+    let mut text = serde_json::to_string_pretty(&app.rules())
+        .map_err(|e| AppError::Internal(format!("规则文档序列化失败：{e}")))?;
+    text.push('\n');
+    let mut response = Response::new(Body::from(text));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"rules.json\""),
+    );
+    Ok(response)
+}
+
+async fn rules_preview(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let rule = require_object(&map, "rule")?;
+    let draft = rules_ops::draft(&app.rules(), rule)?;
+    let catalog = app.enum_catalog().ok_or(AppError::NotConnected)?;
+    let compiled = draft.compile(&catalog).map_err(AppError::RuleInvalid)?;
+    rules_ops::require_resolved(&compiled, 0, "rule")?;
+    ok(&app.preview_rules(&draft)?)
+}
+
+// ---- 适配 ----
+
+async fn adapt_get(State(app): AppState) -> ApiResult {
+    ok(&app.adapt_json())
+}
+
+async fn adapt_post(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let action = string(&map, "action")?;
+    let source = || -> Result<PackageSource, AppError> {
+        let text = optional_string(&map, "source")?
+            .ok_or_else(|| AppError::InvalidRequest(format!("{action} 需要 source")))?;
+        PackageSource::parse(text).map_err(|e| AppError::InvalidRequest(e.to_string()))
+    };
+    match action {
+        "load" => accepted(&app.start_adapt(source()?, true)?),
+        "verify" => accepted(&app.start_adapt(source()?, false)?),
+        "unload" => ok(&app.unload_package()?),
+        other => Err(AppError::InvalidRequest(format!(
+            "action 应为 load、unload 或 verify，实际为 {other}"
+        ))),
+    }
+}
+
+fn trust_json(trust: &deskrawl_adapt::TrustStore) -> Value {
+    json!({ "keys": trust.keys() })
+}
+
+async fn trust_get(State(app): AppState) -> ApiResult {
+    ok(&trust_json(&app.load_trust()?))
+}
+
+async fn trust_post(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    if map.get("confirm") != Some(&Value::Bool(true)) {
+        return Err(AppError::InvalidRequest(
+            "修改信任库需要 confirm: true".to_owned(),
+        ));
+    }
+    let action = string(&map, "action")?;
+    let id = string(&map, "id")?;
+    match action {
+        "add" => {
+            let public_key = string(&map, "public_key")?;
+            let label = optional_string(&map, "label")?.unwrap_or("");
+            let key = TrustedKey::new(id, label, public_key, &deskrawl_adapt::time::now_rfc3339())
+                .map_err(|e| AppError::InvalidRequest(e.to_string()))?;
+            let (trust, ()) = app.update_trust(|trust| {
+                trust
+                    .add(key)
+                    .map_err(|e| AppError::InvalidRequest(e.to_string()))
+            })?;
+            app.log(
+                "adapt",
+                "trust_added",
+                format!("信任库加入公钥 {id}"),
+                json!({ "id": id, "label": label }),
+            );
+            ok(&trust_json(&trust))
+        }
+        "remove" => {
+            let (trust, removed) = app.update_trust(|trust| {
+                if trust.get(id).is_none() {
+                    return Err(AppError::NotFound(format!("信任库中没有 id {id}")));
+                }
+                trust
+                    .remove(id)
+                    .map_err(|e| AppError::InvalidRequest(e.to_string()))
+            })?;
+            app.log(
+                "adapt",
+                "trust_removed",
+                format!("信任库删除公钥 {}", removed.id),
+                json!({ "id": removed.id }),
+            );
+            ok(&trust_json(&trust))
+        }
+        other => Err(AppError::InvalidRequest(format!(
+            "action 应为 add 或 remove，实际为 {other}"
+        ))),
+    }
+}
+
+// ---- 监控与设置 ----
+
+async fn monitor(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let enabled = boolean(&map, "enabled")?;
+    let current = app.settings().monitor;
+    let interval_secs = optional_u32(&map, "interval_secs")?.unwrap_or(current.interval_secs);
+    check_interval(interval_secs).map_err(AppError::InvalidRequest)?;
+    let monitor = app.set_monitor(MonitorSettings {
+        enabled,
+        interval_secs,
+    })?;
+    ok(&json!({ "monitor": monitor }))
+}
+
+async fn settings_get(State(app): AppState) -> ApiResult {
+    ok(&app.settings_json()?)
+}
+
+async fn settings_post(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let next =
+        Settings::from_value(required(&map, "settings")?).map_err(AppError::InvalidRequest)?;
+    let expected = string(&map, "expected_revision")?;
+    let (settings, revision) = app.update_settings(Some(expected), true, |settings| {
+        *settings = next;
+        Ok(())
+    })?;
+    app.log(
+        "settings",
+        "settings_saved",
+        "保存设置".to_owned(),
+        json!({ "revision": revision }),
+    );
+    ok(&json!({ "settings": settings, "revision": revision }))
+}
+
+async fn settings_reset(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let section = string(&map, "section")?.to_owned();
+    let (settings, revision) = app.update_settings(None, true, |settings| {
+        settings
+            .reset_section(&section)
+            .map_err(AppError::InvalidRequest)
+    })?;
+    app.log(
+        "settings",
+        "settings_reset",
+        format!("重置设置区块 {section}"),
+        json!({ "section": section, "revision": revision }),
+    );
+    ok(&json!({ "settings": settings, "revision": revision }))
+}
+
+async fn open_folder(State(app): AppState) -> ApiResult {
+    let root = app.store().data_dir().root().to_path_buf();
+    app.desktop()
+        .open_folder(&root)
+        .map_err(AppError::Internal)?;
+    ok(&json!({ "ok": true }))
+}
+
+// ---- 日志与窗口 ----
+
+async fn logs(State(app): AppState, uri: Uri) -> ApiResult {
+    let query = parse_log_query(uri.query())?;
+    let result = app.action_log().query(&query)?;
+    ok(&json!({ "entries": result.entries, "skipped_lines": result.skipped_lines }))
+}
+
+async fn window_activate(State(app): AppState) -> ApiResult {
+    if app.desktop().activate_window() {
+        ok(&json!({ "ok": true }))
+    } else {
+        Err(AppError::Disabled(
+            "无窗口模式下没有可激活的窗口".to_owned(),
+        ))
+    }
+}

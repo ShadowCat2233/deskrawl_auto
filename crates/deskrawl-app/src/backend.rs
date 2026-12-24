@@ -1,0 +1,165 @@
+//! 游戏访问的抽象（`docs/app-spec.md` 第 2 节 `GameBackend`）与基于 `GameConnection` 的实现。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use deskrawl_adapt::{RuntimeField, RuntimeType};
+use deskrawl_core::{EnumCatalog, ItemCatalog, Snapshot};
+use deskrawl_game::{GameConnection, GameError, GameInstall, steam_build_id};
+
+use crate::error::AppError;
+
+/// 连接成功后的游戏信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectInfo {
+    /// 游戏进程 PID。
+    pub pid: u32,
+    /// Steam 构建号（读不到时为 `None`）。
+    pub game_build: Option<String>,
+}
+
+/// 游戏访问。所有方法都是阻塞调用，应用只在专用阻塞线程中调用它们。
+///
+/// 与规范草案相比，目录拆为 [`GameBackend::enum_catalog`] 与 [`GameBackend::item_catalog`]：
+/// 枚举目录在连接时立即可用，物品目录较慢，在连接后于后台加载。
+/// [`GameBackend::runtime_types`] 与 [`GameBackend::game_dir`] 供适配包第 6、7 步使用。
+pub trait GameBackend: Send + Sync {
+    /// 连接游戏；`pid` 为空时要求恰好一个游戏进程。已有连接时先断开。
+    fn connect(&self, pid: Option<u32>) -> Result<ConnectInfo, AppError>;
+    /// 读取快照。游戏进程已退出时返回 [`AppError::GameLost`] 并断开。
+    fn snapshot(&self) -> Result<Snapshot, AppError>;
+    /// 规则引擎的枚举目录。
+    fn enum_catalog(&self) -> Result<EnumCatalog, AppError>;
+    /// 物品目录（显示名）。
+    fn item_catalog(&self) -> Result<ItemCatalog, AppError>;
+    /// 运行时观察到的逻辑类型布局（GAP 第 7 步）。
+    fn runtime_types(&self) -> Result<Vec<RuntimeType>, AppError>;
+    /// 游戏安装目录（GAP 第 6 步）；无法确定时为 `None`。
+    fn game_dir(&self) -> Option<PathBuf>;
+    /// 断开连接；未连接时什么也不做。
+    fn disconnect(&self);
+}
+
+/// 基于 `deskrawl-game` 只读连接的实现。
+pub struct GameReader {
+    game_dir: Option<PathBuf>,
+    catalog_cache: PathBuf,
+    connection: Mutex<Option<GameConnection>>,
+}
+
+impl GameReader {
+    /// `game_dir` 覆盖自动定位；`catalog_cache` 为物品目录缓存文件（位于数据目录 `runtime` 下）。
+    pub fn new(game_dir: Option<PathBuf>, catalog_cache: PathBuf) -> Self {
+        Self {
+            game_dir,
+            catalog_cache,
+            connection: Mutex::new(None),
+        }
+    }
+
+    fn connection(&self) -> MutexGuard<'_, Option<GameConnection>> {
+        self.connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn with_connection<T>(
+        &self,
+        f: impl FnOnce(&mut GameConnection) -> Result<T, GameError>,
+    ) -> Result<T, AppError> {
+        let mut guard = self.connection();
+        let connection = guard.as_mut().ok_or(AppError::NotConnected)?;
+        match f(connection) {
+            Ok(value) => Ok(value),
+            Err(GameError::ProcessExited { pid }) => {
+                *guard = None;
+                Err(AppError::GameLost { pid })
+            }
+            Err(other) => Err(AppError::Game(other.to_string())),
+        }
+    }
+}
+
+impl GameBackend for GameReader {
+    fn connect(&self, pid: Option<u32>) -> Result<ConnectInfo, AppError> {
+        let mut guard = self.connection();
+        *guard = None;
+        let connection = GameConnection::connect(self.game_dir.as_deref(), pid)
+            .map_err(|e| AppError::Game(e.to_string()))?;
+        let info = ConnectInfo {
+            pid: connection.pid(),
+            game_build: steam_build_id(connection.game_dir()),
+        };
+        *guard = Some(connection);
+        Ok(info)
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, AppError> {
+        self.with_connection(|c| c.snapshot().map(|s| s.to_core()))
+    }
+
+    fn enum_catalog(&self) -> Result<EnumCatalog, AppError> {
+        self.with_connection(|c| Ok(c.catalog().clone()))
+    }
+
+    fn item_catalog(&self) -> Result<ItemCatalog, AppError> {
+        let cache = self.catalog_cache.as_path();
+        self.with_connection(|c| c.item_catalog(Some(cache)).map(|load| load.catalog))
+    }
+
+    fn runtime_types(&self) -> Result<Vec<RuntimeType>, AppError> {
+        self.with_connection(|c| Ok(runtime_types_of(&c.layouts().layouts.types)))
+    }
+
+    fn game_dir(&self) -> Option<PathBuf> {
+        if let Some(connection) = self.connection().as_ref() {
+            return Some(connection.game_dir().to_path_buf());
+        }
+        GameInstall::locate(self.game_dir.as_deref())
+            .ok()
+            .map(|install| install.root)
+    }
+
+    fn disconnect(&self) {
+        *self.connection() = None;
+    }
+}
+
+/// 把连接时推导并已与进程核对的布局整理为第 7 步的运行时记录。
+pub fn runtime_types_of(types: &[deskrawl_game::layouts::TypeLayout]) -> Vec<RuntimeType> {
+    types
+        .iter()
+        .map(|ty| RuntimeType {
+            key: ty.key.clone(),
+            namespace: ty.namespace.clone(),
+            name: ty.name.clone(),
+            fields: ty
+                .fields
+                .iter()
+                .map(|f| RuntimeField {
+                    name: f.name.clone(),
+                    offset: f.offset,
+                    token: f.token,
+                    is_static: f.is_static,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// 桌面集成：打开文件夹、激活窗口。由可执行文件按运行模式提供。
+pub trait Desktop: Send + Sync {
+    /// 用资源管理器打开目录。
+    fn open_folder(&self, path: &Path) -> Result<(), String>;
+    /// 把窗口置前；无窗口模式返回 `false`。
+    fn activate_window(&self) -> bool;
+}
+
+/// 用资源管理器打开目录（不等待其退出；资源管理器的退出码不表示成败）。
+pub fn open_in_explorer(path: &Path) -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("无法启动资源管理器：{e}"))
+}

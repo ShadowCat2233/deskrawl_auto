@@ -1,0 +1,49 @@
+//! deskrawl_auto 应用后端。
+//!
+//! 本 crate 实现 `docs/app-spec.md` 第 2、3 节：应用状态（游戏连接、快照、目录、适配、监控、
+//! 耗时操作）、settings 文档，以及挂在 `/api/v1/` 下的全部本机接口与 SSE 事件。
+//! 游戏访问经 [`GameBackend`] 抽象，桌面集成经 [`Desktop`] 抽象，便于用测试替身驱动接口。
+//! 只读：不对游戏进行任何写操作。
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use deskrawl_app::{App, AppParts, GameReader, routes};
+//! # fn run(store: deskrawl_store::Store, desktop: Arc<dyn deskrawl_app::Desktop>)
+//! #     -> Result<(), Box<dyn std::error::Error>> {
+//! let bound = deskrawl_http::Server::bind(deskrawl_http::ServerConfig {
+//!     port: 0,
+//!     version: "0.1.0".to_owned(),
+//! })?;
+//! let cache = store.data_dir().runtime_dir().join("item-catalog.json");
+//! let app = App::new(AppParts {
+//!     store,
+//!     backend: Arc::new(GameReader::new(None, cache)),
+//!     desktop,
+//!     shutdown: bound.shutdown_handle(),
+//!     offline: false,
+//! })?;
+//! let _server = bound.with_api(routes::router(app));
+//! # Ok(())
+//! # }
+//! ```
+
+mod app;
+mod backend;
+mod error;
+pub mod query;
+pub mod revision;
+pub mod routes;
+pub mod rules_ops;
+pub mod settings;
+mod sse;
+
+pub use app::{App, AppParts, Event, OperationRecord, OperationStatus, StepView, new_operation_id};
+pub use backend::{
+    ConnectInfo, Desktop, GameBackend, GameReader, open_in_explorer, runtime_types_of,
+};
+pub use error::AppError;
+pub use revision::DocStatus;
+pub use settings::{Settings, WindowSettings};
+
+/// 物品目录缓存在数据目录 `runtime` 下的文件名。
+pub const ITEM_CATALOG_CACHE: &str = "item-catalog.json";

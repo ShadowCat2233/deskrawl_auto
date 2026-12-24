@@ -1,0 +1,807 @@
+//! `docs/app-spec.md` 第 3 节接口的集成测试；游戏访问全部使用测试替身（虚构数据）。
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::io::{Read, Write};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
+
+const ENDPOINTS: [(&str, &str); 25] = [
+    ("GET", "/api/v1/state"),
+    ("GET", "/api/v1/events"),
+    ("POST", "/api/v1/game/connect"),
+    ("POST", "/api/v1/game/disconnect"),
+    ("POST", "/api/v1/game/refresh"),
+    ("GET", "/api/v1/game/snapshot"),
+    ("GET", "/api/v1/catalog"),
+    ("GET", "/api/v1/rules"),
+    ("POST", "/api/v1/rules/save"),
+    ("POST", "/api/v1/rules/delete"),
+    ("POST", "/api/v1/rules/reorder"),
+    ("POST", "/api/v1/rules/import"),
+    ("GET", "/api/v1/rules/export"),
+    ("POST", "/api/v1/rules/preview"),
+    ("GET", "/api/v1/adapt"),
+    ("POST", "/api/v1/adapt"),
+    ("GET", "/api/v1/adapt/trust"),
+    ("POST", "/api/v1/adapt/trust"),
+    ("POST", "/api/v1/monitor"),
+    ("GET", "/api/v1/settings"),
+    ("POST", "/api/v1/settings"),
+    ("POST", "/api/v1/settings/reset"),
+    ("POST", "/api/v1/settings/open-folder"),
+    ("GET", "/api/v1/logs"),
+    ("POST", "/api/v1/window/activate"),
+];
+
+fn rule(id: &str) -> Value {
+    json!({
+        "id": id,
+        "name": format!("测试规则 {id}"),
+        "enabled": true,
+        "action": "mark",
+        "filter": {
+            "containers": [],
+            "item_types": [],
+            "equip_slots": [],
+            "rarities": ["TierGrand"],
+            "classes": [],
+            "level": {"min": null, "max": null},
+            "locked": null,
+            "ancient": null
+        },
+        "stats": [{"stat": "StatMight", "kind": null, "op": "gte", "value": 5}],
+        "min_hits": 1
+    })
+}
+
+fn rules_revision(h: &Harness) -> String {
+    h.get("/api/v1/rules").json()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn settings_revision(h: &Harness) -> String {
+    h.get("/api/v1/settings").json()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn save_rule(h: &Harness, rule: &Value) -> support::Response {
+    let revision = rules_revision(h);
+    h.post(
+        "/api/v1/rules/save",
+        &json!({ "rule": rule, "expected_revision": revision }),
+    )
+}
+
+fn operation_id(response: &support::Response) -> String {
+    assert_eq!(response.status, 202, "{}", response.text());
+    response.json()["operation_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn every_endpoint_requires_token() {
+    let h = Harness::start("token");
+    for (method, path) in ENDPOINTS {
+        let response = h.send_without_token(method, path);
+        let value = response.assert_error(403, "invalid_token");
+        assert_eq!(value["session_expired"], true, "{method} {path}");
+    }
+}
+
+#[test]
+fn state_reports_initial_status() {
+    let h = Harness::start("state");
+    let state = h.state();
+    assert_eq!(state["game"]["status"], "disconnected");
+    assert_eq!(
+        state["monitor"],
+        json!({"enabled": false, "interval_secs": 5, "error": null})
+    );
+    assert_eq!(state["operation"], Value::Null);
+    assert_eq!(state["adapt"]["source"], "local");
+    assert_eq!(state["catalog"]["status"], "none");
+    assert_eq!(state["documents"], json!({"settings": "ok", "rules": "ok"}));
+    assert_eq!(state["write_allowed"], false);
+    assert_eq!(state["offline"], false);
+}
+
+#[test]
+fn unknown_paths_and_wrong_methods_use_error_format() {
+    let h = Harness::start("routing");
+    h.get("/api/v1/nope").assert_error(404, "not_found");
+    h.get("/api/v1/rules/save")
+        .assert_error(405, "method_not_allowed");
+    h.send("POST", "/api/v1/rules/save", Some(b"[]"))
+        .assert_error(400, "invalid_request");
+}
+
+#[test]
+fn not_connected_paths() {
+    let h = Harness::start("not-connected");
+    h.get("/api/v1/game/snapshot")
+        .assert_error(409, "not_connected");
+    h.get("/api/v1/catalog").assert_error(409, "not_connected");
+    h.post("/api/v1/game/refresh", &json!({}))
+        .assert_error(409, "not_connected");
+    h.post("/api/v1/rules/preview", &json!({ "rule": rule("draft") }))
+        .assert_error(409, "not_connected");
+}
+
+#[test]
+fn connect_snapshot_catalog_refresh_disconnect() {
+    let h = Harness::start("connect");
+    h.connect();
+    let state = h.state();
+    assert_eq!(state["game"]["status"], "connected");
+    assert_eq!(state["game"]["pid"], 4242);
+    assert_eq!(state["game"]["game_build"], "777");
+    assert_eq!(state["catalog"]["language"], CHINESE);
+
+    save_rule(&h, &rule("keep-might"));
+    let snapshot = h.get("/api/v1/game/snapshot");
+    assert_eq!(snapshot.status, 200, "{}", snapshot.text());
+    let value = snapshot.json();
+    let slots = value["preview"]["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["name"], "阿尔法之刃");
+    assert_eq!(slots[1]["name"], "贝塔石子");
+    assert_eq!(slots[0]["outcome"], "match");
+    assert_eq!(slots[0]["rule_id"], "keep-might");
+    assert_eq!(
+        slots[0]["item"]["instance"]["affixes"][0]["stat_label"],
+        "力量"
+    );
+    assert_eq!(value["preview"]["totals"]["matched"], 1);
+    assert_eq!(value["snapshot"]["containers"][0]["kind"], "inventory");
+
+    let catalog = h.get("/api/v1/catalog").json();
+    assert_eq!(catalog["language"], CHINESE);
+    assert_eq!(catalog["languages"], json!(["English", CHINESE]));
+    assert_eq!(
+        catalog["enums"]["stat"][0],
+        json!({"name": "StatMight", "value": 1, "label": "力量"})
+    );
+    assert_eq!(
+        catalog["enums"]["rarity"][1],
+        json!({"name": "TierGrand", "value": 3})
+    );
+
+    let before = h.state()["game"]["snapshot_at"].clone();
+    let id = operation_id(&h.post("/api/v1/game/refresh", &json!({})));
+    let op = h.wait_operation(&id);
+    assert_eq!(op["status"], "done");
+    assert_eq!(op["kind"], "refresh");
+    assert_ne!(h.state()["game"]["snapshot_at"], before);
+
+    let response = h.post("/api/v1/game/disconnect", &json!({}));
+    assert_eq!(response.json(), json!({"ok": true}));
+    assert_eq!(h.state()["game"]["status"], "disconnected");
+    h.get("/api/v1/game/snapshot")
+        .assert_error(409, "not_connected");
+}
+
+#[test]
+fn language_setting_changes_display_names() {
+    let h = Harness::start("language");
+    h.connect();
+    let mut settings = h.get("/api/v1/settings").json()["settings"].clone();
+    settings["language"] = json!("English");
+    let revision = settings_revision(&h);
+    let response = h.post(
+        "/api/v1/settings",
+        &json!({ "settings": settings, "expected_revision": revision }),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+    let value = h.get("/api/v1/game/snapshot").json();
+    assert_eq!(value["preview"]["slots"][0]["name"], "Alpha Blade");
+}
+
+#[test]
+fn busy_while_operation_runs() {
+    let h = Harness::start("busy");
+    h.backend.gate.hold();
+    let id = operation_id(&h.post("/api/v1/game/connect", &json!({})));
+    assert_eq!(h.state()["game"]["status"], "connecting");
+    h.post("/api/v1/game/connect", &json!({}))
+        .assert_error(409, "busy");
+    h.post("/api/v1/game/disconnect", &json!({}))
+        .assert_error(409, "busy");
+    let (source, _) = signed_package(h.dir.path(), "busy-signer");
+    h.post(
+        "/api/v1/adapt",
+        &json!({"action": "verify", "source": source}),
+    )
+    .assert_error(409, "busy");
+    h.post("/api/v1/adapt", &json!({"action": "unload"}))
+        .assert_error(409, "busy");
+    h.backend.gate.release();
+    assert_eq!(h.wait_operation(&id)["status"], "done");
+}
+
+#[test]
+fn failed_connect_and_lost_game_are_reported() {
+    let h = Harness::start("failures");
+    *h.backend.fail_connect.lock().unwrap() = Some("找不到游戏进程".to_owned());
+    let id = operation_id(&h.post("/api/v1/game/connect", &json!({"pid": 77})));
+    let op = h.wait_operation(&id);
+    assert_eq!(op["status"], "failed");
+    assert!(op["message"].as_str().unwrap().contains("找不到游戏进程"));
+    let state = h.state();
+    assert_eq!(state["game"]["status"], "failed");
+
+    *h.backend.fail_connect.lock().unwrap() = None;
+    h.connect();
+    h.backend.lose_game.store(true, Ordering::SeqCst);
+    let id = operation_id(&h.post("/api/v1/game/refresh", &json!({})));
+    assert_eq!(h.wait_operation(&id)["status"], "failed");
+    let state = h.state();
+    assert_eq!(state["game"]["status"], "failed");
+    assert!(state["game"]["message"].as_str().unwrap().contains("4242"));
+    h.post("/api/v1/game/connect", &json!({"pid": -1}))
+        .assert_error(400, "invalid_request");
+}
+
+#[test]
+fn rules_save_conflict_and_validation() {
+    let h = Harness::start("rules-save");
+    let initial = h.get("/api/v1/rules").json();
+    assert_eq!(initial["document"]["rules"], json!([]));
+    assert_eq!(initial["revision"], "e3b0c44298fc1c14");
+
+    let saved = save_rule(&h, &rule("keep-might"));
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let value = saved.json();
+    assert_eq!(value["rule"]["id"], "keep-might");
+    let revision = value["revision"].as_str().unwrap().to_owned();
+    assert_ne!(revision, "e3b0c44298fc1c14");
+    assert_eq!(rules_revision(&h), revision);
+
+    h.post(
+        "/api/v1/rules/save",
+        &json!({ "rule": rule("other"), "expected_revision": "e3b0c44298fc1c14" }),
+    )
+    .assert_error(409, "conflict");
+    h.post("/api/v1/rules/save", &json!({ "rule": rule("other") }))
+        .assert_error(400, "invalid_request");
+
+    let mut bad = rule("bad-name");
+    bad["name"] = json!("  ");
+    let error = save_rule(&h, &bad).assert_error(400, "rule_invalid");
+    assert_eq!(error["errors"][0]["path"], "rule.name");
+
+    let rules = h.get("/api/v1/rules").json();
+    assert_eq!(
+        rules["status"],
+        json!([{"id": "keep-might", "valid": null, "errors": []}])
+    );
+}
+
+#[test]
+fn reachability_and_unresolved_names_are_rejected_with_paths() {
+    let h = Harness::start("rules-reach");
+    let document = json!({
+        "schema": 1,
+        "affix_capacity": {"TierGrand": 1},
+        "rules": []
+    });
+    let revision = rules_revision(&h);
+    let response = h.post(
+        "/api/v1/rules/import",
+        &json!({ "document": document, "mode": "replace", "expected_revision": revision }),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+
+    let mut unreachable = rule("two-stats");
+    unreachable["stats"] = json!([
+        {"stat": "StatMight", "kind": null, "op": "gte", "value": 1},
+        {"stat": "StatGuard", "kind": null, "op": "gte", "value": 1}
+    ]);
+    unreachable["min_hits"] = json!(2);
+    let error = save_rule(&h, &unreachable).assert_error(400, "rule_invalid");
+    assert_eq!(error["errors"][0]["path"], "rule.min_hits", "{error}");
+    assert!(
+        error["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("无法达成")
+    );
+
+    h.connect();
+    let mut unknown = rule("unknown-tier");
+    unknown["filter"]["rarities"] = json!(["TierMissing"]);
+    let error = save_rule(&h, &unknown).assert_error(400, "rule_invalid");
+    assert_eq!(
+        error["errors"][0]["path"], "rule.filter.rarities[0]",
+        "{error}"
+    );
+
+    let preview = h.post("/api/v1/rules/preview", &json!({ "rule": unreachable }));
+    let error = preview.assert_error(400, "rule_invalid");
+    assert_eq!(error["errors"][0]["path"], "rule.min_hits");
+}
+
+#[test]
+fn rules_delete_reorder_import_export_preview() {
+    let h = Harness::start("rules-ops");
+    for id in ["a", "b", "c"] {
+        assert_eq!(save_rule(&h, &rule(id)).status, 200);
+    }
+
+    let revision = rules_revision(&h);
+    h.post(
+        "/api/v1/rules/delete",
+        &json!({ "ids": ["a", "zz"], "expected_revision": revision }),
+    )
+    .assert_error(404, "not_found");
+    let response = h.post(
+        "/api/v1/rules/delete",
+        &json!({ "ids": ["a"], "expected_revision": revision }),
+    );
+    assert_eq!(response.json()["deleted"], 1);
+    h.post(
+        "/api/v1/rules/delete",
+        &json!({ "ids": ["b"], "expected_revision": revision }),
+    )
+    .assert_error(409, "conflict");
+
+    let revision = rules_revision(&h);
+    h.post(
+        "/api/v1/rules/reorder",
+        &json!({ "ids": ["c"], "expected_revision": revision }),
+    )
+    .assert_error(400, "invalid_request");
+    let response = h.post(
+        "/api/v1/rules/reorder",
+        &json!({ "ids": ["c", "b"], "expected_revision": revision }),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+    let ids: Vec<Value> = h.get("/api/v1/rules").json()["document"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!("c"), json!("b")]);
+
+    let document = json!({"schema": 1, "affix_capacity": {}, "rules": [rule("b"), rule("n")]});
+    let revision = rules_revision(&h);
+    let response = h.post(
+        "/api/v1/rules/import",
+        &json!({ "document": document, "mode": "append", "expected_revision": revision }),
+    );
+    let value = response.json();
+    assert_eq!(value["imported"], 2, "{value}");
+    assert_eq!(value["renamed"], json!([{"from": "b", "to": "b-2"}]));
+
+    let revision = rules_revision(&h);
+    let error = h
+        .post(
+            "/api/v1/rules/import",
+            &json!({ "document": {"schema": 2}, "mode": "replace", "expected_revision": revision }),
+        )
+        .assert_error(400, "rule_invalid");
+    assert!(
+        error["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["path"].as_str().unwrap().starts_with("document"))
+    );
+    h.post(
+        "/api/v1/rules/import",
+        &json!({ "document": document, "mode": "merge", "expected_revision": revision }),
+    )
+    .assert_error(400, "invalid_request");
+
+    let export = h.get("/api/v1/rules/export");
+    assert_eq!(export.status, 200);
+    assert_eq!(
+        export.header("content-disposition"),
+        Some("attachment; filename=\"rules.json\"")
+    );
+    assert_eq!(export.json()["rules"].as_array().unwrap().len(), 4);
+
+    h.connect();
+    let mut draft = rule("draft");
+    draft["stats"][0]["value"] = json!(100);
+    let preview = h.post("/api/v1/rules/preview", &json!({ "rule": draft }));
+    assert_eq!(preview.status, 200, "{}", preview.text());
+    let value = preview.json();
+    assert_eq!(value["preview"]["totals"]["matched"], 0);
+    assert_eq!(value["preview"]["slots"][0]["name"], "阿尔法之刃");
+    let rules = h.get("/api/v1/rules").json();
+    assert_eq!(rules["status"][0]["valid"], true);
+}
+
+#[test]
+fn adapt_verify_load_unload_and_runtime_check() {
+    let h = Harness::start("adapt");
+    let (source, public_key) = signed_package(h.dir.path(), "test-signer");
+
+    let id = operation_id(&h.post(
+        "/api/v1/adapt",
+        &json!({"action": "verify", "source": source}),
+    ));
+    let op = h.wait_operation(&id);
+    assert_eq!(op["status"], "failed", "未信任的签名应被拒绝：{op}");
+    let adapt = h.get("/api/v1/adapt").json();
+    assert_eq!(
+        adapt["steps"].as_array().unwrap().last().unwrap()["number"],
+        3
+    );
+
+    let response = h.post(
+        "/api/v1/adapt/trust",
+        &json!({"action": "add", "id": "test-signer", "public_key": public_key, "label": "测试", "confirm": true}),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+
+    let id = operation_id(&h.post(
+        "/api/v1/adapt",
+        &json!({"action": "verify", "source": source}),
+    ));
+    let op = h.wait_operation(&id);
+    assert_eq!(op["status"], "done", "{op}");
+    let adapt = h.get("/api/v1/adapt").json();
+    let statuses: Vec<&str> = adapt["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            "passed", "passed", "passed", "passed", "passed", "passed", "skipped"
+        ]
+    );
+    assert_eq!(adapt["source"], "local");
+
+    let id = operation_id(&h.post(
+        "/api/v1/adapt",
+        &json!({"action": "load", "source": source}),
+    ));
+    assert_eq!(h.wait_operation(&id)["status"], "done");
+    let state = h.state();
+    assert_eq!(state["adapt"]["source"], "package");
+    assert_eq!(state["adapt"]["package"]["signer"], json!(["test-signer"]));
+    assert_eq!(state["adapt"]["package"]["runtime_verified"], false);
+
+    h.connect();
+    let state = h.state();
+    assert_eq!(state["adapt"]["package"]["runtime_verified"], true);
+
+    h.post("/api/v1/game/disconnect", &json!({}));
+    h.backend.mismatched_runtime.store(true, Ordering::SeqCst);
+    let op = h.connect();
+    assert!(op["message"].as_str().unwrap().contains("第 7 步"), "{op}");
+    let state = h.state();
+    assert_eq!(state["adapt"]["source"], "local");
+    assert!(state["adapt"]["message"].as_str().unwrap().contains("回退"));
+
+    let id = operation_id(&h.post(
+        "/api/v1/adapt",
+        &json!({"action": "load", "source": source}),
+    ));
+    let op = h.wait_operation(&id);
+    assert_eq!(op["status"], "failed");
+    assert_eq!(h.state()["adapt"]["source"], "local");
+
+    h.backend.mismatched_runtime.store(false, Ordering::SeqCst);
+    let id = operation_id(&h.post(
+        "/api/v1/adapt",
+        &json!({"action": "load", "source": source}),
+    ));
+    assert_eq!(h.wait_operation(&id)["status"], "done");
+    assert_eq!(h.state()["adapt"]["package"]["runtime_verified"], true);
+    let response = h.post("/api/v1/adapt", &json!({"action": "unload"}));
+    assert_eq!(response.json()["source"], "local");
+
+    h.post("/api/v1/adapt", &json!({"action": "load"}))
+        .assert_error(400, "invalid_request");
+    h.post(
+        "/api/v1/adapt",
+        &json!({"action": "load", "source": "ftp://x"}),
+    )
+    .assert_error(400, "invalid_request");
+    h.post("/api/v1/adapt", &json!({"action": "generate"}))
+        .assert_error(400, "invalid_request");
+
+    let logs = h.get("/api/v1/logs?category=adapt&limit=100").json();
+    let events: Vec<&str> = logs["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "trust_added",
+        "package_verified",
+        "package_loaded",
+        "package_unloaded",
+    ] {
+        assert!(events.contains(&expected), "{events:?}");
+    }
+}
+
+#[test]
+fn https_sources_are_disabled_offline() {
+    let h = Harness::start_with(TempDir::new("offline-cli"), true);
+    assert_eq!(h.state()["offline"], true);
+    h.post(
+        "/api/v1/adapt",
+        &json!({"action": "load", "source": "https://example.invalid/pack.zip"}),
+    )
+    .assert_error(410, "disabled");
+
+    let h = Harness::start("offline-settings");
+    let mut settings = h.get("/api/v1/settings").json()["settings"].clone();
+    settings["network"]["enabled"] = json!(false);
+    let revision = settings_revision(&h);
+    h.post(
+        "/api/v1/settings",
+        &json!({ "settings": settings, "expected_revision": revision }),
+    );
+    assert_eq!(h.state()["offline"], true);
+    h.post(
+        "/api/v1/adapt",
+        &json!({"action": "verify", "source": "https://example.invalid/pack.zip"}),
+    )
+    .assert_error(410, "disabled");
+}
+
+#[test]
+fn trust_requires_confirmation() {
+    let h = Harness::start("trust");
+    let initial = h.get("/api/v1/adapt/trust").json();
+    let builtin = initial["keys"].as_array().unwrap().len();
+    assert!(builtin >= 1);
+
+    let key = deskrawl_adapt::SecretKey::generate()
+        .unwrap()
+        .public_key()
+        .to_base64();
+    let key = key.as_str();
+    h.post(
+        "/api/v1/adapt/trust",
+        &json!({"action": "add", "id": "friend", "public_key": key}),
+    )
+    .assert_error(400, "invalid_request");
+    h.post(
+        "/api/v1/adapt/trust",
+        &json!({"action": "add", "id": "friend", "public_key": key, "confirm": false}),
+    )
+    .assert_error(400, "invalid_request");
+    h.post(
+        "/api/v1/adapt/trust",
+        &json!({"action": "add", "id": "friend", "public_key": "short", "confirm": true}),
+    )
+    .assert_error(400, "invalid_request");
+
+    let added = h.post(
+        "/api/v1/adapt/trust",
+        &json!({"action": "add", "id": "friend", "public_key": key, "label": "朋友", "confirm": true}),
+    );
+    assert_eq!(added.status, 200, "{}", added.text());
+    assert_eq!(added.json()["keys"].as_array().unwrap().len(), builtin + 1);
+    assert_eq!(
+        h.get("/api/v1/adapt/trust").json()["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        builtin + 1
+    );
+
+    h.post(
+        "/api/v1/adapt/trust",
+        &json!({"action": "remove", "id": "stranger", "confirm": true}),
+    )
+    .assert_error(404, "not_found");
+    let removed = h.post(
+        "/api/v1/adapt/trust",
+        &json!({"action": "remove", "id": "friend", "confirm": true}),
+    );
+    assert_eq!(removed.json()["keys"].as_array().unwrap().len(), builtin);
+}
+
+#[test]
+fn monitor_refreshes_and_persists() {
+    let h = Harness::start("monitor");
+    h.post(
+        "/api/v1/monitor",
+        &json!({"enabled": true, "interval_secs": 1}),
+    )
+    .assert_error(400, "invalid_request");
+    h.post("/api/v1/monitor", &json!({"interval_secs": 3}))
+        .assert_error(400, "invalid_request");
+    let response = h.post(
+        "/api/v1/monitor",
+        &json!({"enabled": true, "interval_secs": 2}),
+    );
+    assert_eq!(
+        response.json(),
+        json!({"monitor": {"enabled": true, "interval_secs": 2}})
+    );
+    let saved = h.get("/api/v1/settings").json();
+    assert_eq!(
+        saved["settings"]["monitor"],
+        json!({"enabled": true, "interval_secs": 2})
+    );
+
+    h.connect();
+    let first = h.backend.snapshots.load(Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(8), || {
+        h.backend.snapshots.load(Ordering::SeqCst) > first
+    }));
+    let response = h.post("/api/v1/monitor", &json!({"enabled": false}));
+    assert_eq!(response.json()["monitor"]["interval_secs"], 2);
+}
+
+#[test]
+fn settings_save_conflict_reset_and_open_folder() {
+    let h = Harness::start("settings");
+    let current = h.get("/api/v1/settings").json();
+    assert_eq!(current["status"], "ok");
+    let revision = current["revision"].as_str().unwrap().to_owned();
+    let mut settings = current["settings"].clone();
+    settings["window"]["width"] = json!(1500);
+    settings["adapt"]["sources"] = json!(["dir:C:\\packs\\one"]);
+
+    let response = h.post(
+        "/api/v1/settings",
+        &json!({ "settings": settings, "expected_revision": revision }),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.json()["settings"]["window"]["width"], 1500);
+    assert_eq!(
+        h.get("/api/v1/adapt").json()["sources"],
+        json!(["dir:C:\\packs\\one"])
+    );
+
+    h.post(
+        "/api/v1/settings",
+        &json!({ "settings": settings, "expected_revision": revision }),
+    )
+    .assert_error(409, "conflict");
+    let revision = settings_revision(&h);
+    let mut bad = settings.clone();
+    bad["unknown"] = json!(1);
+    h.post(
+        "/api/v1/settings",
+        &json!({ "settings": bad, "expected_revision": revision }),
+    )
+    .assert_error(400, "invalid_request");
+
+    let response = h.post("/api/v1/settings/reset", &json!({"section": "window"}));
+    assert_eq!(response.json()["settings"]["window"]["width"], 1280);
+    assert_eq!(
+        response.json()["settings"]["adapt"]["sources"],
+        json!(["dir:C:\\packs\\one"])
+    );
+    h.post("/api/v1/settings/reset", &json!({"section": "colours"}))
+        .assert_error(400, "invalid_request");
+    let backups = std::fs::read_dir(h.data_dir().join("backups").join("settings"))
+        .unwrap()
+        .count();
+    assert!(backups >= 1);
+
+    let response = h.post("/api/v1/settings/open-folder", &json!({}));
+    assert_eq!(response.json(), json!({"ok": true}));
+    assert_eq!(*h.desktop.opened.lock().unwrap(), vec![h.data_dir()]);
+
+    let logs = h.get("/api/v1/logs?category=settings").json();
+    assert!(logs["entries"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn logs_query_and_validation() {
+    let h = Harness::start("logs");
+    save_rule(&h, &rule("logged"));
+    let logs = h
+        .get("/api/v1/logs?category=rules&query=logged&limit=5")
+        .json();
+    let entries = logs["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["event"], "rule_saved");
+    assert_eq!(entries[0]["category"], "rules");
+    let ts = entries[0]["ts"].as_str().unwrap();
+    let older = h.get(&format!("/api/v1/logs?before={}", ts.replace(':', "%3A")));
+    assert_eq!(older.json()["entries"], json!([]));
+    h.get("/api/v1/logs?limit=0")
+        .assert_error(400, "invalid_request");
+    h.get("/api/v1/logs?before=yesterday")
+        .assert_error(400, "invalid_request");
+}
+
+#[test]
+fn window_activate_depends_on_window_mode() {
+    let h = Harness::start("window");
+    h.post("/api/v1/window/activate", &json!({}))
+        .assert_error(410, "disabled");
+    h.desktop.window.store(true, Ordering::SeqCst);
+    let response = h.post("/api/v1/window/activate", &json!({}));
+    assert_eq!(response.json(), json!({"ok": true}));
+    assert_eq!(h.desktop.activations.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn corrupt_documents_run_with_defaults() {
+    let dir = TempDir::new("corrupt");
+    let config = dir.path().join("data").join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("rules.json"), b"{ not json").unwrap();
+    std::fs::write(config.join("settings.json"), br#"{"schema": 9}"#).unwrap();
+    let h = Harness::start_with(dir, false);
+    let state = h.state();
+    assert_eq!(
+        state["documents"],
+        json!({"settings": "too_new", "rules": "corrupt"})
+    );
+    assert_eq!(
+        h.get("/api/v1/rules").json()["document"]["rules"],
+        json!([])
+    );
+
+    h.post("/api/v1/monitor", &json!({"enabled": true}));
+    assert_eq!(
+        std::fs::read(config.join("settings.json")).unwrap(),
+        br#"{"schema": 9}"#
+    );
+    let revision = settings_revision(&h);
+    h.post(
+        "/api/v1/settings",
+        &json!({ "settings": {"schema": 1}, "expected_revision": revision }),
+    )
+    .assert_error(409, "conflict");
+
+    let saved = save_rule(&h, &rule("fresh"));
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    assert_eq!(h.state()["documents"]["rules"], "ok");
+    let backups = std::fs::read_dir(h.data_dir().join("backups").join("rules"))
+        .unwrap()
+        .count();
+    assert_eq!(backups, 1);
+}
+
+#[test]
+fn events_stream_state_operation_and_snapshot() {
+    let h = Harness::start("events");
+    let mut stream = support::connect_stream(h.port);
+    let request = format!(
+        "GET /api/v1/events HTTP/1.1\r\nHost: {}\r\nX-Assistant-Token: {}\r\n\r\n",
+        h.host(),
+        h.token
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut seen = String::new();
+    read_until(&mut stream, &mut seen, "event: state");
+    let lower = seen.to_ascii_lowercase();
+    assert!(lower.contains("content-type: text/event-stream"), "{seen}");
+    assert!(lower.contains("cache-control: no-store"), "{seen}");
+
+    let response = h.post("/api/v1/game/connect", &json!({}));
+    let id = operation_id(&response);
+    read_until(&mut stream, &mut seen, "event: operation");
+    read_until(&mut stream, &mut seen, "event: snapshot");
+    read_until(&mut stream, &mut seen, "\"status\":\"done\"");
+    assert!(seen.contains(&id));
+}
+
+fn read_until(stream: &mut std::net::TcpStream, seen: &mut String, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut buf = [0u8; 4096];
+    while !seen.contains(needle) {
+        assert!(Instant::now() < deadline, "没有收到 {needle}：{seen}");
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "事件流提前结束：{seen}");
+        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+}

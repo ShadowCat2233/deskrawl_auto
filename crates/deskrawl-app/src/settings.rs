@@ -1,0 +1,267 @@
+//! settings 文档（`docs/app-spec.md` 第 3.3 节，schema 1）。
+
+use std::ops::RangeInclusive;
+
+use deskrawl_adapt::PackageSource;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// settings 文档的当前 schema。
+pub const SETTINGS_SCHEMA: u32 = 1;
+/// 监控刷新间隔的允许范围（秒）。
+pub const MONITOR_INTERVAL_SECS: RangeInclusive<u32> = 2..=60;
+/// 默认监控刷新间隔（秒）。
+pub const DEFAULT_MONITOR_INTERVAL_SECS: u32 = 5;
+/// 窗口默认宽度。
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1280;
+/// 窗口默认高度。
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 800;
+/// 窗口最小宽度。
+pub const MIN_WINDOW_WIDTH: u32 = 960;
+/// 窗口最小高度。
+pub const MIN_WINDOW_HEIGHT: u32 = 600;
+/// 保存的窗口尺寸上限，超出视为无效值。
+pub const MAX_WINDOW_EDGE: u32 = 16_384;
+/// 远程与本地来源条目的最大数量。
+pub const MAX_SOURCES: usize = 32;
+/// 语言列名的最大字符数。
+pub const MAX_LANGUAGE_CHARS: usize = 64;
+
+/// 可以单独重置的区块。
+pub const SECTIONS: [&str; 6] = ["language", "monitor", "network", "adapt", "window", "all"];
+
+/// settings 文档。缺失字段取默认值，未知字段拒绝。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// 文档 schema。
+    pub schema: u32,
+    /// 显示语言（物品目录的语言列名）；`null` 使用目录默认语言。
+    pub language: Option<String>,
+    /// 定时刷新快照。
+    pub monitor: MonitorSettings,
+    /// 网络开关。
+    pub network: NetworkSettings,
+    /// 适配包来源。
+    pub adapt: AdaptSettings,
+    /// 窗口位置与大小。
+    pub window: WindowSettings,
+}
+
+/// 监控设置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MonitorSettings {
+    /// 是否开启定时刷新。
+    pub enabled: bool,
+    /// 刷新间隔（秒）。
+    pub interval_secs: u32,
+}
+
+/// 网络设置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkSettings {
+    /// 为 `false` 时与命令行 `--offline` 等效。
+    pub enabled: bool,
+}
+
+/// 适配设置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdaptSettings {
+    /// 适配包来源，格式同 `gap-spec.md` 第 7 节；默认为空，因此默认不发出网络请求。
+    pub sources: Vec<String>,
+}
+
+/// 窗口设置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowSettings {
+    /// 左上角横坐标（物理像素）；`null` 由系统决定。
+    pub x: Option<i32>,
+    /// 左上角纵坐标（物理像素）；`null` 由系统决定。
+    pub y: Option<i32>,
+    /// 宽度（逻辑像素）。
+    pub width: u32,
+    /// 高度（逻辑像素）。
+    pub height: u32,
+    /// 是否最大化。
+    pub maximized: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema: SETTINGS_SCHEMA,
+            language: None,
+            monitor: MonitorSettings::default(),
+            network: NetworkSettings::default(),
+            adapt: AdaptSettings::default(),
+            window: WindowSettings::default(),
+        }
+    }
+}
+
+impl Default for MonitorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
+        }
+    }
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            maximized: false,
+        }
+    }
+}
+
+impl Settings {
+    /// 从 JSON 值解析并整份校验。
+    pub fn from_value(value: &Value) -> Result<Self, String> {
+        if !value.is_object() {
+            return Err("settings 应为 JSON 对象".to_owned());
+        }
+        let settings: Self =
+            Self::deserialize(value).map_err(|e| format!("字段不符合要求：{e}"))?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// 整份校验。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != SETTINGS_SCHEMA {
+            return Err(format!("schema 必须为 {SETTINGS_SCHEMA}"));
+        }
+        if let Some(language) = &self.language {
+            let chars = language.chars().count();
+            if chars == 0 || chars > MAX_LANGUAGE_CHARS || language.chars().any(char::is_control) {
+                return Err(format!(
+                    "language 必须为 1–{MAX_LANGUAGE_CHARS} 个字符且不含控制字符，或为 null"
+                ));
+            }
+        }
+        check_interval(self.monitor.interval_secs)?;
+        if self.adapt.sources.len() > MAX_SOURCES {
+            return Err(format!("adapt.sources 最多 {MAX_SOURCES} 项"));
+        }
+        for (index, source) in self.adapt.sources.iter().enumerate() {
+            PackageSource::parse(source).map_err(|e| format!("adapt.sources[{index}]：{e}"))?;
+        }
+        let window = &self.window;
+        if !(MIN_WINDOW_WIDTH..=MAX_WINDOW_EDGE).contains(&window.width)
+            || !(MIN_WINDOW_HEIGHT..=MAX_WINDOW_EDGE).contains(&window.height)
+        {
+            return Err(format!(
+                "window 尺寸必须在 {MIN_WINDOW_WIDTH}×{MIN_WINDOW_HEIGHT} 到 \
+                 {MAX_WINDOW_EDGE}×{MAX_WINDOW_EDGE} 之间"
+            ));
+        }
+        Ok(())
+    }
+
+    /// 把一个区块恢复为默认值；`all` 恢复整份文档。
+    pub fn reset_section(&mut self, section: &str) -> Result<(), String> {
+        let defaults = Self::default();
+        match section {
+            "language" => self.language = defaults.language,
+            "monitor" => self.monitor = defaults.monitor,
+            "network" => self.network = defaults.network,
+            "adapt" => self.adapt = defaults.adapt,
+            "window" => self.window = defaults.window,
+            "all" => *self = defaults,
+            other => {
+                return Err(format!("未知区块 {other:?}，可选：{}", SECTIONS.join("、")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 校验监控间隔。
+pub fn check_interval(secs: u32) -> Result<(), String> {
+    if MONITOR_INTERVAL_SECS.contains(&secs) {
+        Ok(())
+    } else {
+        Err(format!(
+            "interval_secs 必须在 {}–{} 秒之间",
+            MONITOR_INTERVAL_SECS.start(),
+            MONITOR_INTERVAL_SECS.end()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_match_spec() {
+        let value = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "schema": 1,
+                "language": null,
+                "monitor": {"enabled": false, "interval_secs": 5},
+                "network": {"enabled": true},
+                "adapt": {"sources": []},
+                "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false}
+            })
+        );
+    }
+
+    #[test]
+    fn missing_fields_default_and_unknown_fields_fail() {
+        let parsed =
+            Settings::from_value(&json!({"schema": 1, "monitor": {"enabled": true}})).unwrap();
+        assert!(parsed.monitor.enabled);
+        assert_eq!(parsed.monitor.interval_secs, 5);
+        assert!(Settings::from_value(&json!({"schema": 1, "extra": 1})).is_err());
+        assert!(Settings::from_value(&json!({"monitor": {"speed": 1}})).is_err());
+        assert!(Settings::from_value(&json!([])).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_bad_values() {
+        for bad in [
+            json!({"schema": 2}),
+            json!({"monitor": {"interval_secs": 1}}),
+            json!({"monitor": {"interval_secs": 61}}),
+            json!({"language": ""}),
+            json!({"adapt": {"sources": ["http://example.invalid/a.zip"]}}),
+            json!({"window": {"width": 100}}),
+        ] {
+            assert!(Settings::from_value(&bad).is_err(), "{bad}");
+        }
+        assert!(Settings::from_value(&json!({"adapt": {"sources": ["dir:C:\\packs\\a"]}})).is_ok());
+    }
+
+    #[test]
+    fn sections_reset_independently() {
+        let mut settings = Settings::default();
+        settings.monitor.enabled = true;
+        settings.network.enabled = false;
+        settings.reset_section("monitor").unwrap();
+        assert!(!settings.monitor.enabled);
+        assert!(!settings.network.enabled);
+        settings.reset_section("all").unwrap();
+        assert_eq!(settings, Settings::default());
+        assert!(settings.reset_section("bogus").is_err());
+    }
+}

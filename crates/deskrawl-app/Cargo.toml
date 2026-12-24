@@ -1,0 +1,28 @@
+[package]
+name = "deskrawl-app"
+description = "deskrawl_auto 应用：应用状态、本机 API 接口、游戏连接与监控、适配与信任库管理"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+deskrawl-adapt = { path = "../deskrawl-adapt" }
+deskrawl-core = { path = "../deskrawl-core" }
+deskrawl-game = { path = "../deskrawl-game" }
+deskrawl-http = { path = "../deskrawl-http" }
+deskrawl-store = { path = "../deskrawl-store" }
+getrandom.workspace = true
+http-body.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
