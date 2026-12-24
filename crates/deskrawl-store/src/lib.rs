@@ -4,7 +4,7 @@
 //! 备份与恢复、schema 迁移，以及按天分文件的 JSONL 操作日志。其他 crate 不得直接写数据目录。
 //!
 //! ```no_run
-//! use deskrawl_store::{DataDir, DocumentKind, Loaded, Store};
+//! use deskrawl_store::{ActionLog, DataDir, DocumentKind, Loaded, LogLevel, LogRecord, Store};
 //!
 //! # fn run() -> Result<(), deskrawl_store::StoreError> {
 //! let dir = DataDir::resolve(None)?;
@@ -15,10 +15,14 @@
 //!     Loaded::Present(doc) => println!("schema {}", doc.found_schema),
 //! }
 //! store.save_as(DocumentKind::Settings, &serde_json::json!({ "schema": 1 }))?;
+//!
+//! let log = ActionLog::new(store.data_dir());
+//! log.append(LogRecord::new(LogLevel::Info, "settings", "settings_saved", "保存设置。"))?;
 //! # Ok(())
 //! # }
 //! ```
 
+mod action_log;
 mod atomic;
 mod backup;
 mod data_dir;
@@ -29,6 +33,10 @@ mod store;
 mod sys;
 mod time;
 
+pub use action_log::{
+    ActionLog, LogEntry, LogLevel, LogQuery, LogQueryResult, LogRecord, MAX_MESSAGE_CHARS,
+    MAX_QUERY_LIMIT, REDACTED,
+};
 pub use backup::{BackupInfo, BackupUsage};
 pub use data_dir::{APP_DIR_NAME, DATA_DIR_ENV, DataDir, DataDirLocation, DataDirSource, DataLock};
 pub use document::{DocumentFormat, DocumentKind, DocumentValue};

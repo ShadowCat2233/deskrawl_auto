@@ -136,6 +136,12 @@ impl UtcTime {
         )
     }
 
+    /// 格式化为日志文件名使用的 `YYYYMMDD`。
+    pub(crate) fn to_compact_date(self) -> String {
+        let c = self.civil();
+        format!("{:04}{:02}{:02}", c.year, c.month, c.day)
+    }
+
     fn civil(self) -> Civil {
         let days = self.millis.div_euclid(MILLIS_PER_DAY);
         let in_day = self.millis.rem_euclid(MILLIS_PER_DAY);
@@ -263,6 +269,7 @@ mod tests {
         let t = UtcTime::from_ymd_hms_milli(2026, 12, 24, 6, 30, 0, 123).unwrap();
         assert_eq!(t.to_rfc3339(), "2026-12-24T06:30:00.123Z");
         assert_eq!(t.to_compact(), "20261224T063000Z");
+        assert_eq!(t.to_compact_date(), "20261224");
         assert_eq!(UtcTime::parse_rfc3339("2026-12-24T06:30:00.123Z"), Some(t));
         assert_eq!(
             UtcTime::parse_compact("20261224T063000Z"),
