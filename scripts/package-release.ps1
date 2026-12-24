@@ -339,14 +339,22 @@ try {
     Invoke-Native -Name 'cargo build --release --workspace' -File 'cargo' -Arguments @('build', '--release', '--workspace', '--locked')
     Invoke-Native -Name 'cargo deny' -File 'cargo' -Arguments @('deny', 'check', 'licenses', 'bans', 'sources')
     Invoke-Native -Name 'node --test' -File 'node' -Arguments @('--test', 'crates/deskrawl-http/web-tests/*.test.mjs')
-    Invoke-Native -Name 'cargo build --release' -File 'cargo' -Arguments @('build', '--release', '--locked', '-p', 'deskrawl-app', '-p', 'deskrawl-adapt-cli')
-    Assert-CleanWorktree '质量门槛之后'
 
     Write-Step '读取 cargo metadata'
     $local = Get-NativeOutput -File 'cargo' -Arguments @('metadata', '--format-version', '1', '--no-deps', '--locked') | ConvertFrom-Json
     $app = $local.packages | Where-Object { $_.name -eq 'deskrawl-app' }
     $version = $app.version
-    $releaseDir = Join-Path $local.target_directory 'release'
+
+    # cargo 按修改时间判断产物是否过期；构建目录与其他检出共用时，可能把别的检出构建的
+    # 可执行文件当作最新。发布构建因此每次在独立目录中从头进行。
+    $packageTarget = Join-Path $local.target_directory 'package-release'
+    if (Test-Path -LiteralPath $packageTarget) {
+        Remove-Item -LiteralPath $packageTarget -Recurse -Force
+    }
+    Invoke-Native -Name 'cargo build --release（独立目录，从头构建）' -File 'cargo' -Arguments @('build', '--release', '--locked', '-p', 'deskrawl-app', '-p', 'deskrawl-adapt-cli', '--target-dir', $packageTarget)
+    $releaseDir = Join-Path $packageTarget 'release'
+    Assert-CleanWorktree '构建之后'
+
     $full = Get-NativeOutput -File 'cargo' -Arguments @('metadata', '--format-version', '1', '--locked', '--filter-platform', $Target) | ConvertFrom-Json
     $dependencies = Get-ShippedDependencies $full
 

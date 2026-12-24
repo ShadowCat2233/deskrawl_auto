@@ -7,7 +7,7 @@
 - Windows x64，Windows PowerShell 5.1 或更新版本。
 - Rust 工具链按 `rust-toolchain.toml` 选择（stable、`x86_64-pc-windows-msvc`，含 rustfmt 与 clippy），以及 MSVC 构建工具。
 - `cargo-deny`（`cargo install cargo-deny --locked`）与 Node.js 24（只用于运行前端测试，不安装任何 npm 包）。
-- 工作区干净：没有未提交的改动与未忽略的新文件。脚本开始时和运行质量门槛之后各检查一次。
+- 工作区干净：没有未提交的改动与未忽略的新文件。脚本开始时和发布构建之后各检查一次。
 
 ## 2. 制作发布包
 
@@ -20,7 +20,7 @@
 
    脚本依次：
    1. 运行全部质量门槛：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo build --release --workspace --locked`、`cargo deny check licenses bans sources`、`node --test "crates/deskrawl-http/web-tests/*.test.mjs"`；
-   2. `cargo build --release --locked` 构建 `deskrawl_auto.exe` 与 `deskrawl-adapt.exe`（构建目录取自 `cargo metadata` 的 `target_directory`）；
+   2. `cargo build --release --locked` 构建 `deskrawl_auto.exe` 与 `deskrawl-adapt.exe`。构建目录是 `cargo metadata` 给出的 `target_directory` 下的 `package-release`，每次先删除再从头构建：cargo 按修改时间判断产物是否过期，构建目录与其他检出（例如 `git worktree`）共用时，可能把别的检出构建的可执行文件当作最新；
    3. 组装 `dist/deskrawl_auto-<版本>-windows-x64/`：两个可执行文件、`LICENSE-MIT`、`LICENSE-APACHE`、`README.md`、`README.en.md`（若有）、`CHANGELOG.md` 与生成的 `THIRD_PARTY_LICENSES.md`；
    4. 打成 `dist/deskrawl_auto-<版本>-windows-x64.zip`；
    5. 写出 `dist/SHA256SUMS`，每行 `<SHA-256 小写十六进制><两个空格><文件名>`，UTF-8、LF 换行，覆盖 zip。
