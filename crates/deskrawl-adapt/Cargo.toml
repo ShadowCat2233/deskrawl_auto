@@ -1,0 +1,19 @@
+[package]
+name = "deskrawl-adapt"
+description = "deskrawl_auto 适配包（GAP v1）：容器与 JSON 校验、manifest、JCS、Ed25519 签名、信任库、加载校验、来源与本机生成"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+deskrawl-game = { path = "../deskrawl-game" }
+serde.workspace = true
+# float_roundtrip 保证小数按 IEEE 754 正确舍入解析，JCS 规范化依赖精确的双精度值。
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true
