@@ -164,3 +164,32 @@ deskrawl-adapt diff     <a> <b>
 ```
 
 退出码：0 成功；1 校验失败；2 参数错误；3 I/O 错误。私钥文件格式：32 字节种子的 base64，单行；CLI 写私钥时拒绝覆盖已有文件。
+
+## 10. M4 实现细则
+
+### 10.1 范围
+
+M4 交付 `deskrawl-adapt`（库）与 `deskrawl-adapt-cli`（二进制 `deskrawl-adapt`）。HTTP 接口 `/api/v1/adapt*` 在 M6 组装应用时接入，不在 M4 范围。
+
+### 10.2 命令细节
+
+- `generate`：调用 `deskrawl-game` 的布局生成，输出目录包含 `manifest.json`（`origin` 写 `"signed"`，`id` 默认 `deskrawl-<game.build 或 local>-<metadata 哈希前 12 位>`，可用 `--id` 覆盖；`revision` 默认 1）与 `data/layouts.json`、`data/statics.json`、`data/enums.json`。不生成 `signatures/`。`game.build` 从 Steam 应用清单读取，读不到为空字符串。
+- `statics.json`：每个持有单例或全局表的逻辑类型一条，`field` 为访问实例所用的静态字段名；没有静态入口的逻辑类型不写。
+- `pack`：把目录打成 zip，条目顺序固定（`manifest.json`、`signatures/*` 按名排序、`data/*` 按名排序），时间戳固定为 1980-01-01，使同一内容得到逐字节相同的 zip。打包前按第 1–3 节校验目录（签名可以为空）。
+- `sign`：读取 zip，按第 4 节为 manifest 签名，写出新的 zip（原子替换输入文件，或 `--out` 另存）。同一 `key_id` 已有签名时报错，除非 `--replace`。
+- `verify`：执行第 6 节第 1–5 步；给出 `--game` 时执行第 6 步。没有签名的包在未指定 `--local` 时视为失败；`--local` 跳过第 3 步并在输出中明确标注“未验证签名”。逐步打印每一步的通过/失败。
+- `inspect`：打印 manifest 摘要、每个签名的 `key_id` 及其是否在信任库中、各类型与字段数量；`--json` 输出机器可读结果。
+- `diff`：比较两个包的 manifest 与 `data/*` 内容，按逻辑类型列出新增/删除/改变的字段。
+- `trust list|add|remove`：管理信任库文件（`--trust` 指定，默认 `<数据目录>\config\trust.toml`）；`add` 需要 `--yes` 或交互确认。
+
+### 10.3 库接口要求
+
+- 每个校验步骤失败时返回能说明“哪一步、什么原因”的错误类型。
+- 远程来源（HTTPS）使用 reqwest（rustls，无默认特性），遵守第 7 节限制；库只在调用方显式请求时联网。
+- 内置默认信任项通过常量提供（公钥在 M4 完成后由维护者流程生成并写入，见 D-017）；在此之前常量列表为空，代码与测试须能处理空列表。
+
+### 10.4 M4 验收
+
+- keygen → generate（真实游戏目录，需 `DESKRAWL_GAME_DIR`，否则用夹具目录）→ pack → sign → verify 全流程通过；同内容两次 pack 字节相同。
+- 篡改测试（每项都必须失败且错误指明步骤）：改 manifest 一个字节、改 data 一个字节、错误密钥、`key_id` 与文件名不符、多余条目、缺少条目、目录条目、`..` 路径、超限大小（含声明值与实际值不符）、重复 JSON 键、未知 manifest 字段、工具版本不在范围、游戏指纹不符。
+- 对 zip 与 JSON 解析做模糊测试目标（`cargo fuzz` 目录可选；至少提供基于随机字节的属性测试，运行若干千次不 panic）。
