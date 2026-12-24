@@ -23,6 +23,8 @@ const SECTION_COUNT: usize = 31;
 const HEADER_SIZE: u64 = 8 + 12 * SECTION_COUNT as u64;
 
 mod section {
+    pub const STRING_LITERALS: usize = 0;
+    pub const STRING_LITERAL_DATA: usize = 1;
     pub const STRINGS: usize = 2;
     pub const EVENTS: usize = 3;
     pub const PROPERTIES: usize = 4;
@@ -361,6 +363,8 @@ pub struct Metadata {
     version: i32,
     widths: IndexWidths,
     strings: SectionHeader,
+    string_literals: SectionHeader,
+    string_literal_data: SectionHeader,
     default_value_data: SectionHeader,
     type_definitions: Vec<TypeDefinition>,
     fields: Vec<FieldDefinition>,
@@ -525,6 +529,8 @@ impl Metadata {
             version,
             widths,
             strings: sections[section::STRINGS],
+            string_literals: sections[section::STRING_LITERALS],
+            string_literal_data: sections[section::STRING_LITERAL_DATA],
             default_value_data: sections[section::DEFAULT_VALUE_DATA],
             field_defaults: field_default_list
                 .iter()
@@ -691,6 +697,45 @@ impl Metadata {
         )?;
         let raw = cstr_at(section, u64::from(index), "字符串表")?;
         std::str::from_utf8(raw).map_err(|_| invalid(format!("字符串 {index} 不是有效的 UTF-8")))
+    }
+
+    /// 字符串字面量（代码中的 `"..."` 常量）；记录为 8 字节 `{长度, 数据偏移}`。
+    pub fn string_literal(&self, index: u32) -> Result<String, GameError> {
+        let table = self.string_literals;
+        if table.count == 0 || index >= table.count {
+            return Err(invalid(format!("字符串字面量索引 {index} 越界")));
+        }
+        let (start, len) = match table.size / table.count {
+            8 => {
+                let at = u64::from(table.offset) + u64::from(index) * 8;
+                let len = u32_at(&self.data, at, "字符串字面量表")?;
+                (u32_at(&self.data, at + 4, "字符串字面量表")?, len)
+            }
+            4 => {
+                let at = u64::from(table.offset) + u64::from(index) * 4;
+                let start = u32_at(&self.data, at, "字符串字面量表")?;
+                let end = if index + 1 < table.count {
+                    u32_at(&self.data, at + 4, "字符串字面量表")?
+                } else {
+                    self.string_literal_data.size
+                };
+                let len = end
+                    .checked_sub(start)
+                    .ok_or_else(|| invalid(format!("字符串字面量 {index} 的范围无效")))?;
+                (start, len)
+            }
+            other => return Err(invalid(format!("字符串字面量记录长度 {other} 未知"))),
+        };
+        let blob = slice(
+            &self.data,
+            u64::from(self.string_literal_data.offset),
+            u64::from(self.string_literal_data.size),
+            "字符串字面量数据",
+        )?;
+        let bytes = slice(blob, u64::from(start), u64::from(len), "字符串字面量数据")?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| invalid(format!("字符串字面量 {index} 不是有效的 UTF-8")))
     }
 
     /// 类型名（不含命名空间与外层类型）。
@@ -1056,7 +1101,12 @@ pub(crate) mod tests {
     pub(crate) struct MetadataBuilder {
         pub version: i32,
         pub magic: u32,
+        /// 字符串字面量记录的字节数：4（只有起点）或 8（长度与起点）。
+        pub literal_record: u32,
     }
+
+    /// 样本中的字符串字面量。
+    pub(crate) const LITERALS: [&str; 2] = ["Saves", "备份"];
 
     pub(crate) const TYPE_INT32: u16 = 0;
     pub(crate) const TYPE_COLOR: u16 = 1;
@@ -1067,6 +1117,7 @@ pub(crate) mod tests {
             Self {
                 version: SUPPORTED_METADATA_VERSION,
                 magic: METADATA_MAGIC,
+                literal_record: 4,
             }
         }
 
@@ -1093,6 +1144,18 @@ pub(crate) mod tests {
 
             let mut sections: Vec<(Vec<u8>, u32)> = vec![(Vec::new(), 0); SECTION_COUNT];
             sections[section::STRINGS] = (strings, 12);
+
+            let (mut table, mut data) = (Vec::new(), Vec::new());
+            for text in LITERALS {
+                let start = data.len() as u32;
+                data.extend_from_slice(text.as_bytes());
+                if self.literal_record == 8 {
+                    table.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                }
+                table.extend_from_slice(&start.to_le_bytes());
+            }
+            sections[section::STRING_LITERALS] = (table, LITERALS.len() as u32);
+            sections[section::STRING_LITERAL_DATA] = (data, 0);
 
             let mut fields = Vec::new();
             for (name, ty, token) in [
@@ -1264,6 +1327,19 @@ pub(crate) mod tests {
         let params = md.method_parameters(get);
         assert_eq!(params.len(), 1);
         assert_eq!(md.string(params[0].name_index).unwrap(), "index");
+    }
+
+    #[test]
+    fn reads_string_literals_in_both_record_formats() {
+        for record in [4, 8] {
+            let mut builder = MetadataBuilder::new();
+            builder.literal_record = record;
+            let md = Metadata::parse(builder.build()).unwrap();
+            for (index, text) in LITERALS.iter().enumerate() {
+                assert_eq!(md.string_literal(index as u32).unwrap(), *text, "{record}");
+            }
+            assert!(md.string_literal(LITERALS.len() as u32).is_err());
+        }
     }
 
     #[test]

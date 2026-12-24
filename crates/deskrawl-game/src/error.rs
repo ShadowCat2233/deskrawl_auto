@@ -315,6 +315,34 @@ pub enum GameError {
         /// 原因。
         reason: String,
     },
+    /// 写入所需的游戏结构无法识别或核对失败；只影响写入，不影响读取。
+    #[error("写入功能不可用：{reason}")]
+    WriteUnavailable {
+        /// 原因。
+        reason: String,
+    },
+    /// 目标格子当前不可写入（格子为空、实例不存在、内容已变化等）。不含内存地址。
+    #[error("{reason}")]
+    WriteTarget {
+        /// 原因。
+        reason: String,
+    },
+    /// 以写入权限打开进程失败。
+    #[error(
+        "无法以写入权限打开游戏进程 {pid}（错误码 {code}）；请以与游戏相同的权限级别运行本程序"
+    )]
+    WriteOpen {
+        /// PID。
+        pid: u32,
+        /// Win32 错误码。
+        code: u32,
+    },
+    /// 写入进程内存失败。不含内存地址。
+    #[error("写入游戏内存失败（错误码 {code}）")]
+    MemoryWrite {
+        /// Win32 错误码。
+        code: u32,
+    },
     /// 多次重试后读取期间仍有变化。
     #[error("连续 {attempts} 次读取期间游戏数据都在变化，请稍后重试")]
     SnapshotChanged {

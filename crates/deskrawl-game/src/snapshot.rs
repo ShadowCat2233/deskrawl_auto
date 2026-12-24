@@ -590,6 +590,160 @@ pub fn capture_with_assets(
     Err(GameError::SnapshotChanged { attempts })
 }
 
+/// 锁定写入的目标（`docs/write-spec.md` 1.1）：uid 非空时为装备实例的 `Locked`，否则为格子的
+/// `Locked`。地址只在本 crate 内使用，不进入回执或日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockTarget {
+    /// 锁定字节的地址。
+    pub(crate) address: u64,
+    /// 物品定义对象地址（核对格子内容未变）。
+    pub(crate) definition: u64,
+    /// 非空 uid。
+    pub(crate) uid: Option<String>,
+    /// 是否写装备实例（否则写格子）。
+    pub(crate) instance: bool,
+    /// 当前锁定值。
+    pub(crate) locked: bool,
+}
+
+fn target_error(reason: impl Into<String>) -> GameError {
+    GameError::WriteTarget {
+        reason: reason.into(),
+    }
+}
+
+/// 按游戏切换锁定的规则（`docs/write-spike.md` 3.2）定位一个格子的锁定字节：格子为空、
+/// uid 非空却在注册表中找不到实例时报错（游戏在这两种情况下什么也不做）。
+pub(crate) fn lock_target(
+    mem: &(impl MemoryReader + ?Sized),
+    rt: &RuntimeTypes,
+    key: LogicalKey,
+    index: u64,
+) -> Result<LockTarget, GameError> {
+    let plan = rt.plan();
+    let offsets = rt.offsets();
+    let container = plan
+        .container(key)
+        .copied()
+        .ok_or_else(|| target_error(format!("{} 不是容器", key.as_str())))?;
+    let class = rt
+        .class_of(key)
+        .ok_or_else(|| target_error(format!("{} 连接时未定位", key.as_str())))?;
+    let statics = read_u64(mem, class + offsets.class_static_fields)?;
+    if statics == 0 {
+        return Err(target_error("容器的静态区尚未初始化"));
+    }
+    let object = read_u64(mem, statics + container.singleton)?;
+    if object == 0 {
+        return Err(target_error("容器单例为空（游戏可能尚未进入角色）"));
+    }
+    if read_u64(mem, object + offsets.object_class)? != class {
+        return Err(target_error("容器单例对象的类型不符"));
+    }
+    let array = read_u64(mem, object + container.slots)?;
+    if array == 0 {
+        return Err(target_error("容器的格子数组为空"));
+    }
+    let len = read_u64(mem, array + offsets.array_length)?;
+    if index >= len.min(MAX_SLOTS) {
+        return Err(target_error(format!("格子序号 {index} 超出容器大小 {len}")));
+    }
+    let array_class = read_u64(mem, array + offsets.object_class)?;
+    let element = read_u64(mem, array_class + offsets.class_element_class)?;
+    if !rt.is_class(mem, LogicalKey::Slot, element)? {
+        return Err(target_error("容器的格子数组元素类型不符"));
+    }
+    let slot = read_u64(mem, array + offsets.array_data + 8 * index)?;
+    if slot == 0 {
+        return Err(target_error("格子为空"));
+    }
+    let slot_plan = &plan.slot;
+    let bytes = read_bytes(mem, slot, slot_plan.size)?;
+    let word = |at: u64| -> Result<u64, GameError> {
+        let at = at as usize;
+        let raw = bytes
+            .get(at..at + 8)
+            .ok_or_else(|| target_error("格子对象字节不足"))?;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(raw);
+        Ok(u64::from_le_bytes(b))
+    };
+    let scalar = |s: crate::plan::Scalar, bytes: &[u8]| {
+        s.read(bytes).ok_or_else(|| target_error("对象字节不足"))
+    };
+    if !rt.is_class(mem, LogicalKey::Slot, word(offsets.object_class)?)? {
+        return Err(target_error("格子对象的类型不符"));
+    }
+    let definition = word(slot_plan.item)?;
+    if definition == 0 || scalar(slot_plan.count, &bytes)? <= 0 {
+        return Err(target_error("格子为空"));
+    }
+    let uid = match word(slot_plan.uid)? {
+        0 => None,
+        text => Some(rt.string(mem, text, MAX_STRING_CHARS)?).filter(|t| !t.is_empty()),
+    };
+    let (address, locked_scalar, raw) = match &uid {
+        Some(uid) => {
+            let instance = find_instance(mem, rt, uid)?;
+            let instance_plan = &plan.instance;
+            let bytes = read_bytes(mem, instance, instance_plan.size)?;
+            let class = read_u64(mem, instance + offsets.object_class)?;
+            if !rt.is_class(mem, LogicalKey::ItemInstance, class)? {
+                return Err(target_error("装备实例的类型不符"));
+            }
+            (
+                instance + instance_plan.locked.offset,
+                instance_plan.locked,
+                scalar(instance_plan.locked, &bytes)?,
+            )
+        }
+        None => (
+            slot + slot_plan.locked.offset,
+            slot_plan.locked,
+            scalar(slot_plan.locked, &bytes)?,
+        ),
+    };
+    if locked_scalar.size != 1 {
+        return Err(target_error("锁定字段不是单字节布尔值"));
+    }
+    if raw != 0 && raw != 1 {
+        return Err(target_error(format!("锁定字节的值 {raw} 不是布尔值")));
+    }
+    Ok(LockTarget {
+        address,
+        definition,
+        instance: uid.is_some(),
+        uid,
+        locked: raw == 1,
+    })
+}
+
+fn find_instance(
+    mem: &(impl MemoryReader + ?Sized),
+    rt: &RuntimeTypes,
+    uid: &str,
+) -> Result<u64, GameError> {
+    let class = rt
+        .class_of(LogicalKey::ItemRegistry)
+        .ok_or_else(|| target_error("物品注册表连接时未定位"))?;
+    let statics = read_u64(mem, class + rt.offsets().class_static_fields)?;
+    let dictionary = match statics {
+        0 => 0,
+        s => read_u64(mem, s + rt.plan().registry.dictionary)?,
+    };
+    if dictionary == 0 {
+        return Err(target_error("物品注册表尚未创建"));
+    }
+    for (key, value) in rt.dictionary_entries(mem, dictionary, MAX_REGISTRY_ENTRIES)? {
+        if rt.string(mem, key, MAX_STRING_CHARS)? == uid {
+            return Ok(value);
+        }
+    }
+    Err(target_error(
+        "物品注册表中找不到该格子的装备实例（游戏也不会切换它的锁定）",
+    ))
+}
+
 /// 格式化为 `YYYY-MM-DDTHH:MM:SS.mmmZ`（UTC）。
 pub fn format_utc(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();

@@ -59,14 +59,14 @@ pub struct AuxiliaryType {
     pub language_field: Option<NamedField>,
 }
 
-fn aux(what: &'static str, reason: impl Into<String>) -> GameError {
+pub(crate) fn aux(what: &'static str, reason: impl Into<String>) -> GameError {
     GameError::AuxiliaryType {
         what,
         reason: reason.into(),
     }
 }
 
-fn named(what: &'static str, field: &FieldInfo) -> Result<NamedField, GameError> {
+pub(crate) fn named(what: &'static str, field: &FieldInfo) -> Result<NamedField, GameError> {
     let offset = field
         .offset
         .and_then(|o| u64::try_from(o).ok())
@@ -77,11 +77,11 @@ fn named(what: &'static str, field: &FieldInfo) -> Result<NamedField, GameError>
     })
 }
 
-fn statics(fields: &[FieldInfo]) -> impl Iterator<Item = &FieldInfo> {
+pub(crate) fn statics(fields: &[FieldInfo]) -> impl Iterator<Item = &FieldInfo> {
     fields.iter().filter(|f| f.is_static && !f.is_const)
 }
 
-fn instances(fields: &[FieldInfo]) -> impl Iterator<Item = &FieldInfo> {
+pub(crate) fn instances(fields: &[FieldInfo]) -> impl Iterator<Item = &FieldInfo> {
     fields.iter().filter(|f| !f.is_static && !f.is_const)
 }
 
@@ -90,7 +90,7 @@ fn dictionary_of(key: &str, value: &str) -> String {
 }
 
 /// 在全部非泛型、非接口类型中找出唯一满足 `pred` 的类型。
-fn unique_type(
+pub(crate) fn unique_type(
     model: &GameModel,
     what: &'static str,
     pred: impl Fn(&TypeInfo, &[FieldInfo]) -> bool,
@@ -122,7 +122,7 @@ fn unique_type(
     ))
 }
 
-fn only<'a>(mut it: impl Iterator<Item = &'a FieldInfo>) -> Option<&'a FieldInfo> {
+pub(crate) fn only<'a>(mut it: impl Iterator<Item = &'a FieldInfo>) -> Option<&'a FieldInfo> {
     let first = it.next()?;
     it.next().is_none().then_some(first)
 }
@@ -294,18 +294,13 @@ impl AuxiliaryRuntime {
         read_u64(mem, statics + field.offset)
     }
 
-    /// 读取存档系统的物品字典，返回“物品定义对象地址 → 资源名”；字典为空时返回空表。
-    pub fn read_item_assets(
+    /// 单例对象地址（`static_field` 为自身类型的单例时使用）；已核对对象的类型。
+    pub fn singleton(
         &self,
         mem: &(impl MemoryReader + ?Sized),
         rt: &RuntimeTypes,
-    ) -> Result<HashMap<u64, String>, GameError> {
+    ) -> Result<u64, GameError> {
         let what = self.ty.what;
-        let items = self
-            .ty
-            .instance_field
-            .as_ref()
-            .ok_or_else(|| aux(what, "该类型没有物品字典"))?;
         let object = self.static_value(mem, rt, &self.ty.static_field)?;
         if object == 0 {
             return Err(aux(what, "单例为空（游戏可能尚未进入角色）"));
@@ -313,7 +308,70 @@ impl AuxiliaryRuntime {
         if read_u64(mem, object + rt.offsets().object_class)? != self.class(mem, rt)? {
             return Err(aux(what, "单例对象的类型不符"));
         }
-        let dictionary = read_u64(mem, object + items.offset)?;
+        Ok(object)
+    }
+
+    /// 核对额外使用的实例字段：运行时类中同名字段的偏移必须与 metadata 一致。
+    pub fn check_field(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        rt: &RuntimeTypes,
+        field: &NamedField,
+    ) -> Result<(), GameError> {
+        let class = read_class(mem, rt.offsets(), self.class(mem, rt)?)?;
+        let runtime = class.field(&field.name).map(|f| i64::from(f.offset));
+        if runtime != i64::try_from(field.offset).ok() {
+            return Err(aux(
+                self.ty.what,
+                format!(
+                    "运行时字段 {} 的偏移 {runtime:?} 与 metadata 的 {} 不一致",
+                    field.name, field.offset
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn item_dictionary(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        rt: &RuntimeTypes,
+    ) -> Result<u64, GameError> {
+        let items = self
+            .ty
+            .instance_field
+            .as_ref()
+            .ok_or_else(|| aux(self.ty.what, "该类型没有物品字典"))?;
+        let object = self.singleton(mem, rt)?;
+        read_u64(mem, object + items.offset)
+    }
+
+    /// 在存档系统的物品字典中查找一个物品定义对象的资源名；找不到时返回 `None`。
+    pub fn asset_of(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        rt: &RuntimeTypes,
+        definition: u64,
+    ) -> Result<Option<String>, GameError> {
+        let dictionary = self.item_dictionary(mem, rt)?;
+        if dictionary == 0 {
+            return Ok(None);
+        }
+        for (key, value) in rt.dictionary_entries(mem, dictionary, MAX_ASSET_ENTRIES)? {
+            if value == definition {
+                return rt.string(mem, key, MAX_ASSET_CHARS).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// 读取存档系统的物品字典，返回“物品定义对象地址 → 资源名”；字典为空时返回空表。
+    pub fn read_item_assets(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        rt: &RuntimeTypes,
+    ) -> Result<HashMap<u64, String>, GameError> {
+        let dictionary = self.item_dictionary(mem, rt)?;
         if dictionary == 0 {
             return Ok(HashMap::new());
         }

@@ -1,9 +1,10 @@
-//! 与运行中游戏的只读连接（`docs/game-spec.md` 第 3 节）。
+//! 与运行中游戏的连接（`docs/game-spec.md` 第 3 节）。常驻句柄只读；M7 的锁定写入见
+//! [`GameConnection::write_lock`]。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use deskrawl_core::EnumCatalog;
+use deskrawl_core::{ContainerKind, EnumCatalog};
 
 use crate::auxiliary::{
     AuxiliaryRuntime, AuxiliaryType, LOCALIZATION_MANAGER, SAVE_SYSTEM,
@@ -23,8 +24,14 @@ use crate::model::GameModel;
 use crate::pe::PeImage;
 use crate::plan::ReadPlan;
 use crate::process::{GameProcess, MemoryReader, find_game_process, read_bytes};
+use crate::process::{MemoryWriter, ProcessWriter};
 use crate::runtime::RuntimeTypes;
+use crate::snapshot::lock_target;
 use crate::snapshot::{AssetSource, Snapshot, capture_with_assets};
+use crate::write::{
+    ByteWrite, LockField, LockSlot, SaveState, WriteRuntime, compare_and_write,
+    identify_game_manager, identify_save_fields, save_directories, slot_identity, uid_digest,
+};
 
 const HEADER_PROBE: u64 = 0x400;
 
@@ -80,13 +87,40 @@ struct Auxiliary {
     save: Result<AuxiliaryRuntime, String>,
     localization: Result<AuxiliaryRuntime, String>,
     inputs: Result<CatalogInputs, String>,
+    write: Result<WriteRuntime, String>,
 }
 
 /// 辅助类型错误只保留原因部分，其余错误保留完整文本。
 fn reason(err: GameError) -> String {
+    reason_ref(&err)
+}
+
+fn reason_ref(err: &GameError) -> String {
     match err {
-        GameError::AuxiliaryType { reason, .. } => reason,
+        GameError::AuxiliaryType { reason, .. } => reason.clone(),
         other => other.to_string(),
+    }
+}
+
+/// 写入相关的错误不得带出内存地址（回执与日志只记中文原因）。
+fn sanitize(err: GameError) -> GameError {
+    let target = |reason: String| GameError::WriteTarget { reason };
+    match err {
+        GameError::MemoryRead { code, .. } => target(format!(
+            "读取游戏内存失败（错误码 {code}），目标对象可能已被释放"
+        )),
+        GameError::InvalidAddress { .. } => {
+            target("游戏对象的指针无效，目标对象可能已被释放".to_owned())
+        }
+        GameError::InvalidObject { .. } => target("游戏对象的结构无效".to_owned()),
+        other => other,
+    }
+}
+
+fn container_key(container: ContainerKind) -> LogicalKey {
+    match container {
+        ContainerKind::Inventory => LogicalKey::Inventory,
+        ContainerKind::Storage => LogicalKey::Storage,
     }
 }
 
@@ -110,8 +144,10 @@ fn locate(
     }
     let save = identify_save_system(&model, &logical);
     let localization = identify_localization_manager(&model);
+    let manager = identify_game_manager(&model);
     let mut indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
     indices.extend(save.iter().chain(&localization).map(|t| t.index));
+    indices.extend(manager.iter().map(|(t, _)| t.index));
     let by_index = type_info_slots_for(model.pe(), &model, &indices)?;
     let addresses = |index: u32| -> Option<Vec<u64>> {
         by_index
@@ -131,10 +167,24 @@ fn locate(
             None => Err("GameAssembly.dll 中没有该类型的类型信息引用槽".to_owned()),
         }
     };
+    let write = match &save {
+        Ok(save_ty) => identify_save_fields(&model, &logical, save_ty)
+            .map_err(reason)
+            .and_then(|fields| {
+                let (ty, manager_fields) = manager.map_err(|e| format!("{e}"))?;
+                Ok(WriteRuntime::new(
+                    fields,
+                    auxiliary(Ok(ty))?,
+                    manager_fields,
+                ))
+            }),
+        Err(err) => Err(format!("{SAVE_SYSTEM}不可用：{}", reason_ref(err))),
+    };
     let aux = Auxiliary {
         save: auxiliary(save),
         localization: auxiliary(localization),
         inputs: CatalogInputs::from_model(&model, &logical, &catalog).map_err(reason),
+        write: write.map_err(|r| format!("写入所需的游戏结构无法识别：{r}")),
     };
     Ok((runtime, catalog, aux, layouts))
 }
@@ -150,6 +200,8 @@ pub struct GameConnection {
     catalog: EnumCatalog,
     aux: Auxiliary,
     layouts: Layouts,
+    /// 按结构推出的存档目录（首次需要时计算并缓存）。
+    save_dirs: Option<Vec<PathBuf>>,
 }
 
 impl GameConnection {
@@ -168,6 +220,7 @@ impl GameConnection {
             catalog,
             aux,
             layouts,
+            save_dirs: None,
         })
     }
 
@@ -240,8 +293,8 @@ impl GameConnection {
         })
     }
 
-    /// 读取快照，并经存档系统附上物品定义的资源名（存档系统不可用时记一条快照级问题）。
-    pub fn snapshot(&mut self) -> Result<Snapshot, GameError> {
+    /// 确认进程仍在运行；`GameAssembly.dll` 基址变化时重新定位。
+    fn refresh(&mut self) -> Result<(), GameError> {
         if !self.process.is_running() {
             return Err(GameError::ProcessExited { pid: self.pid() });
         }
@@ -250,7 +303,151 @@ impl GameConnection {
             (self.runtime, self.catalog, self.aux, self.layouts) =
                 locate(&self.process, &self.install, module.base)?;
             self.base = module.base;
+            self.save_dirs = None;
         }
+        Ok(())
+    }
+
+    /// 写入支持是否可用；不可用时为中文原因（只影响写入，不影响读取）。
+    pub fn write_support(&self) -> Result<(), String> {
+        self.writes().map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn writes(&self) -> Result<(&WriteRuntime, &AuxiliaryRuntime), GameError> {
+        let save = self
+            .aux
+            .save
+            .as_ref()
+            .map_err(|r| GameError::WriteUnavailable {
+                reason: format!("{SAVE_SYSTEM}不可用：{r}"),
+            })?;
+        let write = self
+            .aux
+            .write
+            .as_ref()
+            .map_err(|r| GameError::WriteUnavailable { reason: r.clone() })?;
+        Ok((write, save))
+    }
+
+    /// 读取写入前置检查所需的状态：角色模式、游戏状态、存档系统的“忙”与“待保存”标志。
+    pub fn save_state(&mut self) -> Result<SaveState, GameError> {
+        self.refresh()?;
+        let (write, save) = self.writes()?;
+        write
+            .state(&self.process, &self.runtime, save)
+            .map_err(sanitize)
+    }
+
+    /// 读取一个格子的锁定状态与身份（只读）。
+    pub fn lock_slot(
+        &mut self,
+        container: ContainerKind,
+        index: u64,
+    ) -> Result<LockSlot, GameError> {
+        self.refresh()?;
+        let target = lock_target(
+            &self.process,
+            &self.runtime,
+            container_key(container),
+            index,
+        )
+        .map_err(sanitize)?;
+        let asset = self.aux.save.as_ref().ok().and_then(|save| {
+            save.asset_of(&self.process, &self.runtime, target.definition)
+                .ok()
+                .flatten()
+        });
+        Ok(LockSlot {
+            field: if target.instance {
+                LockField::Instance
+            } else {
+                LockField::Slot
+            },
+            locked: target.locked,
+            uid_digest: target.uid.as_deref().map(uid_digest),
+            asset,
+            identity: slot_identity(target.definition, target.uid.as_deref()),
+        })
+    }
+
+    /// 把 `intent`（由 [`GameConnection::lock_slot`] 取得）所指格子的锁定字节从 `intent.locked`
+    /// 改为 `value`（`docs/write-spec.md` 1.3 第 4–5 步）。重新定位格子并核对身份，另开写句柄
+    /// 比较并写入、读回，用完立即关闭。`restore` 为真时是测试模式：读回一致后立即写回原值。
+    pub fn write_lock(
+        &mut self,
+        container: ContainerKind,
+        index: u64,
+        intent: &LockSlot,
+        value: bool,
+        restore: bool,
+    ) -> Result<ByteWrite, GameError> {
+        self.refresh()?;
+        self.writes()?;
+        let target = lock_target(
+            &self.process,
+            &self.runtime,
+            container_key(container),
+            index,
+        )
+        .map_err(sanitize)?;
+        let field = if target.instance {
+            LockField::Instance
+        } else {
+            LockField::Slot
+        };
+        if field != intent.field
+            || slot_identity(target.definition, target.uid.as_deref()) != intent.identity
+        {
+            return Err(GameError::WriteTarget {
+                reason: "格子内容已变化：物品定义或 uid 与意图不一致".to_owned(),
+            });
+        }
+        let writer = ProcessWriter::open(self.pid())?;
+        compare_and_write(&writer, target.address, intent.locked, value, restore).map_err(sanitize)
+    }
+
+    /// 把存档系统的“待保存”标志置 1（`docs/write-spec.md` 1.3 第 6 步）。已是 1 时返回
+    /// `Ok(false)`；标志未通过代码核对时返回 [`GameError::WriteUnavailable`]，不写入。
+    pub fn mark_save_dirty(&mut self) -> Result<bool, GameError> {
+        self.refresh()?;
+        let (write, save) = self.writes()?;
+        let Some(address) = write
+            .dirty_address(&self.process, &self.runtime, save)
+            .map_err(sanitize)?
+        else {
+            return Err(GameError::WriteUnavailable {
+                reason: "待保存标志未通过代码核对，不写入".to_owned(),
+            });
+        };
+        let writer = ProcessWriter::open(self.pid())?;
+        match read_bytes(&writer, address, 1).map_err(sanitize)?.first() {
+            Some(1) => Ok(false),
+            Some(0) => {
+                writer.write_raw(address, &[1]).map_err(sanitize)?;
+                Ok(true)
+            }
+            other => Err(GameError::WriteTarget {
+                reason: format!("待保存标志的值 {other:?} 不是布尔值"),
+            }),
+        }
+    }
+
+    /// 按结构推出的存档目录（绝对路径）。首次调用需要反汇编游戏代码，较慢，结果会缓存。
+    pub fn save_directories(&mut self) -> Result<Vec<PathBuf>, GameError> {
+        if let Some(dirs) = &self.save_dirs {
+            return Ok(dirs.clone());
+        }
+        let (_, save) = self.writes()?;
+        let ty = save.ty().clone();
+        let model = GameModel::load(&self.install)?;
+        let dirs = save_directories(&model, &ty, &self.install.root)?;
+        self.save_dirs = Some(dirs.clone());
+        Ok(dirs)
+    }
+
+    /// 读取快照，并经存档系统附上物品定义的资源名（存档系统不可用时记一条快照级问题）。
+    pub fn snapshot(&mut self) -> Result<Snapshot, GameError> {
+        self.refresh()?;
         let unavailable;
         let assets = match &self.aux.save {
             Ok(save) => AssetSource::SaveSystem(save),

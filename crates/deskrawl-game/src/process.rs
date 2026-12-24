@@ -1,5 +1,8 @@
-//! 游戏进程的只读访问（`docs/game-spec.md` 第 3.1 节）：按可执行文件名查找进程、以只读权限打开、
+//! 游戏进程的访问（`docs/game-spec.md` 第 3.1 节）：按可执行文件名查找进程、以只读权限打开、
 //! 核对进程与模块路径、经 PEB 列出已加载模块，以及带范围与长度检查的内存读取。
+//!
+//! M7 的锁定写入另开 [`ProcessWriter`]（`docs/write-spec.md` 1.1），用完立即丢弃；常驻的
+//! [`GameProcess`] 始终只读。
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -39,6 +42,18 @@ pub trait MemoryReader {
 impl<T: MemoryReader + ?Sized> MemoryReader for &T {
     fn read_raw(&self, address: u64, buf: &mut [u8]) -> Result<(), GameError> {
         (**self).read_raw(address, buf)
+    }
+}
+
+/// 按地址写入另一个进程（或测试替身）的内存。只用于单字节锁定写入。
+pub trait MemoryWriter {
+    /// 把 `bytes` 完整写入 `address`；写不全必须返回错误。
+    fn write_raw(&self, address: u64, bytes: &[u8]) -> Result<(), GameError>;
+}
+
+impl<T: MemoryWriter + ?Sized> MemoryWriter for &T {
+    fn write_raw(&self, address: u64, bytes: &[u8]) -> Result<(), GameError> {
+        (**self).write_raw(address, bytes)
     }
 }
 
@@ -301,6 +316,55 @@ impl MemoryReader for GameProcess {
     }
 }
 
+/// 以写入权限另开的进程句柄（`PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
+/// PROCESS_QUERY_LIMITED_INFORMATION`）；丢弃即关闭。只在单次写入期间持有。
+#[derive(Debug)]
+pub struct ProcessWriter {
+    pid: u32,
+    handle: sys::ProcessHandle,
+}
+
+impl ProcessWriter {
+    /// 打开写句柄。调用方必须已持有该 PID 的只读句柄，保证 PID 未被复用。
+    pub(crate) fn open(pid: u32) -> Result<Self, GameError> {
+        let handle =
+            sys::open_process_for_write(pid).map_err(|code| GameError::WriteOpen { pid, code })?;
+        Ok(Self { pid, handle })
+    }
+
+    /// 写句柄申请的访问权限位。
+    pub fn access_rights() -> u32 {
+        sys::PROCESS_WRITE_ACCESS
+    }
+
+    /// PID。
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+impl MemoryReader for ProcessWriter {
+    fn read_raw(&self, address: u64, buf: &mut [u8]) -> Result<(), GameError> {
+        self.handle
+            .read(address, buf)
+            .map_err(|failure| GameError::MemoryRead {
+                address,
+                len: buf.len() as u64,
+                read: failure.read as u64,
+                code: failure.code,
+            })
+    }
+}
+
+impl MemoryWriter for ProcessWriter {
+    fn write_raw(&self, address: u64, bytes: &[u8]) -> Result<(), GameError> {
+        check_range(address, bytes.len() as u64)?;
+        self.handle
+            .write(address, bytes)
+            .map_err(|failure| GameError::MemoryWrite { code: failure.code })
+    }
+}
+
 /// 规范化路径以便比较：优先使用文件系统的规范路径，统一分隔符与大小写。
 fn normalize(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -338,6 +402,27 @@ pub(crate) mod tests {
         pub(crate) reads: RefCell<usize>,
         /// 第 n 次读取（从 1 计）之后执行的修改。
         pub(crate) hooks: RefCell<Vec<(usize, Hook)>>,
+        /// 经 [`MemoryWriter`] 的写入次数。
+        pub(crate) writes: RefCell<usize>,
+        /// 这些地址上的写入被静默忽略（模拟游戏立即改回）。
+        pub(crate) frozen: RefCell<Vec<u64>>,
+        /// 成功写入这么多次之后，后续写入一律失败。
+        pub(crate) fail_writes_after: RefCell<Option<usize>>,
+    }
+
+    impl MemoryWriter for FakeMemory {
+        fn write_raw(&self, address: u64, bytes: &[u8]) -> Result<(), GameError> {
+            check_range(address, bytes.len() as u64)?;
+            let done = *self.writes.borrow();
+            if self.fail_writes_after.borrow().is_some_and(|n| done >= n) {
+                return Err(GameError::MemoryWrite { code: 998 });
+            }
+            *self.writes.borrow_mut() += 1;
+            if !self.frozen.borrow().contains(&address) {
+                self.write(address, bytes);
+            }
+            Ok(())
+        }
     }
 
     impl FakeMemory {
@@ -531,6 +616,11 @@ pub(crate) mod tests {
             GameProcess::access_rights(),
             0x0010 | 0x1000,
             "只允许 PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION"
+        );
+        assert_eq!(
+            ProcessWriter::access_rights(),
+            0x0010 | 0x0020 | 0x0008 | 0x1000,
+            "写句柄只多 PROCESS_VM_WRITE | PROCESS_VM_OPERATION，不含创建线程等权限"
         );
     }
 }

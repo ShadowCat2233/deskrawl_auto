@@ -1,7 +1,8 @@
 //! 本 crate 中唯一调用 Win32 API 的模块。
 //!
-//! 对游戏进程只做只读访问：打开进程时只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`，
-//! 不调用任何写入、分配、远程线程、调试或挂起相关的 API。
+//! 常驻连接只读：打开进程时只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`。
+//! M7 的锁定写入（`docs/write-spec.md` 1.1）另开带 [`PROCESS_WRITE_ACCESS`] 的句柄，只用于
+//! `WriteProcessMemory` 写单个字节，用完立即关闭。不调用任何分配、远程线程、调试或挂起相关的 API。
 #![allow(unsafe_code)]
 
 use std::ffi::OsString;
@@ -15,18 +16,21 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_SUCCESS,
     GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_VM_READ, QueryFullProcessImageNameW,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW,
 };
 
 /// 打开游戏进程时申请的全部权限。
 pub(crate) const PROCESS_READ_ACCESS: u32 = PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION;
+/// 写入时另开句柄申请的全部权限（`WriteProcessMemory` 需要 `VM_WRITE | VM_OPERATION`）。
+pub(crate) const PROCESS_WRITE_ACCESS: u32 =
+    PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_LIMITED_INFORMATION;
 
 const MAX_IMAGE_PATH: usize = 32 * 1024;
 
@@ -81,14 +85,14 @@ pub(crate) fn list_processes() -> Result<Vec<ProcessEntry>, u32> {
     Ok(out)
 }
 
-/// 以只读权限打开的进程句柄。
+/// 进程句柄；权限由打开它的函数决定。
 pub(crate) struct ProcessHandle {
     handle: OwnedHandle,
 }
 
-// SAFETY: 进程句柄是内核对象引用，可在线程间转移；本类型只调用线程安全的只读查询 API。
+// SAFETY: 进程句柄是内核对象引用，可在线程间转移；本类型调用的 Win32 API 都是线程安全的。
 unsafe impl Send for ProcessHandle {}
-// SAFETY: 同上，所有方法都只读取，不修改句柄本身。
+// SAFETY: 同上，所有方法都不修改句柄本身。
 unsafe impl Sync for ProcessHandle {}
 
 impl std::fmt::Debug for ProcessHandle {
@@ -99,8 +103,17 @@ impl std::fmt::Debug for ProcessHandle {
 
 /// 以 [`PROCESS_READ_ACCESS`] 打开进程。失败时返回 Win32 错误码。
 pub(crate) fn open_process_for_read(pid: u32) -> Result<ProcessHandle, u32> {
+    open_process(pid, PROCESS_READ_ACCESS)
+}
+
+/// 以 [`PROCESS_WRITE_ACCESS`] 打开进程。失败时返回 Win32 错误码。调用方用完应立即丢弃。
+pub(crate) fn open_process_for_write(pid: u32) -> Result<ProcessHandle, u32> {
+    open_process(pid, PROCESS_WRITE_ACCESS)
+}
+
+fn open_process(pid: u32, access: u32) -> Result<ProcessHandle, u32> {
     // SAFETY: 无指针参数；返回空句柄表示失败。
-    let handle = unsafe { OpenProcess(PROCESS_READ_ACCESS, 0, pid) };
+    let handle = unsafe { OpenProcess(access, 0, pid) };
     if handle.is_null() {
         // SAFETY: 无参数，读取本线程的最后错误码。
         return Err(unsafe { GetLastError() });
@@ -181,6 +194,35 @@ impl ProcessHandle {
                 0
             };
             return Err(ReadFailure { code, read });
+        }
+        Ok(())
+    }
+
+    /// 把 `bytes` 写入 `address`，必须完整写入。句柄须以 [`open_process_for_write`] 打开。
+    pub(crate) fn write(&self, address: u64, bytes: &[u8]) -> Result<(), ReadFailure> {
+        let mut written: usize = 0;
+        // SAFETY: lpbuffer 指向长度为 bytes.len() 的只读切片，系统最多读取 nsize 字节；
+        // lpnumberofbyteswritten 指向局部变量。目标地址只在游戏进程中被写入，不会在本进程解引用。
+        let ok = unsafe {
+            WriteProcessMemory(
+                self.handle.0,
+                address as usize as *const core::ffi::c_void,
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                &mut written,
+            )
+        };
+        if ok == 0 || written != bytes.len() {
+            let code = if ok == 0 {
+                // SAFETY: 无参数，读取本线程的最后错误码。
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+            return Err(ReadFailure {
+                code,
+                read: written,
+            });
         }
         Ok(())
     }
@@ -307,6 +349,22 @@ mod tests {
         assert_eq!(u64::from_le_bytes(buf), value);
         assert!(handle.read(0x10, &mut buf).is_err());
         assert_ne!(handle.peb_address().unwrap(), 0);
+    }
+
+    #[test]
+    fn writes_own_process_memory() {
+        // 经 UnsafeCell 声明该字节可能被外部修改。
+        let target = Box::new(std::cell::UnsafeCell::new(0u8));
+        let address = target.get() as usize as u64;
+        let reader = open_process_for_read(std::process::id()).unwrap();
+        assert!(reader.write(address, &[1]).is_err(), "只读句柄不能写入");
+        let writer = open_process_for_write(std::process::id()).unwrap();
+        writer.write(address, &[1]).unwrap();
+        let mut buf = [0u8; 1];
+        writer.read(address, &mut buf).unwrap();
+        assert_eq!(buf, [1]);
+        assert!(writer.write(0x10, &[1]).is_err());
+        assert_eq!(PROCESS_WRITE_ACCESS, 0x0010 | 0x0020 | 0x0008 | 0x1000);
     }
 
     #[test]

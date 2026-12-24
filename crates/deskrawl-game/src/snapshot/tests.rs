@@ -229,11 +229,20 @@ pub(crate) struct World {
     save_object: u64,
     save_dictionary: u64,
     save_slots: Vec<u64>,
+    /// 游戏管理器：单例对象与类型信息引用槽。
+    pub(crate) manager_object: u64,
+    manager_slots: Vec<u64>,
 }
 
 const DICT_NS: &str = "System.Collections.Generic";
 const SAVE_TOKEN: u32 = 0x0200_0200;
+const MANAGER_TOKEN: u32 = 0x0200_0201;
 const SAVE_ITEMS: u64 = 16;
+/// 存档系统的角色模式（i32）、待保存标志与“忙”标志。
+pub(crate) const SAVE_MODE: u64 = 24;
+pub(crate) const SAVE_DIRTY: u64 = 28;
+pub(crate) const SAVE_BUSY: u64 = 29;
+pub(crate) const MANAGER_STATE: u64 = 16;
 
 impl World {
     pub(crate) fn alloc(&self, bytes: Vec<u8>) -> u64 {
@@ -318,6 +327,8 @@ impl World {
             save_object: 0,
             save_dictionary: 0,
             save_slots: Vec::new(),
+            manager_object: 0,
+            manager_slots: Vec::new(),
         };
         let statics: BTreeMap<LogicalKey, u64> = [
             LogicalKey::Inventory,
@@ -454,9 +465,15 @@ impl World {
         let save_class = world.class(&ClassSpec {
             name: "SaveManager",
             token: SAVE_TOKEN,
-            instance_size: 24,
+            instance_size: 32,
             static_fields: save_statics,
-            fields: &[("Instance", 0), ("Items", SAVE_ITEMS as i32)],
+            fields: &[
+                ("Instance", 0),
+                ("Items", SAVE_ITEMS as i32),
+                ("Mode", SAVE_MODE as i32),
+                ("Dirty", SAVE_DIRTY as i32),
+                ("Busy", SAVE_BUSY as i32),
+            ],
             ..ClassSpec::default()
         });
         let unused = world.object(class(LogicalKey::ItemDefinition), 40, &[]);
@@ -467,7 +484,7 @@ impl World {
         ]);
         let save_object = world.object(
             save_class,
-            24,
+            32,
             &[(SAVE_ITEMS as usize, &save_dictionary.to_le_bytes())],
         );
         world.mem.write(save_statics, &save_object.to_le_bytes());
@@ -475,6 +492,27 @@ impl World {
             world.alloc(save_class.to_le_bytes().to_vec()),
             world.alloc(save_class.to_le_bytes().to_vec()),
         ];
+
+        // 游戏管理器：单例与游戏状态（1 = 游戏中）。
+        let manager_statics = world.alloc(vec![0u8; 16]);
+        let manager_class = world.class(&ClassSpec {
+            name: "GameManager",
+            token: MANAGER_TOKEN,
+            instance_size: 24,
+            static_fields: manager_statics,
+            fields: &[("Instance", 0), ("State", MANAGER_STATE as i32)],
+            ..ClassSpec::default()
+        });
+        let manager_object = world.object(
+            manager_class,
+            24,
+            &[(MANAGER_STATE as usize, &1i32.to_le_bytes())],
+        );
+        world
+            .mem
+            .write(manager_statics, &manager_object.to_le_bytes());
+        world.manager_object = manager_object;
+        world.manager_slots = vec![world.alloc(manager_class.to_le_bytes().to_vec())];
 
         let mut storage_pointers = vec![0u64, empty_slot];
         storage_pointers.extend(&storage_slots);
@@ -562,8 +600,57 @@ impl World {
         }
     }
 
-    fn save_system(&self) -> AuxiliaryRuntime {
+    pub(crate) fn save_system(&self) -> AuxiliaryRuntime {
         AuxiliaryRuntime::new(self.save_type(), self.save_slots.clone())
+    }
+
+    /// 写入支持：存档系统的模式（在线 = 1）、待保存与“忙”标志，以及游戏管理器。
+    pub(crate) fn write_runtime(&self, dirty_verified: bool) -> crate::write::WriteRuntime {
+        use crate::write::{IntField, ManagerFields, SaveFields};
+        let field = |name: &str, offset: u64| NamedField {
+            name: name.to_owned(),
+            offset,
+        };
+        let manager = AuxiliaryType {
+            what: crate::write::GAME_MANAGER,
+            index: 1,
+            namespace: String::new(),
+            name: "GameManager".to_owned(),
+            token: MANAGER_TOKEN,
+            static_field: field("Instance", 0),
+            instance_field: Some(field("State", MANAGER_STATE)),
+            language_field: None,
+        };
+        crate::write::WriteRuntime::new(
+            SaveFields {
+                mode: IntField {
+                    field: field("Mode", SAVE_MODE),
+                    size: 4,
+                },
+                online: 1,
+                dirty: field("Dirty", SAVE_DIRTY),
+                busy: field("Busy", SAVE_BUSY),
+                dirty_verified,
+            },
+            AuxiliaryRuntime::new(manager, self.manager_slots.clone()),
+            ManagerFields {
+                state: IntField {
+                    field: field("State", MANAGER_STATE),
+                    size: 4,
+                },
+                playing: 1,
+            },
+        )
+    }
+
+    /// 存档系统单例对象地址。
+    pub(crate) fn save_object(&self) -> u64 {
+        self.save_object
+    }
+
+    /// 仓库格子对象地址（不含空格子）。
+    pub(crate) fn storage_slot(&self, n: usize) -> u64 {
+        self.storage_slots[n]
     }
 }
 

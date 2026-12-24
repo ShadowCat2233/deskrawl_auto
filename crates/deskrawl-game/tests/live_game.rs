@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use deskrawl_core::{EnumKind, RuleSet, label_preview, observed_capacity, preview};
+use deskrawl_core::{ContainerKind, EnumKind, RuleSet, label_preview, observed_capacity, preview};
 use deskrawl_game::runtime::REQUIRED_AT_CONNECT;
 use deskrawl_game::{GameConnection, LogicalKey};
 
@@ -153,6 +153,51 @@ fn every_item_has_an_asset_found_in_the_catalog() {
         None,
     );
     assert!(labeled.slots.iter().all(|s| s.name.is_some()));
+}
+
+/// M7 写入支持的只读核对：识别写入所需的字段、读取前置状态、定位一个格子的锁定字节、推出存档
+/// 目录。不打开写句柄，不写入。
+#[test]
+fn identifies_write_support_without_writing() {
+    let Some(dir) = live("identifies_write_support_without_writing") else {
+        return;
+    };
+    let mut connection = GameConnection::connect(dir.as_deref(), None).unwrap();
+    if let Err(reason) = connection.write_support() {
+        panic!("{reason}");
+    }
+    let state = connection.save_state().unwrap();
+    println!(
+        "角色模式 {}（在线 {}），游戏中 {}，正在保存 {}，待保存 {:?}",
+        state.character_mode, state.online, state.playing, state.saving, state.dirty
+    );
+    assert!(state.dirty.is_some(), "待保存标志未通过代码核对");
+    let snapshot = connection.snapshot().unwrap();
+    let first = [
+        (ContainerKind::Inventory, &snapshot.containers.inventory),
+        (ContainerKind::Storage, &snapshot.containers.storage),
+    ]
+    .into_iter()
+    .find_map(|(kind, c)| c.slots.first().map(|s| (kind, s)));
+    if let Some((kind, slot)) = first {
+        let lock = connection.lock_slot(kind, slot.index).unwrap();
+        assert_eq!(lock.uid_digest.is_some(), slot.uid.is_some());
+        let expected = match &slot.instance {
+            Some(instance) => instance.locked,
+            None => slot.slot_locked,
+        };
+        assert_eq!(lock.locked, expected);
+        println!(
+            "格子 {kind:?}#{}：{:?} locked={}",
+            slot.index, lock.field, lock.locked
+        );
+    }
+    let dirs = connection.save_directories().unwrap();
+    assert!(!dirs.is_empty());
+    for dir in &dirs {
+        assert!(dir.starts_with(connection.game_dir()) && dir.is_dir());
+    }
+    println!("推出存档目录 {} 个", dirs.len());
 }
 
 #[test]
