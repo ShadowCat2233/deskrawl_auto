@@ -14,6 +14,14 @@ import {
 const RECEIPT_WAIT_MS = 120000;
 const RECEIPT_POLL_MS = 300;
 
+const CHECK_TEXT = {
+  character_mode: "角色模式",
+  playing: "正在游戏中",
+  not_saving: "游戏未在保存",
+  game_state: "读取游戏状态",
+  target: "格子内容与意图一致",
+};
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -39,14 +47,14 @@ export async function submit(api, path, body) {
 export function receiptView(receipt, { compact = false } = {}) {
   const items = el("ol", { class: "receipt-items" });
   for (const item of receipt.items ?? []) {
-    const failed = (item.preconditions ?? []).filter((c) => !c.ok);
+    const failed = (item.preconditions ?? []).filter((c) => !c.ok && c.detail !== item.error);
     items.append(
       el(
         "li",
         { data: { outcome: item.outcome } },
         el("span", { text: receiptItemText(item) }),
         !compact && failed.length
-          ? el("span", { class: "muted small", text: ` 未通过：${failed.map((c) => c.detail || c.check).join("；")}` })
+          ? el("span", { class: "muted small", text: ` 未通过：${failed.map((c) => c.detail || CHECK_TEXT[c.check] || c.check).join("；")}` })
           : null,
       ),
     );

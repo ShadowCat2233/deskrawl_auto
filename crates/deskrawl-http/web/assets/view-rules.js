@@ -685,7 +685,7 @@ export function createRules(ctx, root) {
           : "当前规则没有需要锁定的格子。",
       }),
       names.length ? el("ul", { class: "plan-list" }, ...names.map((text) => el("li", { text }))) : null,
-      plan.length > names.length ? el("p", { class: "muted small", text: `等 ${plan.length} 格` }) : null,
+      plan.length > names.length ? el("p", { class: "muted small", text: `仅列出前 ${names.length} 格，共 ${plan.length} 格。` }) : null,
       button(
         "执行锁定计划",
         (e) =>
