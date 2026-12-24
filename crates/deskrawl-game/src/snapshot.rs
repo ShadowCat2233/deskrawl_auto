@@ -79,13 +79,13 @@ pub struct SlotSnapshot {
     pub index: u64,
     /// 数量。
     pub count: i64,
-    /// 物品唯一 ID。
+    /// 物品唯一 ID；游戏中为 null 或空字符串时为 `None`。
     pub uid: Option<String>,
     /// 格子锁定标志。
     pub slot_locked: bool,
     /// 物品定义。
     pub item: Option<ItemSnapshot>,
-    /// 装备实例；`uid` 在注册表中找不到时为 `null`。
+    /// 装备实例；没有 `uid`，或 `uid` 在注册表中找不到时为 `null`。
     pub instance: Option<InstanceSnapshot>,
     /// 该格子读取中遇到的问题。
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -370,9 +370,10 @@ impl<M: MemoryReader + ?Sized> Reader<'_, M> {
             instance: None,
             issues: Vec::new(),
         };
+        // 游戏只在 uid 非空时查找装备实例，空字符串与 null 等价（`docs/write-spike.md` 第 2 节）。
         let uid = word(plan.uid)?;
         if uid != 0 {
-            snapshot.uid = Some(self.string(uid)?);
+            snapshot.uid = Some(self.string(uid)?).filter(|text| !text.is_empty());
         }
         match self.item(item) {
             Ok(item) => snapshot.item = Some(item),

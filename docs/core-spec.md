@@ -17,8 +17,8 @@ Container  { kind: ContainerKind(Inventory | Storage), available: bool, slot_cou
 Slot       { index: u32, count: i32, uid: Option<String>, slot_locked: bool,
              item: Option<ItemDef>, instance: InstanceState, issues: Vec<String> }
 ItemDef    { item_type: i32, equip_slot: i32, base_rarity: i32, class_mask: i32, max_stack: i32 }
-InstanceState = None            // 没有 uid（可堆叠物品）
-              | Missing         // 有 uid，但注册表中查不到
+InstanceState = None            // 没有 uid（null 或空字符串，可堆叠物品）
+              | Missing         // uid 非空，但注册表中查不到
               | Present(Instance)
 Instance   { item_level: i32, rarity: i32, locked: bool, affixes: Vec<Affix>,
              upgrade_level: Option<i32>, is_ancient: Option<bool>, is_black_mist: Option<bool> }
@@ -145,7 +145,7 @@ EnumKind = ItemType | EquipSlot | Rarity | HeroClass | Stat | ModifierKind
    - 记 `hits` 为真的条数，`unknown` 为未知的条数：`hits >= min_hits` 为 `Match`；`hits + unknown >= min_hits` 为 `Unknown`；否则为 `NoMatch`。
    - `stats` 为空时，过滤满足即 `Match`。
 
-关于 `Missing`：M5a 实测中曾出现 30 个有 uid 却查不到实例的格子，稍后重新快照时全部消失，说明注册表在游戏中可能延迟填充。这些格子的物品定义 `max_stack` 为 1，无法据此判定为非装备，所以 `Missing` 保持为 `Unknown`，不做推断。规则若只按品质筛选，会因这类格子得到 `Unknown`，并按 4.1 阻断其后的规则。界面应提示用户为规则加上 `item_types` 过滤，或稍后刷新快照。
+关于 `Missing`：M5a 实测中观察到的 30 个“有 uid 却查不到实例”的格子，按 M7 预研（`write-spike.md` 第 2 节）是 uid 为空字符串的宝石（`max_stack` 999）。游戏只在 uid 非空时查找装备实例，空字符串与 null 等价，所以这些格子本来就没有实例。快照把空字符串 uid 读为 `None`，实例状态为 `InstanceState::None`。`Missing` 只用于 uid 非空却查不到实例的格子；这在正常游戏中不应出现，出现时判定为 `Unknown`，不做推断，并按 4.1 阻断其后的规则。
 
 每次判定同时返回解释：每条过滤与条件的结果和对应词条下标，供界面展示命中原因。
 

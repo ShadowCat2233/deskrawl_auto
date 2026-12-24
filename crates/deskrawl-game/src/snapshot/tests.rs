@@ -778,6 +778,24 @@ fn gives_up_after_three_retries() {
 }
 
 #[test]
+fn empty_uid_reads_as_no_uid() {
+    let world = World::build(&sample_equipment(), 8);
+    let rt = world.connected();
+    let gem = *world.storage_slots.last().unwrap();
+    let empty = world.string("");
+    world.mem.write(gem + 32, &empty.to_le_bytes());
+    let snapshot = capture(&world.mem, &rt, 1).unwrap();
+    assert!(snapshot.complete, "{:?}", snapshot.issues);
+    let slot = &snapshot.containers.storage.slots[2];
+    assert_eq!(slot.uid, None);
+    assert!(slot.instance.is_none());
+    assert_eq!(
+        snapshot.to_core().containers[1].slots[2].instance,
+        deskrawl_core::InstanceState::None
+    );
+}
+
+#[test]
 fn single_slot_failure_does_not_affect_others() {
     let world = World::build(&sample_equipment(), 8);
     let rt = world.connected();

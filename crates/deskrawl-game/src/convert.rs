@@ -69,7 +69,8 @@ fn slot(slot: &SlotSnapshot) -> engine::Slot {
     let index = n.u32("index", slot.index);
     let count = n.i32("count", slot.count);
     let item = slot.item.as_ref().map(|i| item(&mut n, i));
-    let state = match (&slot.uid, &slot.instance) {
+    let uid = slot.uid.clone().filter(|u| !u.is_empty());
+    let state = match (&uid, &slot.instance) {
         (_, Some(i)) => engine::InstanceState::Present(instance(&mut n, i)),
         (Some(_), None) => engine::InstanceState::Missing,
         (None, None) => engine::InstanceState::None,
@@ -77,7 +78,7 @@ fn slot(slot: &SlotSnapshot) -> engine::Slot {
     engine::Slot {
         index,
         count,
-        uid: slot.uid.clone(),
+        uid,
         slot_locked: slot.slot_locked,
         item,
         instance: state,
@@ -161,6 +162,8 @@ mod tests {
         stackable.uid = None;
         let mut huge = sample_slot(3);
         huge.count = i64::from(i32::MAX) + 1;
+        let mut blank = sample_slot(4);
+        blank.uid = Some(String::new());
         let snapshot = Snapshot {
             schema: 1,
             pid: 7,
@@ -171,7 +174,7 @@ mod tests {
                 inventory: ContainerSnapshot {
                     available: true,
                     slot_count: 60,
-                    slots: vec![present, missing, stackable, huge],
+                    slots: vec![present, missing, stackable, huge, blank],
                 },
                 storage: ContainerSnapshot {
                     available: false,
@@ -207,6 +210,8 @@ mod tests {
         assert_eq!(asset(2), None);
         assert_eq!(inventory.slots[3].issues.len(), 1);
         assert!(inventory.slots[3].issues[0].contains("count"));
+        assert_eq!(inventory.slots[4].uid, None, "空 uid 与没有 uid 等价");
+        assert_eq!(inventory.slots[4].instance, engine::InstanceState::None);
         let storage = &converted.containers[1];
         assert_eq!(storage.kind, engine::ContainerKind::Storage);
         assert!(!storage.available);

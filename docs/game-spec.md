@@ -99,7 +99,7 @@ cargo run -p deskrawl-game --example dump -- --game <游戏目录> [--filter <�
 }
 ```
 
-- `slots` 只列出非空格子，按 `index` 升序。`instance` 仅当格子 `uid` 能在 `item_registry` 中找到对应装备实例时出现，否则为 `null`。
+- `slots` 只列出非空格子，按 `index` 升序。`instance` 仅当格子 `uid` 能在 `item_registry` 中找到对应装备实例时出现，否则为 `null`。游戏中 uid 为空字符串时与 null 等价，快照的 `uid` 为 `null`（M7）。
 - `item` 中某字段在该版本中不存在时省略该字段，并在 `docs/game-types.md` 说明。可增加其他经核实的字段（例如强化等级、黑雾/远古标志、镶嵌），名称用英文蛇形命名并在文档中说明含义。
 - 单个格子读取失败时记入该格子的 `issues` 并把 `complete` 置为 `false`，不中断整个快照；结构性错误（类型核对失败、容器对象不可读）使对应容器 `available: false`。
 
