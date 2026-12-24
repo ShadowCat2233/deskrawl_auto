@@ -35,3 +35,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `deskrawl-adapt`：调用 `deskrawl-game` 布局生成并推导 `statics.json` 的本机生成（未签名目录，或只在内存中使用的本机适配数据）。
 - `deskrawl-adapt-cli`：`deskrawl-adapt` 命令行工具，提供 `keygen`、`generate`、`pack`、`sign`、`verify`、`inspect`、`diff`、`trust list|add|remove`，退出码 0/1/2/3；默认信任库位于数据目录，经 `deskrawl-store` 加锁、备份并原子写入。
 - GAP 全流程、确定性打包、第 10.4 节逐项篡改、随机字节与随机变异（各数千次）测试；设置 `DESKRAWL_GAME_DIR` 时从真实游戏目录生成，否则使用合成夹具。
+- `deskrawl-core`（M5a，纯计算、无 I/O）：物品与快照模型；按常量名查询的枚举目录 `EnumCatalog`（职业按位标志解析）。
+- `deskrawl-core`：规则文档（schema 1）逐字段解析与校验，错误为简体中文并带 JSON 路径，一次返回全部错误，拒绝未知字段，数值按 `f32` 舍入；精确的可达性校验 `max_hits`（与暴力枚举一致）与 `observed_capacity`。
+- `deskrawl-core`：规则编译（名称无法解析的规则标记为无效，任一已启用规则无效时 `write_allowed()` 为 `false`）；带逐项解释的三值判定（数据缺失只会得到 `Unknown`）；按文档顺序的规则组合；预览计算与附常量名的 JSON 序列化。
+- `deskrawl-core` 的规则文档正反例、可达性暴力枚举对比、三值判定与组合的属性测试（各数千组），以及虚构夹具的完整预览输出测试。
+- `deskrawl-game`：从 metadata 按快照字段的声明类型构建 6 个枚举的目录（`GameConnection::catalog`）；快照到 `deskrawl_core::Snapshot` 的转换（快照 JSON 格式不变）；`snapshot` 示例新增 `--rules` 预览摘要与 `--preview-out`。
