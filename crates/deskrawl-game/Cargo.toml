@@ -1,0 +1,13 @@
+[package]
+name = "deskrawl-game"
+description = "deskrawl_auto 游戏读取：游戏安装定位、PE 与 IL2CPP metadata 解析、字段偏移与布局生成"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
