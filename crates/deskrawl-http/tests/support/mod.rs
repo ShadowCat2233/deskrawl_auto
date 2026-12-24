@@ -32,11 +32,22 @@ pub struct TestServer {
 
 impl TestServer {
     pub fn start() -> Self {
-        let bound = Server::bind(ServerConfig {
+        Self::start_inner(None)
+    }
+
+    pub fn start_with_api(api: axum::Router) -> Self {
+        Self::start_inner(Some(api))
+    }
+
+    fn start_inner(api: Option<axum::Router>) -> Self {
+        let mut bound = Server::bind(ServerConfig {
             port: 0,
             version: VERSION.to_owned(),
         })
         .expect("绑定端口 0");
+        if let Some(api) = api {
+            bound = bound.with_api(api);
+        }
         let port = bound.local_port();
         let token = bound.token().to_owned();
         let handle = bound.shutdown_handle();

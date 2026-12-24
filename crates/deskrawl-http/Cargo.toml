@@ -17,6 +17,7 @@ serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }

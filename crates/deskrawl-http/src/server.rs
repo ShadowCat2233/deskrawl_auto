@@ -11,6 +11,7 @@ use axum::response::Response;
 use http_body::{Frame, SizeHint};
 use serde_json::json;
 use tokio::sync::watch;
+use tower::ServiceExt;
 
 use crate::api_error::{ApiError, json_response};
 use crate::security::{self, API_PREFIX, Expectations, PING_PATH};
@@ -65,7 +66,11 @@ impl Server {
             index_html,
             shutdown,
         });
-        Ok(BoundServer { listener, state })
+        Ok(BoundServer {
+            listener,
+            state,
+            api: None,
+        })
     }
 }
 
@@ -74,9 +79,23 @@ impl Server {
 pub struct BoundServer {
     listener: StdTcpListener,
     state: Arc<AppState>,
+    api: Option<Router>,
 }
 
 impl BoundServer {
+    /// 把调用方的路由挂到 `/api/v1/` 下：路由中的 `/state` 对应 `/api/v1/state`。
+    ///
+    /// 挂载的路由与内置路由经过同一套安全检查（Host、Origin、令牌、请求体大小与 JSON 对象），
+    /// 处理函数收到的 POST 请求体已规范化（空请求体为 `{}`）。内置路由（`ping`、`shutdown`）
+    /// 优先匹配。挂载路由返回的非 JSON 错误（路由不存在、方法不允许、提取器拒绝等）
+    /// 统一改写为 `docs/api.md` 第 5 节的错误格式；每个响应都带通用安全响应头。
+    /// 多次调用时以最后一次为准。
+    #[must_use]
+    pub fn with_api(mut self, api: Router) -> Self {
+        self.api = Some(Router::new().nest("/api/v1", api));
+        self
+    }
+
     /// 实际绑定的端口（配置端口为 `0` 时由系统分配）。
     pub fn local_port(&self) -> u16 {
         self.state.port
@@ -101,7 +120,7 @@ impl BoundServer {
     pub async fn serve(self) -> Result<(), HttpError> {
         let listener = tokio::net::TcpListener::from_std(self.listener)?;
         let mut receiver = self.state.shutdown.sender.subscribe();
-        axum::serve(listener, router(self.state))
+        axum::serve(listener, router(self.state, self.api))
             .with_graceful_shutdown(async move {
                 // 发送端随状态一同存活；即使提前关闭也只意味着应当退出。
                 let _ = receiver.wait_for(|stop| *stop).await;
@@ -123,6 +142,18 @@ impl ShutdownHandle {
     pub fn trigger(&self) {
         self.sender.send_replace(true);
     }
+
+    /// 是否已请求退出。
+    pub fn is_triggered(&self) -> bool {
+        *self.sender.borrow()
+    }
+
+    /// 等待退出请求；已请求时立即返回。供长连接（如 SSE）在服务退出时结束响应。
+    pub async fn triggered(&self) {
+        let mut receiver = self.sender.subscribe();
+        // 发送端由句柄持有，不会先于本函数关闭；即使关闭也只意味着应当退出。
+        let _ = receiver.wait_for(|stop| *stop).await;
+    }
 }
 
 #[derive(Debug)]
@@ -134,14 +165,22 @@ struct AppState {
     shutdown: ShutdownHandle,
 }
 
-// 所有请求都进入同一个处理函数，保证安全检查先于路由、通用响应头覆盖每个响应。
-fn router(state: Arc<AppState>) -> Router {
-    Router::new().fallback(entry).with_state(state)
+#[derive(Clone)]
+struct Shared {
+    state: Arc<AppState>,
+    api: Option<Router>,
 }
 
-async fn entry(State(state): State<Arc<AppState>>, request: Request) -> Response {
+// 所有请求都进入同一个处理函数，保证安全检查先于路由、通用响应头覆盖每个响应。
+fn router(state: Arc<AppState>, api: Option<Router>) -> Router {
+    Router::new()
+        .fallback(entry)
+        .with_state(Shared { state, api })
+}
+
+async fn entry(State(shared): State<Shared>, request: Request) -> Response {
     let is_head = request.method() == Method::HEAD;
-    let mut response = handle(&state, request).await;
+    let mut response = handle(&shared, request).await;
     security::apply_security_headers(response.headers_mut());
     if is_head {
         *response.body_mut() = Body::empty();
@@ -149,46 +188,86 @@ async fn entry(State(state): State<Arc<AppState>>, request: Request) -> Response
     response
 }
 
-async fn handle(state: &AppState, request: Request) -> Response {
+async fn handle(shared: &Shared, request: Request) -> Response {
+    let state = &shared.state;
     let (parts, body) = request.into_parts();
     if let Err(err) = security::check_headers(&state.expect, &parts) {
         return err.into_response();
     }
-    let body = match security::read_body(body).await {
+    let mut body = match security::read_body(body).await {
         Ok(body) => body,
         Err(err) => return err.into_response(),
     };
     let path = parts.uri.path();
-    if parts.method == Method::POST
-        && path.starts_with(API_PREFIX)
-        && let Err(err) = security::normalize_api_post_body(body)
-    {
-        return err.into_response();
+    if parts.method == Method::POST && path.starts_with(API_PREFIX) {
+        body = match security::normalize_api_post_body(body) {
+            Ok(body) => body,
+            Err(err) => return err.into_response(),
+        };
     }
-    route(state, &parts.method, path)
+    if let Some(response) = builtin(state, &parts.method, path) {
+        return response;
+    }
+    match &shared.api {
+        Some(api) if path.starts_with(API_PREFIX) => {
+            dispatch(api.clone(), Request::from_parts(parts, Body::from(body))).await
+        }
+        _ => ApiError::NotFound.into_response(),
+    }
 }
 
-fn route(state: &AppState, method: &Method, path: &str) -> Response {
+/// 内置路由；不是内置路径时返回 `None`。
+fn builtin(state: &AppState, method: &Method, path: &str) -> Option<Response> {
     let get_like = security::is_safe_method(method);
-    match path {
+    let response = match path {
         "/" if get_like => index(state),
         "/" => method_not_allowed("GET, HEAD"),
         PING_PATH if get_like => ping(state),
         PING_PATH => method_not_allowed("GET, HEAD"),
         SHUTDOWN_PATH if method == Method::POST => shutdown(state),
         SHUTDOWN_PATH => method_not_allowed("POST"),
-        _ => match path.strip_prefix(ASSETS_PREFIX).and_then(assets::lookup) {
-            Some(asset) if get_like => {
-                let mut response = Response::new(Body::from(asset.data));
-                response.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static(asset.content_type),
-                );
-                response
+        _ => {
+            let name = path.strip_prefix(ASSETS_PREFIX)?;
+            match assets::lookup(name) {
+                Some(asset) if get_like => {
+                    let mut response = Response::new(Body::from(asset.data));
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static(asset.content_type),
+                    );
+                    response
+                }
+                Some(_) => method_not_allowed("GET, HEAD"),
+                None => ApiError::NotFound.into_response(),
             }
-            Some(_) => method_not_allowed("GET, HEAD"),
-            None => ApiError::NotFound.into_response(),
-        },
+        }
+    };
+    Some(response)
+}
+
+/// 交给挂载的路由处理，并把其中的非 JSON 错误改写为统一错误格式（405 保留 `Allow`）。
+async fn dispatch(api: Router, request: Request) -> Response {
+    let response = match api.oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if is_json {
+        return response;
+    }
+    match ApiError::for_status(response.status()) {
+        Some(error) => {
+            let mut replaced = error.into_response();
+            if let Some(allow) = response.headers().get(header::ALLOW) {
+                replaced.headers_mut().insert(header::ALLOW, allow.clone());
+            }
+            replaced
+        }
+        None => response,
     }
 }
 
@@ -301,7 +380,7 @@ mod tests {
             .header(header::CONTENT_LENGTH, "5")
             .body(body)
             .unwrap();
-        let response = router(test_state()).oneshot(req).await.unwrap();
+        let response = router(test_state(), None).oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(response.headers()["x-frame-options"], "DENY");
     }
@@ -309,7 +388,7 @@ mod tests {
     #[tokio::test]
     async fn head_has_headers_but_no_body() {
         let req = request(Method::HEAD, "/").body(Body::empty()).unwrap();
-        let response = router(test_state()).oneshot(req).await.unwrap();
+        let response = router(test_state(), None).oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["cache-control"], "no-store");
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -323,7 +402,7 @@ mod tests {
         let req = request(Method::POST, "/api/v1/shutdown")
             .body(Body::empty())
             .unwrap();
-        let response = router(state).oneshot(req).await.unwrap();
+        let response = router(state, None).oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(!*receiver.borrow());
         let bytes = response.into_body().collect().await.unwrap().to_bytes();

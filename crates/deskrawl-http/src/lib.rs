@@ -3,6 +3,8 @@
 //! 本 crate 实现 `docs/api.md` 第 1–8 节：只绑定 `127.0.0.1` 的 HTTP 服务、
 //! 按固定顺序执行的安全检查、统一响应头与错误格式、内嵌静态资源、
 //! `GET /api/v1/ping`、`POST /api/v1/shutdown`，以及单实例探测函数 [`probe`]。
+//! 其余业务端点由调用方通过 [`BoundServer::with_api`] 挂载，并复用同一套安全检查，
+//! 错误响应用 [`error_response`] 构造。
 //!
 //! ```no_run
 //! use deskrawl_http::{Server, ServerConfig};
@@ -25,6 +27,7 @@ mod security;
 mod server;
 mod token;
 
+pub use api_error::{error_response, json_value_response};
 pub use error::HttpError;
 pub use probe::{PingInfo, probe};
 pub use server::{BoundServer, Server, ServerConfig, ShutdownHandle};
