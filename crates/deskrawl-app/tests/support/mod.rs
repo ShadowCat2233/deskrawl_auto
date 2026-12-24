@@ -20,6 +20,7 @@ use deskrawl_core::{
     Affix, Container, ContainerKind, EnumCatalog, EnumKind, Instance, InstanceState, ItemCatalog,
     ItemDef, Slot, Snapshot,
 };
+use deskrawl_game::{ByteOutcome, ByteWrite, LockField, LockSlot, SaveState, uid_digest};
 use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
 use deskrawl_store::{DataDir, Store};
 use serde_json::Value;
@@ -271,6 +272,22 @@ pub struct FakeBackend {
     pub snapshots: AtomicU32,
     pub connects: AtomicU32,
     pub gate: Gate,
+    /// 模拟的在线角色。
+    pub online: AtomicBool,
+    /// 写入支持不可用的原因。
+    pub write_blocked: Mutex<Option<String>>,
+    /// 模拟的锁定字节：(容器, 下标) → 值；缺省为 `false`。
+    pub locks: Mutex<BTreeMap<(ContainerKind, u64), bool>>,
+    /// 模拟的待保存标志。
+    pub dirty: AtomicBool,
+    /// 写入时读回不一致的格子下标。
+    pub bad_readback: Mutex<Option<u64>>,
+    /// 存档目录（备份来源）。
+    pub save_dirs: Mutex<Vec<PathBuf>>,
+    /// 实际写入的次数（不含恢复）。
+    pub writes: AtomicU32,
+    /// 在背包下标 5 加一件词条数值未知的装备（规则结果为 `Unknown`）。
+    pub unknown_slot: AtomicBool,
 }
 
 impl FakeBackend {
@@ -279,6 +296,25 @@ impl FakeBackend {
             Ok(())
         } else {
             Err(AppError::NotConnected)
+        }
+    }
+
+    pub fn locked(&self, container: ContainerKind, index: u64) -> bool {
+        self.locks
+            .lock()
+            .unwrap()
+            .get(&(container, index))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// 快照中有物品的格子：(容器, 下标, uid)。
+    fn occupied(container: ContainerKind, index: u64) -> Option<Option<&'static str>> {
+        match (container, index) {
+            (ContainerKind::Inventory, 0) => Some(Some("uid-1")),
+            (ContainerKind::Inventory, 3) => Some(None),
+            (ContainerKind::Inventory, 5) => Some(Some("uid-5")),
+            _ => None,
         }
     }
 }
@@ -304,7 +340,26 @@ impl GameBackend for FakeBackend {
             return Err(AppError::GameLost { pid: 4242 });
         }
         let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
-        Ok(snapshot(n))
+        let mut snapshot = snapshot(n);
+        if self.unknown_slot.load(Ordering::SeqCst) {
+            let mut unknown = snapshot.containers[0].slots[0].clone();
+            unknown.index = 5;
+            unknown.uid = Some("uid-5".to_owned());
+            if let InstanceState::Present(instance) = &mut unknown.instance {
+                instance.affixes[0].value = None;
+            }
+            snapshot.containers[0].slots.push(unknown);
+        }
+        for container in &mut snapshot.containers {
+            for slot in &mut container.slots {
+                let locked = self.locked(container.kind, u64::from(slot.index));
+                match &mut slot.instance {
+                    InstanceState::Present(instance) => instance.locked = locked,
+                    _ => slot.slot_locked = locked,
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     fn enum_catalog(&self) -> Result<EnumCatalog, AppError> {
@@ -354,6 +409,100 @@ impl GameBackend for FakeBackend {
     fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
     }
+
+    fn write_blocker(&self) -> Option<String> {
+        if !self.connected.load(Ordering::SeqCst) {
+            return Some("尚未连接游戏".to_owned());
+        }
+        self.write_blocked.lock().unwrap().clone()
+    }
+
+    fn save_state(&self) -> Result<SaveState, AppError> {
+        self.require()?;
+        if let Some(reason) = self.write_blocked.lock().unwrap().clone() {
+            return Err(AppError::Game(reason));
+        }
+        let online = self.online.load(Ordering::SeqCst);
+        Ok(SaveState {
+            character_mode: i64::from(online),
+            online,
+            playing: true,
+            saving: false,
+            dirty: Some(self.dirty.load(Ordering::SeqCst)),
+        })
+    }
+
+    fn lock_slot(&self, container: ContainerKind, index: u64) -> Result<LockSlot, AppError> {
+        self.require()?;
+        let uid = Self::occupied(container, index)
+            .ok_or_else(|| AppError::Game("格子为空".to_owned()))?;
+        Ok(LockSlot {
+            field: if uid.is_some() {
+                LockField::Instance
+            } else {
+                LockField::Slot
+            },
+            locked: self.locked(container, index),
+            uid_digest: uid.map(uid_digest),
+            asset: Some(
+                if uid.is_some() {
+                    "blade_alpha"
+                } else {
+                    "pebble_beta"
+                }
+                .to_owned(),
+            ),
+            identity: format!("{container:?}-{index}"),
+        })
+    }
+
+    fn write_lock(
+        &self,
+        container: ContainerKind,
+        index: u64,
+        intent: &LockSlot,
+        value: bool,
+        restore: bool,
+    ) -> Result<ByteWrite, AppError> {
+        self.require()?;
+        let observed = self.locked(container, index);
+        let mut write = ByteWrite {
+            observed,
+            written: Some(value),
+            readback: Some(value),
+            restored: None,
+            outcome: ByteOutcome::Written,
+            note: None,
+        };
+        if observed != intent.locked {
+            write.written = None;
+            write.readback = None;
+            write.outcome = ByteOutcome::Aborted;
+            return Ok(write);
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if *self.bad_readback.lock().unwrap() == Some(index) {
+            write.readback = Some(!value);
+            write.restored = Some(observed);
+            write.outcome = ByteOutcome::RolledBack;
+            write.note = Some("读回值与写入值不一致，已写回原值".to_owned());
+        } else if restore {
+            write.restored = Some(observed);
+            write.outcome = ByteOutcome::Restored;
+        } else {
+            self.locks.lock().unwrap().insert((container, index), value);
+        }
+        Ok(write)
+    }
+
+    fn mark_save_dirty(&self) -> Result<bool, AppError> {
+        self.require()?;
+        Ok(!self.dirty.swap(true, Ordering::SeqCst))
+    }
+
+    fn save_directories(&self) -> Result<Vec<PathBuf>, AppError> {
+        Ok(self.save_dirs.lock().unwrap().clone())
+    }
 }
 
 #[derive(Default)]
@@ -402,6 +551,10 @@ impl Harness {
         })
         .unwrap();
         let backend = Arc::new(FakeBackend::default());
+        let saves = dir.path().join("game-saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("synthetic.sav"), b"synthetic save").unwrap();
+        *backend.save_dirs.lock().unwrap() = vec![saves];
         let desktop = Arc::new(FakeDesktop::default());
         let app = App::new(AppParts {
             store,

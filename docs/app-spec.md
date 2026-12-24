@@ -72,6 +72,8 @@ trait GameBackend: Send + Sync {
 }
 ```
 
+（M7 起增加写操作方法，见第 8 节。）
+
 - 真实实现包装 `GameConnection`。
 - 测试实现使用 `deskrawl-core` 测试夹具风格的虚构数据。
 - 接口集成测试全部使用测试实现，不依赖游戏。
@@ -100,8 +102,8 @@ trait GameBackend: Send + Sync {
 
 | 方法 | 路径 | 请求 | 响应 |
 | --- | --- | --- | --- |
-| GET | `/api/v1/state` | — | `{game, monitor, operation, adapt, catalog:{status, languages}, documents:{settings, rules}（ok/corrupt/too_new）, write_allowed:false}` |
-| GET | `/api/v1/events` | — | SSE。事件 `state`（state 变化时推送完整 state）、`operation`（`{id, kind, status: running\|done\|failed, message}`）、`snapshot`（只推送 `{captured_at}`，界面再拉取）。每 15 秒发送一次注释心跳 |
+| GET | `/api/v1/state` | — | `{game, monitor, operation, adapt, catalog:{status, languages}, documents:{settings, rules}（ok/corrupt/too_new）, write_allowed, write_blockers, writes}`（M7 起 `write_allowed` 为实际值，见第 7 节） |
+| GET | `/api/v1/events` | — | SSE。事件 `state`（state 变化时推送完整 state）、`operation`（`{id, kind, status: running\|done\|failed, message, receipt?}`）、`snapshot`（只推送 `{captured_at}`，界面再拉取）、`receipt`（M7：`{id, persistence}`，持久化观察结束时推送）。每 15 秒发送一次注释心跳 |
 | POST | `/api/v1/game/connect` | `{pid?}` | 202 |
 | POST | `/api/v1/game/disconnect` | `{}` | `{ok:true}` |
 | POST | `/api/v1/game/refresh` | `{}` | 202；重新读取快照 |
@@ -140,11 +142,13 @@ trait GameBackend: Send + Sync {
   "monitor": { "enabled": false, "interval_secs": 5 },
   "network": { "enabled": true },
   "adapt": { "sources": [] },
-  "window": { "x": null, "y": null, "width": 1280, "height": 800, "maximized": false }
+  "window": { "x": null, "y": null, "width": 1280, "height": 800, "maximized": false },
+  "writes": { "allow_online": false }
 }
 ```
 
 - `language` 为 `null` 时，使用 `catalog-spec.md` 规定的默认语言。
+- `writes.allow_online`（M7，`write-spec.md` 1.2）默认 `false`。`POST /api/v1/settings` 把它从 `false` 改为 `true` 时，请求必须带 `confirm_allow_online: true`，否则返回 400；改动记入操作日志（事件 `allow_online_enabled`）。可按区块 `writes` 重置。
 - `network.enabled = false` 与命令行 `--offline` 等效，可以随时切换。
 - 远程来源列表默认为空，因此默认配置下程序不发出任何网络请求（见 `privacy.md`）。
 - 未知字段拒绝；缺失字段取默认值。
@@ -219,3 +223,18 @@ deskrawl-adapt release-verify --public-key <base64> --in <SHA256SUMS> --sig <SHA
   - 窗口模式启动：窗口出现，页面加载完成。
   - 打包脚本产出 zip 与 `SHA256SUMS`；维护者签名后 `release-verify` 通过。
 - 质量门槛全绿，`node --test` 通过。
+
+## 8. M7 增补：锁定与解锁
+
+流程、模式与安全要求以 `write-spec.md` 为准；接口、回执格式与错误码见 `api.md`。本节只记录应用层的实现约定。
+
+- **分层**：内存读写在 `deskrawl-game`（`game-spec.md` 第 6 节）；`deskrawl-app` 的 `writes` 模块负责模式、批次、前置检查、备份、回执与持久化观察；游戏存档备份与回执文件经 `deskrawl-store`（`store-spec.md` 第 9、10 节）写入数据目录。
+- **`GameBackend` 增加**：`write_blocker`、`save_state`、`lock_slot`、`write_lock`、`mark_save_dirty`、`save_directories`。测试替身用内存中的布尔值模拟锁定字节与待保存标志。
+- **操作**：写操作是种类为 `write` 的耗时操作，与连接、刷新等共用“同一时间最多一个”的限制；操作记录带 `receipt`（回执 ID）。批次结束后（`dry_run` 除外）刷新一次快照。
+- **state**：
+  - `write_allowed` = `write_blockers` 为空；
+  - `write_blockers` 依次可能包含：未连接、写入结构无法识别、在线角色且未允许、无法读取游戏状态、规则集中有无效的已启用规则；
+  - `writes: {online, allow_online, applied_before}`。`online` 与写入结构在连接与每次刷新快照时读取。
+- **快照**：`GET /api/v1/game/snapshot` 的每个有 uid 的格子附 `uid_digest`，界面发起写入时原样回传。
+- **首次应用**：扫描回执目录，存在 `mode` 为 `apply` 且有 `ok` 项的回执即视为已成功应用；结果在内存中缓存。
+- **持久化观察**：`apply` 批次中有项为 `pending` 时，后台每秒读一次待保存标志，最多 90 秒；结果写回回执，并推送 `receipt` 事件。

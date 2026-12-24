@@ -3,7 +3,8 @@
 //! 本 crate 实现 `docs/app-spec.md` 第 2、3 节：应用状态（游戏连接、快照、目录、适配、监控、
 //! 耗时操作）、settings 文档，以及挂在 `/api/v1/` 下的全部本机接口与 SSE 事件。
 //! 游戏访问经 [`GameBackend`] 抽象，桌面集成经 [`Desktop`] 抽象，便于用测试替身驱动接口。
-//! 只读：不对游戏进行任何写操作。
+//! 写操作（M7，`docs/write-spec.md`）只有锁定与解锁：本 crate 负责模式、批次、前置检查、游戏存档
+//! 备份、回执与持久化观察，内存写入本身经 [`GameBackend`] 的窄接口由 `deskrawl-game` 完成。
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -37,7 +38,11 @@ pub mod rules_ops;
 pub mod settings;
 mod sse;
 
-pub use app::{App, AppParts, Event, OperationRecord, OperationStatus, StepView, new_operation_id};
+pub use app::{
+    App, AppParts, BatchOutcome, BatchReceipt, Event, ItemOutcome, MAX_BATCH, OperationRecord,
+    OperationStatus, Persistence, RECEIPT_SCHEMA, StepView, WriteMode, WriteRequest, WriteSource,
+    WriteTarget, new_operation_id,
+};
 pub use backend::{
     ConnectInfo, Desktop, GameBackend, GameReader, open_in_explorer, runtime_types_of,
 };

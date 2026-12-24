@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 26] = [
+const ENDPOINTS: [(&str, &str); 31] = [
     ("GET", "/api/v1/state"),
     ("GET", "/api/v1/events"),
     ("POST", "/api/v1/game/connect"),
@@ -37,6 +37,11 @@ const ENDPOINTS: [(&str, &str); 26] = [
     ("POST", "/api/v1/settings/open-folder"),
     ("GET", "/api/v1/logs"),
     ("POST", "/api/v1/window/activate"),
+    ("POST", "/api/v1/inventory/lock"),
+    ("POST", "/api/v1/inventory/unlock"),
+    ("POST", "/api/v1/rules/apply"),
+    ("GET", "/api/v1/receipts"),
+    ("GET", "/api/v1/receipts/20261224T000000000Z-00000000"),
 ];
 
 fn rule(id: &str) -> Value {
@@ -111,6 +116,11 @@ fn state_reports_initial_status() {
     assert_eq!(state["catalog"]["status"], "none");
     assert_eq!(state["documents"], json!({"settings": "ok", "rules": "ok"}));
     assert_eq!(state["write_allowed"], false);
+    assert_eq!(state["write_blockers"], json!(["尚未连接游戏"]));
+    assert_eq!(
+        state["writes"],
+        json!({"online": null, "allow_online": false, "applied_before": null})
+    );
     assert_eq!(state["offline"], false);
 }
 
@@ -857,4 +867,325 @@ fn read_until(stream: &mut std::net::TcpStream, seen: &mut String, needle: &str)
         assert!(n > 0, "事件流提前结束：{seen}");
         seen.push_str(&String::from_utf8_lossy(&buf[..n]));
     }
+}
+
+// ---- 写操作（M7） ----
+
+fn blade(h: &Harness) -> Value {
+    let snapshot = h.get("/api/v1/game/snapshot").json();
+    let slot = snapshot["snapshot"]["containers"][0]["slots"][0].clone();
+    assert_eq!(slot["index"], 0);
+    json!({"container": "inventory", "index": 0, "uid_digest": slot["uid_digest"]})
+}
+
+fn pebble() -> Value {
+    json!({"container": "inventory", "index": 3, "uid_digest": null})
+}
+
+/// 发起写操作，等待结束，返回操作记录与回执。
+fn write(h: &Harness, path: &str, body: &Value) -> (Value, Value) {
+    let response = h.post(path, body);
+    assert_eq!(response.status, 202, "{}", response.text());
+    let accepted = response.json();
+    let id = accepted["operation_id"].as_str().unwrap().to_owned();
+    let receipt_id = accepted["receipt_id"].as_str().unwrap().to_owned();
+    let op = h.wait_operation(&id);
+    assert_eq!(op["kind"], "write");
+    assert_eq!(op["receipt"], receipt_id.as_str());
+    let receipt = h.get(&format!("/api/v1/receipts/{receipt_id}"));
+    assert_eq!(receipt.status, 200, "{}", receipt.text());
+    (op, receipt.json())
+}
+
+fn instance_locked(h: &Harness) -> Value {
+    h.get("/api/v1/game/snapshot").json()["snapshot"]["containers"][0]["slots"][0]["instance"]
+        ["locked"]
+        .clone()
+}
+
+#[test]
+fn manual_lock_modes_receipts_and_first_apply() {
+    let h = Harness::start("writes");
+    h.post(
+        "/api/v1/inventory/lock",
+        &json!({"mode": "dry_run", "items": [pebble()]}),
+    )
+    .assert_error(409, "not_connected");
+    h.connect();
+    let state = h.state();
+    assert_eq!(state["write_allowed"], true, "{state}");
+    assert_eq!(state["write_blockers"], json!([]));
+    assert_eq!(state["writes"]["online"], false);
+    let blade = blade(&h);
+    assert_eq!(blade["uid_digest"].as_str().unwrap().len(), 16);
+
+    h.post(
+        "/api/v1/inventory/lock",
+        &json!({"mode": "go", "items": [pebble()]}),
+    )
+    .assert_error(400, "invalid_request");
+    h.post(
+        "/api/v1/inventory/lock",
+        &json!({"mode": "apply", "items": []}),
+    )
+    .assert_error(400, "invalid_request");
+    h.post(
+        "/api/v1/inventory/lock",
+        &json!({"mode": "test", "items": [blade, pebble()]}),
+    )
+    .assert_error(400, "invalid_request");
+
+    // 预演：不写入。
+    let (op, receipt) = write(
+        &h,
+        "/api/v1/inventory/lock",
+        &json!({"mode": "dry_run", "items": [blade, pebble()]}),
+    );
+    assert_eq!(op["status"], "done", "{op}");
+    assert_eq!(receipt["mode"], "dry_run");
+    assert_eq!(receipt["action"], "lock");
+    assert_eq!(receipt["items"][0]["outcome"], "planned");
+    assert_eq!(receipt["items"][0]["subject"]["field"], "instance");
+    assert_eq!(receipt["items"][0]["subject"]["name"], "阿尔法之刃");
+    assert_eq!(receipt["items"][1]["subject"]["field"], "slot");
+    assert_eq!(h.backend.writes.load(Ordering::SeqCst), 0);
+    assert!(!receipt.to_string().contains("uid-1"));
+
+    // 测试模式：写入后恢复。
+    let (_, receipt) = write(
+        &h,
+        "/api/v1/inventory/lock",
+        &json!({"mode": "test", "items": [blade]}),
+    );
+    assert_eq!(receipt["items"][0]["outcome"], "ok");
+    assert_eq!(receipt["items"][0]["restored"], false);
+    assert_eq!(receipt["backup"], Value::Null);
+    assert_eq!(h.backend.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(instance_locked(&h), false);
+
+    // 第一次应用只允许一项。
+    let error = h
+        .post(
+            "/api/v1/inventory/lock",
+            &json!({"mode": "apply", "items": [blade, pebble()]}),
+        )
+        .assert_error(400, "first_apply_single");
+    assert!(error["detail"].as_str().unwrap().contains('2'));
+    let (op, receipt) = write(
+        &h,
+        "/api/v1/inventory/lock",
+        &json!({"mode": "apply", "items": [blade]}),
+    );
+    assert_eq!(op["status"], "done", "{op}");
+    assert_eq!(receipt["items"][0]["outcome"], "ok");
+    assert_eq!(receipt["items"][0]["dirty_marked"], true);
+    assert_eq!(receipt["persistence"], "pending");
+    assert_eq!(receipt["backup"]["files"], 1);
+    assert!(h.backend.locked(deskrawl_core::ContainerKind::Inventory, 0));
+    assert_eq!(instance_locked(&h), true);
+    assert_eq!(h.state()["writes"]["applied_before"], true);
+    let backups = std::fs::read_dir(h.data_dir().join("backups").join("game-saves"))
+        .unwrap()
+        .count();
+    assert_eq!(backups, 1);
+
+    // 游戏开始保存后，后台观察把回执改为 persisted。
+    let receipt_id = receipt["id"].as_str().unwrap().to_owned();
+    h.backend.dirty.store(false, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(10), || {
+        h.get(&format!("/api/v1/receipts/{receipt_id}")).json()["persistence"] == "persisted"
+    }));
+
+    // 成功应用后允许批量；已是目标值的项为 no_op。
+    let (op, receipt) = write(
+        &h,
+        "/api/v1/inventory/unlock",
+        &json!({"mode": "apply", "items": [blade, pebble()]}),
+    );
+    assert_eq!(op["status"], "done", "{op}");
+    assert_eq!(receipt["action"], "unlock");
+    assert_eq!(receipt["items"][0]["outcome"], "ok");
+    assert_eq!(receipt["items"][1]["outcome"], "no_op");
+    assert_eq!(instance_locked(&h), false);
+
+    // 读回不一致：回滚，其余项跳过，操作失败。
+    *h.backend.bad_readback.lock().unwrap() = Some(0);
+    let (op, receipt) = write(
+        &h,
+        "/api/v1/inventory/lock",
+        &json!({"mode": "apply", "items": [blade, pebble()]}),
+    );
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(receipt["outcome"], "failed");
+    assert_eq!(receipt["items"][0]["outcome"], "rolled_back");
+    assert_eq!(receipt["items"][1]["outcome"], "skipped");
+
+    // 回执列表：新到旧，分页与校验。
+    let list = h.get("/api/v1/receipts").json();
+    let ids: Vec<String> = list["receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 5);
+    assert!(ids.windows(2).all(|w| w[0] > w[1]));
+    let page = h
+        .get(&format!("/api/v1/receipts?limit=2&before={}", ids[1]))
+        .json();
+    assert_eq!(page["receipts"][0]["id"], ids[2].as_str());
+    assert_eq!(page["receipts"].as_array().unwrap().len(), 2);
+    h.get("/api/v1/receipts?limit=0")
+        .assert_error(400, "invalid_request");
+    h.get("/api/v1/receipts?limit=x")
+        .assert_error(400, "invalid_request");
+    h.get("/api/v1/receipts/not-an-id")
+        .assert_error(400, "invalid_request");
+    h.get("/api/v1/receipts/20261224T000000000Z-00000000")
+        .assert_error(404, "not_found");
+    let logs = h.get("/api/v1/logs?category=writes").json();
+    assert!(logs["entries"].as_array().unwrap().len() >= 5);
+}
+
+#[test]
+fn first_apply_is_remembered_from_receipts() {
+    let dir = TempDir::new("writes-restart");
+    let receipts = dir.path().join("data").join("logs").join("receipts");
+    std::fs::create_dir_all(&receipts).unwrap();
+    std::fs::write(
+        receipts.join("20261224T000000000Z-0000abcd.json"),
+        json!({"schema": 1, "id": "20261224T000000000Z-0000abcd", "mode": "apply",
+               "items": [{"outcome": "ok"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let h = Harness::start_with(dir, false);
+    h.connect();
+    let blade = blade(&h);
+    let (op, _) = write(
+        &h,
+        "/api/v1/inventory/unlock",
+        &json!({"mode": "apply", "items": [blade, pebble()]}),
+    );
+    assert_eq!(op["status"], "done", "{op}");
+}
+
+#[test]
+fn online_character_and_unavailable_writes_are_refused() {
+    let h = Harness::start("writes-online");
+    h.backend.online.store(true, Ordering::SeqCst);
+    h.connect();
+    let state = h.state();
+    assert_eq!(state["write_allowed"], false);
+    assert!(
+        state["write_blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("在线角色")
+    );
+    h.post(
+        "/api/v1/inventory/lock",
+        &json!({"mode": "dry_run", "items": [pebble()]}),
+    )
+    .assert_error(403, "online_character");
+
+    let revision = settings_revision(&h);
+    let mut settings = h.get("/api/v1/settings").json()["settings"].clone();
+    settings["writes"]["allow_online"] = json!(true);
+    h.post(
+        "/api/v1/settings",
+        &json!({"settings": settings, "expected_revision": revision}),
+    )
+    .assert_error(400, "invalid_request");
+    let response = h.post(
+        "/api/v1/settings",
+        &json!({"settings": settings, "expected_revision": revision, "confirm_allow_online": true}),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(h.state()["write_allowed"], true);
+    let (op, receipt) = write(
+        &h,
+        "/api/v1/inventory/lock",
+        &json!({"mode": "dry_run", "items": [pebble()]}),
+    );
+    assert_eq!(op["status"], "done", "{op}");
+    assert_eq!(receipt["game"]["online"], true);
+    assert_eq!(receipt["allow_online"], true);
+    let logs = h.get("/api/v1/logs?category=settings").json();
+    assert!(logs.to_string().contains("allow_online_enabled"));
+    h.post("/api/v1/settings/reset", &json!({"section": "writes"}));
+    assert_eq!(h.state()["writes"]["allow_online"], false);
+
+    *h.backend.write_blocked.lock().unwrap() = Some("结构无法识别".to_owned());
+    let error = h
+        .post(
+            "/api/v1/inventory/lock",
+            &json!({"mode": "dry_run", "items": [pebble()]}),
+        )
+        .assert_error(500, "write_failed");
+    assert!(error["detail"].as_str().unwrap().contains("结构无法识别"));
+}
+
+#[test]
+fn rules_apply_runs_the_lock_plan() {
+    let h = Harness::start("writes-rules");
+    h.backend.unknown_slot.store(true, Ordering::SeqCst);
+    h.connect();
+    let mut lock_rule = rule("lock-grand");
+    lock_rule["action"] = json!("lock");
+    assert_eq!(save_rule(&h, &lock_rule).status, 200);
+    let snapshot = h.get("/api/v1/game/snapshot").json();
+    let captured_at = snapshot["snapshot"]["captured_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let outcomes: Vec<Value> = snapshot["preview"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["outcome"].clone())
+        .collect();
+    assert!(outcomes.contains(&json!("unknown")), "{outcomes:?}");
+
+    h.post(
+        "/api/v1/rules/apply",
+        &json!({"mode": "dry_run", "expected_snapshot": "2000-01-01T00:00:00.000Z"}),
+    )
+    .assert_error(409, "stale_snapshot");
+    h.post("/api/v1/rules/apply", &json!({"mode": "dry_run"}))
+        .assert_error(400, "invalid_request");
+
+    // 只有结果为 Match 的格子进入计划；Unknown 永不执行。
+    let (op, receipt) = write(
+        &h,
+        "/api/v1/rules/apply",
+        &json!({"mode": "dry_run", "expected_snapshot": captured_at}),
+    );
+    assert_eq!(op["status"], "done", "{op}");
+    assert_eq!(receipt["source"], "rules");
+    let items = receipt["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{receipt}");
+    assert_eq!(items[0]["action"]["index"], 0);
+    assert_eq!(items[0]["outcome"], "planned");
+
+    let (op, receipt) = write(
+        &h,
+        "/api/v1/rules/apply",
+        &json!({"mode": "apply", "expected_snapshot": captured_at}),
+    );
+    assert_eq!(op["status"], "done", "{op}");
+    assert_eq!(receipt["items"][0]["outcome"], "ok");
+    assert!(h.backend.locked(deskrawl_core::ContainerKind::Inventory, 0));
+    assert!(!h.backend.locked(deskrawl_core::ContainerKind::Inventory, 5));
+
+    // 已锁定后计划为空。
+    let captured_at = h.get("/api/v1/game/snapshot").json()["snapshot"]["captured_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.post(
+        "/api/v1/rules/apply",
+        &json!({"mode": "apply", "expected_snapshot": captured_at}),
+    )
+    .assert_error(400, "invalid_request");
 }

@@ -14,7 +14,7 @@ use deskrawl_http::json_value_response;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::app::App;
+use crate::app::{App, WriteMode, WriteRequest, WriteSource, parse_items, receipt_entry};
 use crate::error::AppError;
 use crate::query::parse_log_query;
 use crate::rules_ops::{self, ImportMode};
@@ -52,6 +52,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings/open-folder", post(open_folder))
         .route("/logs", get(logs))
         .route("/window/activate", post(window_activate))
+        .route("/inventory/lock", post(inventory_lock))
+        .route("/inventory/unlock", post(inventory_unlock))
+        .route("/rules/apply", post(rules_apply))
+        .route("/receipts", get(receipts))
+        .route("/receipts/{id}", get(receipt))
         .with_state(app)
 }
 
@@ -442,7 +447,17 @@ async fn settings_post(State(app): AppState, body: Bytes) -> ApiResult {
     let next =
         Settings::from_value(required(&map, "settings")?).map_err(AppError::InvalidRequest)?;
     let expected = string(&map, "expected_revision")?;
+    let confirmed = map.get("confirm_allow_online") == Some(&Value::Bool(true));
+    let mut enabled_online = false;
     let (settings, revision) = app.update_settings(Some(expected), true, |settings| {
+        if next.writes.allow_online && !settings.writes.allow_online {
+            if !confirmed {
+                return Err(AppError::InvalidRequest(
+                    "允许对在线角色写入需要 confirm_allow_online: true".to_owned(),
+                ));
+            }
+            enabled_online = true;
+        }
         *settings = next;
         Ok(())
     })?;
@@ -452,6 +467,14 @@ async fn settings_post(State(app): AppState, body: Bytes) -> ApiResult {
         "保存设置".to_owned(),
         json!({ "revision": revision }),
     );
+    if enabled_online {
+        app.log(
+            "settings",
+            "allow_online_enabled",
+            "已允许对在线角色写入（在线存档由服务器保存，本地备份无法回滚）".to_owned(),
+            json!({ "revision": revision }),
+        );
+    }
     ok(&json!({ "settings": settings, "revision": revision }))
 }
 
@@ -486,6 +509,81 @@ async fn logs(State(app): AppState, uri: Uri) -> ApiResult {
     let query = parse_log_query(uri.query())?;
     let result = app.action_log().query(&query)?;
     ok(&json!({ "entries": result.entries, "skipped_lines": result.skipped_lines }))
+}
+
+// ---- 写操作 ----
+
+fn write_accepted(ids: &(String, String)) -> ApiResult {
+    Ok(json_value_response(
+        StatusCode::ACCEPTED,
+        &json!({ "operation_id": ids.0, "receipt_id": ids.1 }),
+    ))
+}
+
+async fn inventory_write(app: &Arc<App>, body: &[u8], target: bool) -> ApiResult {
+    let map = object(body)?;
+    let request = WriteRequest {
+        mode: WriteMode::parse(string(&map, "mode")?)?,
+        source: WriteSource::Manual,
+        target,
+        items: parse_items(map.get("items"))?,
+        truncated: 0,
+    };
+    write_accepted(&app.start_write(request).await?)
+}
+
+async fn inventory_lock(State(app): AppState, body: Bytes) -> ApiResult {
+    inventory_write(&app, &body, true).await
+}
+
+async fn inventory_unlock(State(app): AppState, body: Bytes) -> ApiResult {
+    inventory_write(&app, &body, false).await
+}
+
+async fn rules_apply(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let mode = WriteMode::parse(string(&map, "mode")?)?;
+    let expected = string(&map, "expected_snapshot")?;
+    let mut request = app.lock_plan(expected)?;
+    request.mode = mode;
+    write_accepted(&app.start_write(request).await?)
+}
+
+async fn receipts(State(app): AppState, uri: Uri) -> ApiResult {
+    let mut limit = 50usize;
+    let mut before = None;
+    for pair in uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "limit" => {
+                limit = value.parse().map_err(|_| {
+                    AppError::InvalidRequest(format!("limit 应为正整数，实际为 {value}"))
+                })?;
+            }
+            "before" => before = Some(value.to_owned()),
+            other => {
+                return Err(AppError::InvalidRequest(format!("未知参数 {other}")));
+            }
+        }
+    }
+    let files = app.store().list_receipts(limit, before.as_deref())?;
+    let entries: Vec<Value> = files.iter().map(receipt_entry).collect();
+    ok(&json!({ "receipts": entries }))
+}
+
+async fn receipt(
+    State(app): AppState,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult {
+    match app.store().read_receipt(&id)? {
+        Some(value) => ok(&value),
+        None => Err(AppError::NotFound(format!("回执 {id} 不存在"))),
+    }
 }
 
 async fn window_activate(State(app): AppState) -> ApiResult {

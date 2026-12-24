@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use deskrawl_adapt::{RuntimeField, RuntimeType};
-use deskrawl_core::{EnumCatalog, ItemCatalog, Snapshot};
-use deskrawl_game::{GameConnection, GameError, GameInstall, steam_build_id};
+use deskrawl_core::{ContainerKind, EnumCatalog, ItemCatalog, Snapshot};
+use deskrawl_game::{
+    ByteWrite, GameConnection, GameError, GameInstall, LockSlot, SaveState, steam_build_id,
+};
 
 use crate::error::AppError;
 
@@ -38,6 +40,28 @@ pub trait GameBackend: Send + Sync {
     fn game_dir(&self) -> Option<PathBuf>;
     /// 断开连接；未连接时什么也不做。
     fn disconnect(&self);
+
+    // ---- 写操作（`docs/write-spec.md`；编排在 `writes` 模块） ----
+
+    /// 写入支持不可用的中文原因；可用时为 `None`。未连接时也返回原因。
+    fn write_blocker(&self) -> Option<String>;
+    /// 写入前置检查所需的游戏状态。
+    fn save_state(&self) -> Result<SaveState, AppError>;
+    /// 一个格子的锁定状态与身份（只读）。
+    fn lock_slot(&self, container: ContainerKind, index: u64) -> Result<LockSlot, AppError>;
+    /// 比较并写入锁定字节；`restore` 为测试模式（读回后写回原值）。
+    fn write_lock(
+        &self,
+        container: ContainerKind,
+        index: u64,
+        intent: &LockSlot,
+        value: bool,
+        restore: bool,
+    ) -> Result<ByteWrite, AppError>;
+    /// 把待保存标志置 1；已是 1 时返回 `false`。
+    fn mark_save_dirty(&self) -> Result<bool, AppError>;
+    /// 游戏存档目录（用于备份）。
+    fn save_directories(&self) -> Result<Vec<PathBuf>, AppError>;
 }
 
 /// 基于 `deskrawl-game` 只读连接的实现。
@@ -122,6 +146,40 @@ impl GameBackend for GameReader {
 
     fn disconnect(&self) {
         *self.connection() = None;
+    }
+
+    fn write_blocker(&self) -> Option<String> {
+        match self.connection().as_ref() {
+            Some(connection) => connection.write_support().err(),
+            None => Some("尚未连接游戏".to_owned()),
+        }
+    }
+
+    fn save_state(&self) -> Result<SaveState, AppError> {
+        self.with_connection(GameConnection::save_state)
+    }
+
+    fn lock_slot(&self, container: ContainerKind, index: u64) -> Result<LockSlot, AppError> {
+        self.with_connection(|c| c.lock_slot(container, index))
+    }
+
+    fn write_lock(
+        &self,
+        container: ContainerKind,
+        index: u64,
+        intent: &LockSlot,
+        value: bool,
+        restore: bool,
+    ) -> Result<ByteWrite, AppError> {
+        self.with_connection(|c| c.write_lock(container, index, intent, value, restore))
+    }
+
+    fn mark_save_dirty(&self) -> Result<bool, AppError> {
+        self.with_connection(GameConnection::mark_save_dirty)
+    }
+
+    fn save_directories(&self) -> Result<Vec<PathBuf>, AppError> {
+        self.with_connection(GameConnection::save_directories)
     }
 }
 

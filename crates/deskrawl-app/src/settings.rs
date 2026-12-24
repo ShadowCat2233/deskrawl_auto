@@ -28,7 +28,9 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_LANGUAGE_CHARS: usize = 64;
 
 /// 可以单独重置的区块。
-pub const SECTIONS: [&str; 6] = ["language", "monitor", "network", "adapt", "window", "all"];
+pub const SECTIONS: [&str; 7] = [
+    "language", "monitor", "network", "adapt", "window", "writes", "all",
+];
 
 /// settings 文档。缺失字段取默认值，未知字段拒绝。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +48,16 @@ pub struct Settings {
     pub adapt: AdaptSettings,
     /// 窗口位置与大小。
     pub window: WindowSettings,
+    /// 写操作（`docs/write-spec.md` 1.2）。
+    pub writes: WritesSettings,
+}
+
+/// 写操作设置。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WritesSettings {
+    /// 是否允许对在线角色写入。在线存档由服务器保存，本地备份无法回滚；默认 `false`。
+    pub allow_online: bool,
 }
 
 /// 监控设置。
@@ -99,6 +111,7 @@ impl Default for Settings {
             network: NetworkSettings::default(),
             adapt: AdaptSettings::default(),
             window: WindowSettings::default(),
+            writes: WritesSettings::default(),
         }
     }
 }
@@ -183,6 +196,7 @@ impl Settings {
             "network" => self.network = defaults.network,
             "adapt" => self.adapt = defaults.adapt,
             "window" => self.window = defaults.window,
+            "writes" => self.writes = defaults.writes,
             "all" => *self = defaults,
             other => {
                 return Err(format!("未知区块 {other:?}，可选：{}", SECTIONS.join("、")));
@@ -221,7 +235,8 @@ mod tests {
                 "monitor": {"enabled": false, "interval_secs": 5},
                 "network": {"enabled": true},
                 "adapt": {"sources": []},
-                "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false}
+                "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false},
+                "writes": {"allow_online": false}
             })
         );
     }
@@ -257,9 +272,12 @@ mod tests {
         let mut settings = Settings::default();
         settings.monitor.enabled = true;
         settings.network.enabled = false;
+        settings.writes.allow_online = true;
         settings.reset_section("monitor").unwrap();
         assert!(!settings.monitor.enabled);
         assert!(!settings.network.enabled);
+        settings.reset_section("writes").unwrap();
+        assert!(!settings.writes.allow_online);
         settings.reset_section("all").unwrap();
         assert_eq!(settings, Settings::default());
         assert!(settings.reset_section("bogus").is_err());

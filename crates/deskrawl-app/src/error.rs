@@ -43,17 +43,34 @@ pub enum AppError {
     /// 其他内部错误（存储读写失败等）。
     #[error("内部错误：{0}")]
     Internal(String),
+    /// 当前是在线角色，而设置未允许对在线角色写入。
+    #[error("当前是在线角色，设置中未允许对在线角色写入。")]
+    OnlineCharacter,
+    /// 请求所依据的快照不是当前快照。
+    #[error("快照已更新：{0}")]
+    StaleSnapshot(String),
+    /// 写操作无法开始（写入结构不可用、读取前置状态失败等）。
+    #[error("写操作失败：{0}")]
+    WriteFailed(String),
+    /// 本数据目录中第一次 `apply` 必须恰好一项。
+    #[error("第一次应用只允许一项（实际 {0} 项）")]
+    FirstApplySingle(usize),
 }
 
 impl AppError {
     /// HTTP 状态码。
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::InvalidRequest(_) | Self::RuleInvalid(_) => StatusCode::BAD_REQUEST,
+            Self::InvalidRequest(_) | Self::RuleInvalid(_) | Self::FirstApplySingle(_) => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::OnlineCharacter => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) | Self::Busy | Self::NotConnected => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::Busy | Self::NotConnected | Self::StaleSnapshot(_) => {
+                StatusCode::CONFLICT
+            }
             Self::Disabled(_) => StatusCode::GONE,
-            Self::Game(_) | Self::GameLost { .. } | Self::Internal(_) => {
+            Self::Game(_) | Self::GameLost { .. } | Self::Internal(_) | Self::WriteFailed(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         }
@@ -70,6 +87,10 @@ impl AppError {
             Self::NotConnected => "not_connected",
             Self::Disabled(_) => "disabled",
             Self::Game(_) | Self::GameLost { .. } | Self::Internal(_) => "internal",
+            Self::OnlineCharacter => "online_character",
+            Self::StaleSnapshot(_) => "stale_snapshot",
+            Self::WriteFailed(_) => "write_failed",
+            Self::FirstApplySingle(_) => "first_apply_single",
         }
     }
 
@@ -84,6 +105,10 @@ impl AppError {
             Self::NotConnected => "尚未连接游戏，或还没有读取到快照。",
             Self::Disabled(_) => "该功能已关闭。",
             Self::Game(_) | Self::GameLost { .. } | Self::Internal(_) => "内部错误。",
+            Self::OnlineCharacter => "当前是在线角色，设置中未允许对在线角色写入。",
+            Self::StaleSnapshot(_) => "快照已更新，请先查看最新的预览。",
+            Self::WriteFailed(_) => "写操作失败。",
+            Self::FirstApplySingle(_) => "第一次应用只允许一项，成功后才允许批量。",
         }
     }
 
@@ -93,8 +118,8 @@ impl AppError {
             Self::RuleInvalid(errors) => {
                 extra.insert("errors".to_owned(), json!(errors));
             }
-            Self::Busy | Self::NotConnected => {}
-            Self::GameLost { .. } => {
+            Self::Busy | Self::NotConnected | Self::OnlineCharacter => {}
+            Self::GameLost { .. } | Self::FirstApplySingle(_) => {
                 extra.insert("detail".to_owned(), Value::String(self.to_string()));
             }
             Self::InvalidRequest(detail)
@@ -102,7 +127,9 @@ impl AppError {
             | Self::Conflict(detail)
             | Self::Disabled(detail)
             | Self::Game(detail)
-            | Self::Internal(detail) => {
+            | Self::Internal(detail)
+            | Self::StaleSnapshot(detail)
+            | Self::WriteFailed(detail) => {
                 extra.insert("detail".to_owned(), Value::String(detail.clone()));
             }
         }
@@ -115,9 +142,10 @@ impl AppError {
             StoreError::TooNew { .. } | StoreError::WriteRefused { .. } => {
                 Self::Conflict(error.to_string())
             }
-            StoreError::InvalidDocument { .. } | StoreError::InvalidLogQuery { .. } => {
-                Self::InvalidRequest(error.to_string())
-            }
+            StoreError::InvalidDocument { .. }
+            | StoreError::InvalidLogQuery { .. }
+            | StoreError::InvalidReceiptId
+            | StoreError::InvalidReceiptQuery { .. } => Self::InvalidRequest(error.to_string()),
             other => Self::Internal(other.to_string()),
         }
     }
@@ -161,6 +189,14 @@ mod tests {
             (AppError::Disabled(String::new()), 410, "disabled"),
             (AppError::Internal(String::new()), 500, "internal"),
             (AppError::GameLost { pid: 1 }, 500, "internal"),
+            (AppError::OnlineCharacter, 403, "online_character"),
+            (
+                AppError::StaleSnapshot(String::new()),
+                409,
+                "stale_snapshot",
+            ),
+            (AppError::WriteFailed(String::new()), 500, "write_failed"),
+            (AppError::FirstApplySingle(2), 400, "first_apply_single"),
         ];
         for (error, status, code) in cases {
             assert_eq!(error.status().as_u16(), status);

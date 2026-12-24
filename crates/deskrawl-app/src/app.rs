@@ -22,13 +22,20 @@ use crate::error::AppError;
 use crate::revision::{DocStatus, check_revision, current_revision};
 use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
+mod writes;
+
+pub use writes::{
+    BatchOutcome, BatchReceipt, ItemOutcome, MAX_BATCH, Persistence, RECEIPT_SCHEMA, WriteMode,
+    WriteRequest, WriteSource, WriteTarget, add_uid_digests, parse_items, receipt_entry,
+};
+
 const EVENT_CAPACITY: usize = 64;
 const MONITOR_IDLE: Duration = Duration::from_secs(3600);
 
 /// 推送给 `GET /api/v1/events` 订阅者的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
-    /// 事件名：`state`、`operation` 或 `snapshot`。
+    /// 事件名：`state`、`operation`、`snapshot` 或 `receipt`。
     pub name: &'static str,
     /// JSON 文本。
     pub data: String,
@@ -51,12 +58,15 @@ pub enum OperationStatus {
 pub struct OperationRecord {
     /// 操作 ID（UUID v4）。
     pub id: String,
-    /// 种类：`connect`、`refresh`、`adapt_load` 或 `adapt_verify`。
+    /// 种类：`connect`、`refresh`、`adapt_load`、`adapt_verify` 或 `write`。
     pub kind: &'static str,
     /// 状态。
     pub status: OperationStatus,
     /// 结果说明。
     pub message: Option<String>,
+    /// 写操作的回执 ID（仅 `write`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +149,10 @@ struct Inner {
     adapt: AdaptState,
     monitor_error: Option<String>,
     session: u64,
+    /// 写入支持不可用的原因（连接时取得）。
+    write_blocker: Option<String>,
+    /// 最近一次读到的写入前置状态。
+    save_state: Option<Result<deskrawl_game::SaveState, String>>,
 }
 
 /// 构造 [`App`] 所需的组件。
@@ -167,6 +181,8 @@ pub struct App {
     documents: Mutex<()>,
     events: broadcast::Sender<Event>,
     monitor_wake: Notify,
+    /// 本数据目录中是否已有成功的 `apply`（首次扫描回执后缓存）。
+    applied: Mutex<Option<bool>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -300,10 +316,13 @@ impl App {
                 adapt: AdaptState::default(),
                 monitor_error: None,
                 session: 0,
+                write_blocker: None,
+                save_state: None,
             }),
             documents: Mutex::new(()),
             events,
             monitor_wake: Notify::new(),
+            applied: Mutex::new(None),
         }))
     }
 
@@ -395,6 +414,11 @@ impl App {
             .as_ref()
             .map(|c| c.languages.clone())
             .unwrap_or_default();
+        let write_blockers = Self::write_blockers(&inner);
+        let online = match &inner.save_state {
+            Some(Ok(state)) => Some(state.online),
+            _ => None,
+        };
         json!({
             "game": game,
             "monitor": {
@@ -415,13 +439,35 @@ impl App {
                 "rules": inner.rules_status,
             },
             "offline": self.offline_cli || !inner.settings.network.enabled,
-            "write_allowed": false,
+            "write_allowed": write_blockers.is_empty(),
+            "write_blockers": write_blockers,
+            "writes": {
+                "online": online,
+                "allow_online": inner.settings.writes.allow_online,
+                "applied_before": *lock(&self.applied),
+            },
         })
     }
 
     // ---- 耗时操作 ----
 
     fn begin(&self, kind: &'static str) -> Result<OperationRecord, AppError> {
+        self.begin_operation(kind, None)
+    }
+
+    fn begin_with_receipt(
+        &self,
+        kind: &'static str,
+        receipt: &str,
+    ) -> Result<OperationRecord, AppError> {
+        self.begin_operation(kind, Some(receipt.to_owned()))
+    }
+
+    fn begin_operation(
+        &self,
+        kind: &'static str,
+        receipt: Option<String>,
+    ) -> Result<OperationRecord, AppError> {
         let op = {
             let mut inner = self.inner();
             if inner
@@ -436,6 +482,7 @@ impl App {
                 kind,
                 status: OperationStatus::Running,
                 message: None,
+                receipt,
             };
             inner.operation = Some(op.clone());
             op
@@ -490,6 +537,8 @@ impl App {
             inner.item_catalog = None;
             inner.catalog = CatalogStatus::None;
             inner.monitor_error = None;
+            inner.write_blocker = None;
+            inner.save_state = None;
             if let Some(package) = inner.adapt.package.as_mut() {
                 package.runtime_verified = false;
             }
@@ -516,10 +565,11 @@ impl App {
             let catalog = backend.enum_catalog()?;
             let snapshot = backend.snapshot()?;
             let runtime = backend.runtime_types()?;
-            Ok((info, catalog, snapshot, runtime))
+            let writes = write_status(backend.as_ref());
+            Ok((info, catalog, snapshot, runtime, writes))
         })
         .await;
-        let (info, catalog, snapshot, runtime) = match outcome {
+        let (info, catalog, snapshot, runtime, (write_blocker, save_state)) = match outcome {
             Ok(values) => values,
             Err(error) => {
                 self.backend.disconnect();
@@ -544,6 +594,8 @@ impl App {
             inner.snapshot = Some(snapshot);
             inner.enum_catalog = Some(catalog);
             inner.catalog = CatalogStatus::Loading;
+            inner.write_blocker = write_blocker;
+            inner.save_state = save_state;
             if let Some(package) = inner.adapt.package.clone() {
                 let result = check_runtime(&package.layouts, &runtime);
                 inner.adapt.steps.retain(|s| s.number != 7);
@@ -615,6 +667,8 @@ impl App {
             inner.item_catalog = None;
             inner.catalog = CatalogStatus::None;
             inner.monitor_error = None;
+            inner.write_blocker = None;
+            inner.save_state = None;
             if let Some(package) = inner.adapt.package.as_mut() {
                 package.runtime_verified = false;
             }
@@ -647,17 +701,23 @@ impl App {
     async fn refresh_snapshot(&self) -> Result<String, AppError> {
         let session = self.connected_session().ok_or(AppError::NotConnected)?;
         let backend = Arc::clone(&self.backend);
-        let result = blocking(move || backend.snapshot()).await;
+        let result = blocking(move || {
+            let snapshot = backend.snapshot()?;
+            Ok((snapshot, write_status(backend.as_ref())))
+        })
+        .await;
         let captured_at = {
             let mut inner = self.inner();
             if inner.session != session {
                 return Err(AppError::NotConnected);
             }
             match result {
-                Ok(snapshot) => {
+                Ok((snapshot, (write_blocker, save_state))) => {
                     let at = snapshot.captured_at.clone();
                     inner.snapshot = Some(snapshot);
                     inner.monitor_error = None;
+                    inner.write_blocker = write_blocker;
+                    inner.save_state = save_state;
                     at
                 }
                 Err(error) => {
@@ -670,6 +730,8 @@ impl App {
                         inner.enum_catalog = None;
                         inner.item_catalog = None;
                         inner.catalog = CatalogStatus::None;
+                        inner.write_blocker = None;
+                        inner.save_state = None;
                     }
                     drop(inner);
                     self.publish_state();
@@ -740,6 +802,8 @@ impl App {
         let inner = self.inner();
         let preview = labelled_preview(&inner, &inner.rules)?;
         let snapshot = inner.snapshot.as_ref().ok_or(AppError::NotConnected)?;
+        let mut snapshot = json!(snapshot);
+        add_uid_digests(&mut snapshot);
         Ok(json!({ "snapshot": snapshot, "preview": preview }))
     }
 
@@ -1128,6 +1192,20 @@ impl App {
         inner.adapt.message = None;
         Ok(message)
     }
+}
+
+/// 写入支持与写入前置状态（连接与每次刷新时读取）。写入不可用时不读前置状态。
+fn write_status(
+    backend: &dyn GameBackend,
+) -> (
+    Option<String>,
+    Option<Result<deskrawl_game::SaveState, String>>,
+) {
+    let blocker = backend.write_blocker();
+    let state = blocker
+        .is_none()
+        .then(|| backend.save_state().map_err(|e| e.to_string()));
+    (blocker, state)
 }
 
 fn adapt_json(adapt: &AdaptState) -> Value {
