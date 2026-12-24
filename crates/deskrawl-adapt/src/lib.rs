@@ -39,6 +39,7 @@ pub mod version;
 
 pub use container::PackageFiles;
 pub use data::AdaptationData;
+pub use deskrawl_game::GameError;
 pub use error::{AdaptError, Step};
 pub use generate::{
     Adaptation, GenerateOptions, GeneratedPackage, Origin, generate, generate_local,

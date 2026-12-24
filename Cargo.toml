@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/deskrawl-adapt",
+    "crates/deskrawl-adapt-cli",
     "crates/deskrawl-game",
     "crates/deskrawl-http",
     "crates/deskrawl-store",
@@ -14,8 +15,11 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23"
+# 不启用 color 与 suggestions，避免额外依赖。
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 getrandom = { version = "0.4", features = ["std"] }
 http-body = "1"

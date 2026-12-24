@@ -12,7 +12,7 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | `deskrawl-store` | lib | 数据目录解析、原子写、备份、JSONL 日志、配置迁移。 | core |
 | `deskrawl-game` | lib | 进程/模块枚举、内存读写、PE 与 IL2CPP metadata 解析、物品对象读取、写操作。 | core |
 | `deskrawl-adapt` | lib | 适配包规范（见 `gap-spec.md`）、验签、信任库、来源加载、本机布局生成。 | core, game |
-| `deskrawl-adapt-cli` | bin `deskrawl-adapt` | 适配包命令行工具。 | adapt |
+| `deskrawl-adapt-cli` | bin `deskrawl-adapt` | 适配包命令行工具。 | adapt, store |
 | `deskrawl-http` | lib | 本机 HTTP 服务、安全中间件、路由、内嵌静态资源（见 `api.md`）。 | core, store |
 | `deskrawl-managed` | lib | 托管自动化状态机。 | core, game, store |
 | `deskrawl-steam` | lib | Steam 公开行情、会话类操作。 | core, store |
@@ -20,6 +20,8 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | `deskrawl-app` | bin `deskrawl_auto` | 窗口、托盘、热键、生命周期、命令行参数、组装上述 crate。 | 全部 |
 
 依赖方向只允许自上而下（表中“允许依赖”列），禁止循环。`deskrawl-core` 不得依赖任何异步运行时或平台 API。
+
+`deskrawl-adapt-cli` 依赖 `deskrawl-store` 只为确定默认信任库位置 `<数据目录>\config\trust.toml`，并在写入时持有数据目录锁、经 `Store` 备份与原子替换；`deskrawl-adapt` 本身不依赖 store，信任库路径由调用方传入。
 
 ## 质量门槛
 
