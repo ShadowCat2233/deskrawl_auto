@@ -18,7 +18,7 @@ use crate::install::{GAME_ASSEMBLY, GameInstall};
 use crate::item_catalog::{
     CatalogInputs, CatalogLoad, DATA_DIR, LocalizationTable, build_from_files, load_or_build,
 };
-use crate::layouts::build_layouts;
+use crate::layouts::{Layouts, build_layouts};
 use crate::model::GameModel;
 use crate::pe::PeImage;
 use crate::plan::ReadPlan;
@@ -96,10 +96,10 @@ fn locate(
     process: &GameProcess,
     install: &GameInstall,
     base: u64,
-) -> Result<(RuntimeTypes, EnumCatalog, Auxiliary), GameError> {
+) -> Result<(RuntimeTypes, EnumCatalog, Auxiliary, Layouts), GameError> {
     let model = GameModel::load(install)?;
     let logical = identify(&model)?;
-    build_layouts(&model, &logical)?;
+    let layouts = build_layouts(&model, &logical)?;
     let catalog = enum_catalog(&model, &logical)?;
     verify_module_image(process, base, model.pe())?;
     let offsets = RuntimeOffsets::derive(model.pe())?;
@@ -136,7 +136,7 @@ fn locate(
         localization: auxiliary(localization),
         inputs: CatalogInputs::from_model(&model, &logical, &catalog).map_err(reason),
     };
-    Ok((runtime, catalog, aux))
+    Ok((runtime, catalog, aux, layouts))
 }
 
 /// 与运行中游戏的只读连接。类型定位在连接时完成并缓存；游戏进程退出后失效，
@@ -149,6 +149,7 @@ pub struct GameConnection {
     runtime: RuntimeTypes,
     catalog: EnumCatalog,
     aux: Auxiliary,
+    layouts: Layouts,
 }
 
 impl GameConnection {
@@ -158,7 +159,7 @@ impl GameConnection {
         let pid = find_game_process(pid)?;
         let process = GameProcess::open(pid)?;
         let module = process.verify_paths(&install.root)?;
-        let (runtime, catalog, aux) = locate(&process, &install, module.base)?;
+        let (runtime, catalog, aux, layouts) = locate(&process, &install, module.base)?;
         Ok(Self {
             install,
             process,
@@ -166,6 +167,7 @@ impl GameConnection {
             runtime,
             catalog,
             aux,
+            layouts,
         })
     }
 
@@ -187,6 +189,12 @@ impl GameConnection {
     /// 运行时类型表。
     pub fn runtime(&self) -> &RuntimeTypes {
         &self.runtime
+    }
+
+    /// 连接时从游戏文件推导、并已与进程中模块核对的布局；用于与适配包 `layouts.json` 比对
+    /// （GAP 第 7 步）。读取内存始终使用这份本地推导的布局。
+    pub fn layouts(&self) -> &Layouts {
+        &self.layouts
     }
 
     /// 规则引擎的枚举目录（连接时从 metadata 读出）。
@@ -239,7 +247,7 @@ impl GameConnection {
         }
         let module = self.process.verify_paths(&self.install.root)?;
         if module.base != self.base {
-            (self.runtime, self.catalog, self.aux) =
+            (self.runtime, self.catalog, self.aux, self.layouts) =
                 locate(&self.process, &self.install, module.base)?;
             self.base = module.base;
         }
