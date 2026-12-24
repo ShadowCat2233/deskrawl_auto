@@ -6,6 +6,8 @@
 //! - M3b：以只读权限连接运行中的游戏，定位并核对逻辑类型的运行时类，读取背包与仓库的一致快照。
 //!   对游戏进程只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`，从不写入。
 //! - M5a：从 metadata 构建规则引擎的枚举目录，并把快照转换为 `deskrawl_core::Snapshot`。
+//! - M5b：从游戏资源文件建立物品目录（资源名与各语言显示名，带来源指纹的缓存），
+//!   并在快照中附上物品定义的资源名（`docs/catalog-spec.md`）。
 
 pub mod assets;
 mod bytes;
@@ -26,6 +28,7 @@ pub mod plan;
 pub mod process;
 pub mod registration;
 pub mod runtime;
+pub mod script_layout;
 pub mod snapshot;
 mod sys;
 

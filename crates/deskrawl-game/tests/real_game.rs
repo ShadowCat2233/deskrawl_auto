@@ -211,23 +211,27 @@ fn builds_item_catalog_from_asset_files() {
     let model = GameModel::load(&install).unwrap();
     let logical = identify(&model).unwrap();
     let enums = enum_catalog(&model, &logical).unwrap();
-    let catalog = build_item_catalog(&install, &model, &logical, &enums).unwrap();
-    let named = catalog
-        .definitions
-        .values()
-        .filter(|d| !d.names.is_empty())
-        .count();
+    let build = build_item_catalog(&install, &model, &logical, &enums).unwrap();
+    let catalog = &build.catalog;
+    let stats = &build.stats;
     println!(
-        "物品定义 {}，有显示名 {named}，语言 {}，属性名 {}/{}",
+        "物品定义 {}，有显示名 {}（组合：解锁 {}，远古 {}，未解析 {}），语言 {}，属性名 {}/{}",
         catalog.definitions.len(),
+        stats.named,
+        stats.composed_unlock,
+        stats.composed_ancient,
+        stats.unresolved_links,
         catalog.languages.len(),
         catalog.stat_names.len(),
         enums.constants(EnumKind::Stat).len()
     );
     assert!(!catalog.definitions.is_empty());
-    assert!(named * 2 > catalog.definitions.len());
+    assert!(stats.named * 2 > catalog.definitions.len());
     assert!(catalog.languages.len() >= 2);
+    assert!(catalog.default_language().is_some());
     assert!(catalog.stat_names.len() * 2 > enums.constants(EnumKind::Stat).len());
+    assert!(stats.composed_unlock + stats.composed_ancient > 0);
+    assert_eq!(stats.unresolved_links, 0);
 }
 
 #[test]

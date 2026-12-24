@@ -10,6 +10,7 @@ publish.workspace = true
 deskrawl-core = { path = "../deskrawl-core" }
 iced-x86.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 windows-sys = { workspace = true, features = [
@@ -20,9 +21,6 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
 ] }
-
-[dev-dependencies]
-serde_json.workspace = true
 
 # 工作区对 unsafe_code 使用 forbid，无法在源码中局部放开；本 crate 需要在 `sys` 模块调用
 # RegGetValueW 读取 Steam 安装路径，并以只读权限查询、读取游戏进程（OpenProcess、

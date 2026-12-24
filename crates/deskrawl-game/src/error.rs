@@ -298,6 +298,23 @@ pub enum GameError {
         /// 原因。
         reason: String,
     },
+    /// 物品目录缓存写入失败。
+    #[error("写入物品目录缓存 {} 失败：{source}", path.display())]
+    CacheWrite {
+        /// 缓存路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        #[source]
+        source: io::Error,
+    },
+    /// 辅助类型（存档系统、本地化管理器）无法识别或运行时核对失败；只影响显示名。
+    #[error("{what}不可用：{reason}")]
+    AuxiliaryType {
+        /// 辅助类型的中文名。
+        what: &'static str,
+        /// 原因。
+        reason: String,
+    },
     /// 多次重试后读取期间仍有变化。
     #[error("连续 {attempts} 次读取期间游戏数据都在变化，请稍后重试")]
     SnapshotChanged {

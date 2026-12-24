@@ -1,78 +1,101 @@
-//! 物品目录（M5b 预研原型，见 `docs/catalog-spike.md`）：在用户本机从游戏资源文件读取
-//! 物品定义的资源名，以及物品与属性的本地化文本。
+//! 物品目录（`docs/catalog-spec.md`）：在用户本机从游戏资源文件读取物品定义的资源名与显示名，
+//! 以及属性的显示名，生成 `deskrawl_core::ItemCatalog`，并提供带来源指纹的缓存。
 //!
 //! - 物品定义是 `MonoBehaviour` 对象（`ScriptableObject`），其脚本引用指向的 `MonoScript` 的
 //!   类名、命名空间与程序集与 metadata 中识别出的 `item_definition` 类型（或其子类）一致；
-//!   资源名取自对象头中的 `m_Name`，不解析托管字段。
-//! - 本地化表是首行首格为 `Key` 的 CSV `TextAsset`，其余列名为语言名。
-//! - 物品与属性的本地化键形如“前缀 + 名称”。前缀不写死，而是在全部键中选取能匹配最多名称的
-//!   那个前缀（物品名称为资源名，属性名称为属性枚举的常量名）。
+//!   资源名取自对象头中的 `m_Name`。
+//! - 本地化表是首行首格为 `Key` 的 CSV `TextAsset`，其余列名为语言名。CSV 表缺失时可以改用
+//!   调用方提供的备用表（内存中的本地化管理器字典）。
+//! - 显示名按游戏的组合规则得到（规则与证据见 `docs/game-types.md`）：
+//!   - 效果为“解锁随从”且引用了随从资源的定义：`L("Rein")` 中的 `{slave}` 替换为 `L(随从资源名)`；
+//!   - 否则，引用了“远古原型”定义的：`原型显示名 + " (" + L("UI.Ancient") + ")"`；
+//!   - 否则为 `L(资源名)`。
 //!
-//! 目录在运行时构建，不入库。
+//!   `L(键)` 取所选语言的非空文本，没有时取 `English` 列，键不存在时为键本身。
+//!   组合所需的托管字段按 Unity 序列化规则从资源文件中定位（见 [`crate::script_layout`]），
+//!   定位不了时回退为普通定义。
+//! - 属性的本地化键形如“前缀 + 常量名”，前缀不写死，而是在全部键中选取能匹配最多常量名的前缀。
+//!
+//! 目录在运行时构建，不入库；缓存只留在调用方指定的本机路径。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use deskrawl_core::{EnumCatalog, EnumKind};
+use deskrawl_core::{CatalogSource, EnumCatalog, EnumKind, FileStamp, ItemCatalog, LocalizedText};
 use serde::Serialize;
 
-use crate::assets::{CLASS_MONO_BEHAVIOUR, CLASS_MONO_SCRIPT, CLASS_TEXT_ASSET, SerializedFile};
+use crate::assets::{
+    CLASS_MONO_BEHAVIOUR, CLASS_MONO_SCRIPT, CLASS_TEXT_ASSET, PPtr, SerializedFile,
+};
+use crate::catalog::field_enum_constants;
 use crate::error::{GameError, io_error};
 use crate::identify::{LogicalKey, LogicalTypes};
-use crate::install::GameInstall;
+use crate::install::{GameInstall, steam_build_id};
+use crate::layouts::sha256_file;
 use crate::model::GameModel;
+use crate::script_layout::{ScriptLayout, derives_unity_object, script_layout};
 
 /// 资源文件所在目录（相对游戏目录）。
 pub const DATA_DIR: &str = "Deskrawl_Data";
 /// 本地化表首行首格。
 pub const KEY_HEADER: &str = "Key";
+/// 缓存文件结构版本。
+pub const CACHE_SCHEMA: u64 = 1;
+/// 回退语言列名。
+pub const ENGLISH: &str = deskrawl_core::ENGLISH;
 const MAX_SHEET_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TYPE_DEPTH: usize = 32;
+const MAX_NAME_DEPTH: usize = 8;
 
-/// 各语言的文本：语言名（本地化表的列名）到文本；缺少或为空的语言不出现。
-pub type LocalizedText = BTreeMap<String, String>;
+// 显示名组合规则中的字段名、枚举常量名与本地化键（由反汇编物品定义的显示名方法确认）。
+const EFFECT_FIELD: &str = "Effect";
+const UNLOCK_EFFECT: &str = "UnlockSlave";
+const SLAVE_FIELD: &str = "SlaveToUnlock";
+const ANCIENT_FIELD: &str = "AncientOf";
+const SLAVE_KEY: &str = "Rein";
+const SLAVE_PLACEHOLDER: &str = "{slave}";
+const ANCIENT_KEY: &str = "UI.Ancient";
+const ANCIENT_OPEN: &str = " (";
+const ANCIENT_CLOSE: &str = ")";
 
-/// 一个物品定义。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DefinitionEntry {
-    /// 所在资源文件名。
-    pub file: String,
-    /// 对象在该文件中的 path ID。
-    pub path_id: i64,
-    /// 显示名。
-    pub names: LocalizedText,
-}
-
-/// 物品目录。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ItemCatalog {
-    /// 本地化表中的语言名，按列顺序。
-    pub languages: Vec<String>,
-    /// 物品定义，以资源名为键。
-    pub definitions: BTreeMap<String, DefinitionEntry>,
-    /// 属性显示名，以属性枚举常量名为键；没有任何文本的常量不出现。
-    pub stat_names: BTreeMap<String, LocalizedText>,
-    /// 物品本地化键的前缀。
-    pub item_key_prefix: Option<String>,
-    /// 属性本地化键的前缀。
-    pub stat_key_prefix: Option<String>,
-    /// 构建统计。
-    pub stats: CatalogStats,
-}
-
-/// 构建统计（用于诊断与探针输出）。
+/// 构建统计（用于诊断与探针输出，不含游戏文本）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CatalogStats {
     /// 读取的资源文件数。
     pub files: usize,
-    /// 本地化表数。
+    /// 本地化表数（使用备用表时为 0）。
     pub sheets: usize,
+    /// 是否使用了备用表。
+    pub fallback_table: bool,
     /// 本地化键总数（去重后）。
     pub keys: usize,
     /// 多个表中重复出现的键数（取先读到的表）。
     pub duplicate_keys: usize,
+    /// 物品定义数。
+    pub definitions: usize,
     /// 资源名重复的物品定义数（只保留第一个）。
     pub duplicate_definitions: usize,
+    /// 有显示名的物品定义数。
+    pub named: usize,
+    /// 按“解锁随从”规则组合显示名的定义数。
+    pub composed_unlock: usize,
+    /// 按“远古版本”规则组合显示名的定义数。
+    pub composed_ancient: usize,
+    /// 组合所需字段无法定位的定义数。
+    pub unresolved_links: usize,
+}
+
+/// 构建结果：目录与统计。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogBuild {
+    /// 物品目录（`source` 为空，由 [`load_or_build`] 填写）。
+    pub catalog: ItemCatalog,
+    /// 统计。
+    pub stats: CatalogStats,
+    /// 物品定义所在的资源文件名与 path ID，以资源名为键。
+    pub locations: BTreeMap<String, (String, i64)>,
 }
 
 /// 解析 CSV：逗号分隔，双引号包围的字段可含逗号、换行与成对的双引号；
@@ -166,6 +189,19 @@ impl LocalizationTable {
         cells.next().map(str::trim) == Some(KEY_HEADER) && cells.next().is_some()
     }
 
+    fn column(&mut self, language: &str) -> usize {
+        match self.languages.iter().position(|l| l == language) {
+            Some(i) => i,
+            None => {
+                self.languages.push(language.to_owned());
+                for texts in self.rows.values_mut() {
+                    texts.push(String::new());
+                }
+                self.languages.len() - 1
+            }
+        }
+    }
+
     /// 加入一张表。语言列按列名对齐；先加入的表中的键优先。
     pub fn add_sheet(&mut self, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > MAX_SHEET_BYTES {
@@ -179,21 +215,7 @@ impl LocalizationTable {
         if header.first().map(|h| h.trim()) != Some(KEY_HEADER) || header.len() < 2 {
             return Err(format!("首行首格不是 {KEY_HEADER}，或没有语言列"));
         }
-        let mut columns = Vec::with_capacity(header.len() - 1);
-        for language in &header[1..] {
-            let language = language.trim();
-            let index = match self.languages.iter().position(|l| l == language) {
-                Some(i) => i,
-                None => {
-                    self.languages.push(language.to_owned());
-                    for texts in self.rows.values_mut() {
-                        texts.push(String::new());
-                    }
-                    self.languages.len() - 1
-                }
-            };
-            columns.push(index);
-        }
+        let columns: Vec<usize> = header[1..].iter().map(|l| self.column(l.trim())).collect();
         for row in body {
             let Some(key) = row.first().map(|k| k.trim()).filter(|k| !k.is_empty()) else {
                 continue;
@@ -212,9 +234,44 @@ impl LocalizationTable {
         Ok(())
     }
 
+    /// 由“语言名 → (键, 文本)”的列表建表（备用来源，例如内存中的本地化管理器字典）。
+    /// 语言按给出的顺序成为列；同一语言中重复的键取第一个。
+    pub fn from_languages(languages: Vec<(String, Vec<(String, String)>)>) -> Self {
+        let mut table = Self::new();
+        for (language, entries) in languages {
+            let column = table.column(&language);
+            for (key, text) in entries {
+                let width = table.languages.len();
+                let texts = table
+                    .rows
+                    .entry(key)
+                    .or_insert_with(|| vec![String::new(); width]);
+                if texts[column].is_empty() {
+                    texts[column] = text;
+                }
+            }
+        }
+        table
+    }
+
     /// 语言名，按首次出现的列顺序。
     pub fn languages(&self) -> &[String] {
         &self.languages
+    }
+
+    /// 读入的 CSV 表数。
+    pub fn sheets(&self) -> usize {
+        self.sheets
+    }
+
+    /// 是否没有任何键。
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// 是否有键 `key`。
+    pub fn contains(&self, key: &str) -> bool {
+        self.rows.contains_key(key)
     }
 
     /// 全部键。
@@ -222,7 +279,13 @@ impl LocalizationTable {
         self.rows.keys().map(String::as_str)
     }
 
-    /// 键的各语言文本；键不存在时为 `None`。
+    /// 键在某种语言中的原始文本（可能为空）；键或语言不存在时为 `None`。
+    pub fn get(&self, key: &str, language: &str) -> Option<&str> {
+        let column = self.languages.iter().position(|l| l == language)?;
+        self.rows.get(key)?.get(column).map(String::as_str)
+    }
+
+    /// 键的各语言文本（只含非空文本）；键不存在时为 `None`。
     pub fn text(&self, key: &str) -> Option<LocalizedText> {
         let texts = self.rows.get(key)?;
         Some(
@@ -233,6 +296,14 @@ impl LocalizationTable {
                 .map(|(l, t)| (l.clone(), t.clone()))
                 .collect(),
         )
+    }
+
+    /// 游戏的取文本规则：所选语言的非空文本 → `English` 列 → 键本身。
+    pub fn localize(&self, key: &str, language: &str) -> String {
+        match self.get(key, language).filter(|t| !t.is_empty()) {
+            Some(text) => text.to_owned(),
+            None => self.get(key, ENGLISH).unwrap_or(key).to_owned(),
+        }
     }
 }
 
@@ -291,11 +362,38 @@ pub fn serialized_file_paths(data_dir: &Path) -> Result<Vec<PathBuf>, GameError>
     Ok(out)
 }
 
-/// 物品定义类型及其全部子类的（类名、命名空间、程序集名）。程序集名不含 `.dll`。
-fn definition_script_names(
+/// 脚本的（类名、命名空间、程序集名）；程序集名不含 `.dll`。
+pub type ScriptKey = (String, String, String);
+
+/// 显示名组合规则用到的物品定义字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayFields {
+    /// 效果枚举字段名。
+    pub effect: String,
+    /// “解锁随从”效果的枚举值。
+    pub unlock_value: i32,
+    /// 随从资源引用字段名。
+    pub unlock_target: String,
+    /// 远古原型引用字段名。
+    pub ancient_of: String,
+}
+
+/// 从 metadata 得到的建表输入，与资源文件无关。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogInputs {
+    /// 物品定义类型及其子类的脚本，以及各自的序列化布局。
+    pub scripts: BTreeMap<ScriptKey, ScriptLayout>,
+    /// 显示名组合字段；metadata 中找不到时为 `None`（全部按资源名取文本）。
+    pub display: Option<DisplayFields>,
+    /// 属性枚举常量名。
+    pub stat_constants: Vec<String>,
+}
+
+/// 物品定义类型及其全部子类的类型索引，以脚本键索引。
+fn definition_scripts(
     model: &GameModel,
     definition: u32,
-) -> Result<BTreeSet<(String, String, String)>, GameError> {
+) -> Result<BTreeMap<ScriptKey, u32>, GameError> {
     let root = model.type_info(definition)?;
     let mut infos = Vec::with_capacity(model.type_count() as usize);
     for index in 0..model.type_count() {
@@ -306,7 +404,7 @@ fn definition_script_names(
         .enumerate()
         .map(|(i, t)| (t.full_name.as_str(), i))
         .collect();
-    let mut out = BTreeSet::new();
+    let mut out = BTreeMap::new();
     for info in &infos {
         let mut current = Some(info);
         for _ in 0..MAX_TYPE_DEPTH {
@@ -314,7 +412,10 @@ fn definition_script_names(
             if t.full_name == root.full_name {
                 let image = info.image.clone().unwrap_or_default();
                 let assembly = image.strip_suffix(".dll").unwrap_or(&image).to_owned();
-                out.insert((info.name.clone(), info.namespace.clone(), assembly));
+                out.insert(
+                    (info.name.clone(), info.namespace.clone(), assembly),
+                    info.index,
+                );
                 break;
             }
             current = t
@@ -327,6 +428,79 @@ fn definition_script_names(
     Ok(out)
 }
 
+/// 在物品定义类型上找显示名组合字段：效果枚举（含“解锁随从”常量）、引用 `UnityEngine.Object`
+/// 派生类型的随从字段、类型为物品定义自身的远古原型字段。缺任何一个时为 `None`。
+fn display_fields(model: &GameModel, definition: u32) -> Result<Option<DisplayFields>, GameError> {
+    let fields = model.fields(definition)?;
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|f| f.name == name && !f.is_static && !f.is_const)
+    };
+    let (Some(effect), Some(target), Some(ancient)) = (
+        field(EFFECT_FIELD),
+        field(SLAVE_FIELD),
+        field(ANCIENT_FIELD),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(constants) = field_enum_constants(model, LogicalKey::ItemDefinition, effect) else {
+        return Ok(None);
+    };
+    let Some(unlock_value) = constants
+        .iter()
+        .find(|(n, _)| n == UNLOCK_EFFECT)
+        .and_then(|(_, v)| i32::try_from(*v).ok())
+    else {
+        return Ok(None);
+    };
+    let target_def = model.type_definition_of(&model.il2cpp_type(target.type_index)?)?;
+    let ancient_def = model.type_definition_of(&model.il2cpp_type(ancient.type_index)?)?;
+    let target_ok = match target_def {
+        Some(def) => derives_unity_object(model, def)?,
+        None => false,
+    };
+    if !target_ok || ancient_def != Some(definition) {
+        return Ok(None);
+    }
+    Ok(Some(DisplayFields {
+        effect: effect.name.clone(),
+        unlock_value,
+        unlock_target: target.name.clone(),
+        ancient_of: ancient.name.clone(),
+    }))
+}
+
+impl CatalogInputs {
+    /// 从 metadata 与识别结果推导。
+    pub fn from_model(
+        model: &GameModel,
+        logical: &LogicalTypes,
+        enums: &EnumCatalog,
+    ) -> Result<Self, GameError> {
+        let definition = logical
+            .get(LogicalKey::ItemDefinition)
+            .ok_or_else(|| catalog_error("识别结果中缺少物品定义类型"))?;
+        let mut scripts = BTreeMap::new();
+        for (key, index) in definition_scripts(model, definition)? {
+            scripts.insert(key, script_layout(model, index)?);
+        }
+        let stat_constants: Vec<String> = enums
+            .constants(EnumKind::Stat)
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        if stat_constants.is_empty() {
+            return Err(catalog_error("枚举目录中缺少属性枚举"));
+        }
+        Ok(Self {
+            scripts,
+            display: display_fields(model, definition)?,
+            stat_constants,
+        })
+    }
+}
+
 fn file_key(path: &Path) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -334,21 +508,126 @@ fn file_key(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// 从游戏资源文件构建物品目录。
-pub fn build_item_catalog(
-    install: &GameInstall,
-    model: &GameModel,
-    logical: &LogicalTypes,
-    enums: &EnumCatalog,
-) -> Result<ItemCatalog, GameError> {
-    let definition = logical
-        .get(LogicalKey::ItemDefinition)
-        .ok_or_else(|| catalog_error("识别结果中缺少物品定义类型"))?;
-    let wanted = definition_script_names(model, definition)?;
+/// 物品定义的显示名来源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Link {
+    /// 普通定义：按资源名取文本。
+    Plain,
+    /// 解锁随从：随从资源名。
+    Unlock(String),
+    /// 远古版本：原型的资源名。
+    Ancient(String),
+}
 
-    let data_dir = install.root.join(DATA_DIR);
+struct FoundDefinition {
+    asset: String,
+    file: String,
+    path_id: i64,
+    script: ScriptKey,
+    fields: Vec<u8>,
+}
+
+/// 引用所在的（文件名、path ID）；空引用或外部文件不存在时为 `None`。
+fn resolve(
+    files: &BTreeMap<String, SerializedFile>,
+    file: &str,
+    pptr: PPtr,
+) -> Option<(String, i64)> {
+    if pptr.path_id == 0 {
+        return None;
+    }
+    let target = if pptr.file_id == 0 {
+        file.to_owned()
+    } else {
+        files
+            .get(file)?
+            .external(pptr.file_id)?
+            .file_name()
+            .to_ascii_lowercase()
+    };
+    files.get(&target)?.object(pptr.path_id)?;
+    Some((target, pptr.path_id))
+}
+
+fn link_of(
+    files: &BTreeMap<String, SerializedFile>,
+    by_location: &HashMap<(String, i64), String>,
+    layout: &ScriptLayout,
+    display: &DisplayFields,
+    found: &FoundDefinition,
+) -> Option<Link> {
+    let data = &found.fields;
+    let effect = layout.read_i32(&display.effect, data)?;
+    if effect == display.unlock_value {
+        let pptr = layout.read_pptr(&display.unlock_target, data)?;
+        if let Some((file, path_id)) = resolve(files, &found.file, pptr) {
+            let target = files.get(&file)?;
+            let object = target.object(path_id)?;
+            if object.class_id != CLASS_MONO_BEHAVIOUR {
+                return None;
+            }
+            let name = target.mono_behaviour(object).ok()?.name;
+            return Some(Link::Unlock(name));
+        }
+    }
+    let pptr = layout.read_pptr(&display.ancient_of, data)?;
+    Some(match resolve(files, &found.file, pptr) {
+        Some(location) => Link::Ancient(by_location.get(&location)?.clone()),
+        None => Link::Plain,
+    })
+}
+
+struct Namer<'a> {
+    table: &'a LocalizationTable,
+    links: &'a BTreeMap<String, Link>,
+}
+
+impl Namer<'_> {
+    /// 按游戏规则得到某种语言的显示名。
+    fn display(&self, asset: &str, language: &str, depth: usize) -> String {
+        match self.links.get(asset) {
+            Some(Link::Unlock(target)) if self.table.contains(SLAVE_KEY) => self
+                .table
+                .localize(SLAVE_KEY, language)
+                .replace(SLAVE_PLACEHOLDER, &self.table.localize(target, language)),
+            Some(Link::Ancient(base)) if depth < MAX_NAME_DEPTH && base != asset => format!(
+                "{}{ANCIENT_OPEN}{}{ANCIENT_CLOSE}",
+                self.display(base, language, depth + 1),
+                self.table.localize(ANCIENT_KEY, language)
+            ),
+            _ => self.table.localize(asset, language),
+        }
+    }
+
+    /// 组合规则适用时各语言的显示名；不适用时为 `None`。
+    fn composed(&self, asset: &str) -> Option<LocalizedText> {
+        let key = match self.links.get(asset)? {
+            Link::Plain => return None,
+            Link::Unlock(_) => SLAVE_KEY,
+            Link::Ancient(_) => ANCIENT_KEY,
+        };
+        if !self.table.contains(key) {
+            return None;
+        }
+        Some(
+            self.table
+                .languages()
+                .iter()
+                .map(|l| (l.clone(), self.display(asset, l, 0)))
+                .filter(|(_, t)| !t.is_empty())
+                .collect(),
+        )
+    }
+}
+
+/// 从资源目录建立物品目录。CSV 本地化表缺失且给出了 `fallback` 时，用它提供的表。
+pub fn build_from_files(
+    data_dir: &Path,
+    inputs: &CatalogInputs,
+    fallback: Option<&dyn Fn() -> Result<LocalizationTable, GameError>>,
+) -> Result<CatalogBuild, GameError> {
     let mut files = BTreeMap::new();
-    for path in serialized_file_paths(&data_dir)? {
+    for path in serialized_file_paths(data_dir)? {
         files.insert(file_key(&path), SerializedFile::open(&path)?);
     }
     if files.is_empty() {
@@ -358,7 +637,7 @@ pub fn build_item_catalog(
         )));
     }
 
-    let mut scripts = BTreeSet::new();
+    let mut scripts: HashMap<(String, i64), ScriptKey> = HashMap::new();
     let mut table = LocalizationTable::new();
     for (name, file) in &files {
         for object in &file.objects {
@@ -370,8 +649,9 @@ pub fn build_item_catalog(
                         .strip_suffix(".dll")
                         .unwrap_or(&script.assembly)
                         .to_owned();
-                    if wanted.contains(&(script.class_name, script.namespace, assembly)) {
-                        scripts.insert((name.clone(), object.path_id));
+                    let key = (script.class_name, script.namespace, assembly);
+                    if inputs.scripts.contains_key(&key) {
+                        scripts.insert((name.clone(), object.path_id), key);
                     }
                 }
                 CLASS_TEXT_ASSET => {
@@ -392,18 +672,21 @@ pub fn build_item_catalog(
     if scripts.is_empty() {
         return Err(catalog_error("资源文件中没有物品定义类型的脚本"));
     }
-    if table.sheets == 0 {
-        return Err(catalog_error("资源文件中没有本地化表"));
+    let mut fallback_table = false;
+    if table.sheets() == 0 {
+        match fallback {
+            Some(read) => {
+                table = read()?;
+                fallback_table = true;
+            }
+            None => return Err(catalog_error("资源文件中没有本地化表")),
+        }
+    }
+    if table.is_empty() {
+        return Err(catalog_error("本地化表没有任何键"));
     }
 
-    let mut stats = CatalogStats {
-        files: files.len(),
-        sheets: table.sheets,
-        keys: table.rows.len(),
-        duplicate_keys: table.duplicates,
-        duplicate_definitions: 0,
-    };
-    let mut found: Vec<(String, String, i64)> = Vec::new();
+    let mut found = Vec::new();
     for (name, file) in &files {
         for object in file
             .objects
@@ -418,9 +701,15 @@ pub fn build_item_catalog(
                 None if script.file_id == 0 => name.clone(),
                 None => continue,
             };
-            if scripts.contains(&(target, script.path_id)) {
+            if let Some(key) = scripts.get(&(target, script.path_id)) {
                 let behaviour = file.mono_behaviour(object)?;
-                found.push((behaviour.name, name.clone(), object.path_id));
+                found.push(FoundDefinition {
+                    asset: behaviour.name,
+                    file: name.clone(),
+                    path_id: object.path_id,
+                    script: key.clone(),
+                    fields: behaviour.fields,
+                });
             }
         }
     }
@@ -428,36 +717,76 @@ pub fn build_item_catalog(
         return Err(catalog_error("资源文件中没有物品定义对象"));
     }
 
-    let asset_names: BTreeSet<&str> = found.iter().map(|(n, _, _)| n.as_str()).collect();
-    let item_prefix = derive_prefix(table.keys(), &asset_names).map(|(p, _)| p);
-    let mut definitions = BTreeMap::new();
-    for (asset, file, path_id) in &found {
-        if definitions.contains_key(asset) {
+    let mut stats = CatalogStats {
+        files: files.len(),
+        sheets: table.sheets(),
+        fallback_table,
+        keys: table.rows.len(),
+        duplicate_keys: table.duplicates,
+        ..CatalogStats::default()
+    };
+    let mut locations = BTreeMap::new();
+    let mut unique = Vec::new();
+    for definition in &found {
+        if locations.contains_key(&definition.asset) {
             stats.duplicate_definitions += 1;
             continue;
         }
-        let names = item_prefix
-            .as_ref()
-            .and_then(|p| table.text(&format!("{p}{asset}")))
-            .unwrap_or_default();
-        definitions.insert(
-            asset.clone(),
-            DefinitionEntry {
-                file: file.clone(),
-                path_id: *path_id,
-                names,
-            },
+        locations.insert(
+            definition.asset.clone(),
+            (definition.file.clone(), definition.path_id),
         );
+        unique.push(definition);
+    }
+    let by_location: HashMap<(String, i64), String> = found
+        .iter()
+        .map(|d| ((d.file.clone(), d.path_id), d.asset.clone()))
+        .collect();
+
+    let mut links = BTreeMap::new();
+    for definition in &unique {
+        let link = match (&inputs.display, inputs.scripts.get(&definition.script)) {
+            (Some(display), Some(layout)) => {
+                match link_of(&files, &by_location, layout, display, definition) {
+                    Some(link) => link,
+                    None => {
+                        stats.unresolved_links += 1;
+                        Link::Plain
+                    }
+                }
+            }
+            _ => Link::Plain,
+        };
+        links.insert(definition.asset.clone(), link);
     }
 
-    let stat_constants = enums.constants(EnumKind::Stat);
-    if stat_constants.is_empty() {
-        return Err(catalog_error("枚举目录中缺少属性枚举"));
+    let namer = Namer {
+        table: &table,
+        links: &links,
+    };
+    let mut definitions = BTreeMap::new();
+    for definition in &unique {
+        let asset = &definition.asset;
+        let names = match namer.composed(asset) {
+            Some(names) => {
+                match links.get(asset) {
+                    Some(Link::Unlock(_)) => stats.composed_unlock += 1,
+                    _ => stats.composed_ancient += 1,
+                }
+                names
+            }
+            None => table.text(asset).unwrap_or_default(),
+        };
+        if !names.is_empty() {
+            stats.named += 1;
+        }
+        definitions.insert(asset.clone(), names);
     }
-    let stat_set: BTreeSet<&str> = stat_constants.iter().map(|(n, _)| n.as_str()).collect();
-    let stat_prefix = derive_prefix(table.keys(), &stat_set).map(|(p, _)| p);
+    stats.definitions = definitions.len();
+
+    let stat_set: BTreeSet<&str> = inputs.stat_constants.iter().map(String::as_str).collect();
     let mut stat_names = BTreeMap::new();
-    if let Some(prefix) = &stat_prefix {
+    if let Some((prefix, _)) = derive_prefix(table.keys(), &stat_set) {
         for name in stat_set {
             if let Some(text) = table
                 .text(&format!("{prefix}{name}"))
@@ -468,120 +797,145 @@ pub fn build_item_catalog(
         }
     }
 
-    Ok(ItemCatalog {
-        languages: table.languages.clone(),
-        definitions,
-        stat_names,
-        item_key_prefix: item_prefix,
-        stat_key_prefix: stat_prefix,
+    Ok(CatalogBuild {
+        catalog: ItemCatalog {
+            languages: table.languages().to_vec(),
+            definitions,
+            stat_names,
+            source: CatalogSource::default(),
+        },
         stats,
+        locations,
+    })
+}
+
+/// 从游戏资源文件建立物品目录（不读缓存、不填来源指纹）。
+pub fn build_item_catalog(
+    install: &GameInstall,
+    model: &GameModel,
+    logical: &LogicalTypes,
+    enums: &EnumCatalog,
+) -> Result<CatalogBuild, GameError> {
+    let inputs = CatalogInputs::from_model(model, logical, enums)?;
+    build_from_files(&install.root.join(DATA_DIR), &inputs, None)
+}
+
+fn stamp(root: &Path, path: &Path) -> Result<FileStamp, GameError> {
+    let meta = std::fs::metadata(path).map_err(io_error(path))?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let path = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok(FileStamp {
+        path,
+        size: meta.len(),
+        modified,
+    })
+}
+
+/// 构建来源指纹：资源文件、`GameAssembly.dll` 与 `global-metadata.dat` 的相对路径、大小、
+/// 修改时间，`global-metadata.dat` 的 SHA-256，以及 Steam 构建号（若有）。
+pub fn catalog_source(install: &GameInstall) -> Result<CatalogSource, GameError> {
+    let mut paths = serialized_file_paths(&install.root.join(DATA_DIR))?;
+    paths.push(install.game_assembly.clone());
+    paths.push(install.global_metadata.clone());
+    let mut files = paths
+        .iter()
+        .map(|p| stamp(&install.root, p))
+        .collect::<Result<Vec<_>, _>>()?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(CatalogSource {
+        game_build: steam_build_id(&install.root),
+        metadata_sha256: sha256_file(&install.global_metadata)?,
+        files,
+    })
+}
+
+/// 读取缓存。文件不存在、损坏、schema 不符或来源指纹与 `source` 不同时返回 `None`。
+pub fn read_cache(path: &Path, source: &CatalogSource) -> Option<ItemCatalog> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size > MAX_CACHE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if value.get("schema").and_then(serde_json::Value::as_u64) != Some(CACHE_SCHEMA) {
+        return None;
+    }
+    let catalog: ItemCatalog = serde_json::from_value(value).ok()?;
+    (catalog.source == *source).then_some(catalog)
+}
+
+/// 写入缓存：先写同目录的临时文件，再替换目标文件。
+pub fn write_cache(path: &Path, catalog: &ItemCatalog) -> Result<(), GameError> {
+    let fail = |source| GameError::CacheWrite {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut value = serde_json::to_value(catalog)
+        .map_err(|e| fail(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("schema".to_owned(), CACHE_SCHEMA.into());
+    }
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|e| fail(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".tmp-{}", std::process::id()));
+    let temp = PathBuf::from(temp);
+    std::fs::write(&temp, bytes).map_err(fail)?;
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(fail(err));
+    }
+    Ok(())
+}
+
+/// [`load_or_build`] 的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogLoad {
+    /// 物品目录（含来源指纹）。
+    pub catalog: ItemCatalog,
+    /// 是否来自缓存。
+    pub from_cache: bool,
+    /// 重建后写缓存失败的原因（不影响目录本身）。
+    pub cache_error: Option<String>,
+}
+
+/// 来源指纹与缓存一致时直接使用缓存；否则调用 `build` 重建、填写指纹并写回缓存。
+pub fn load_or_build(
+    install: &GameInstall,
+    cache: Option<&Path>,
+    build: impl FnOnce() -> Result<ItemCatalog, GameError>,
+) -> Result<CatalogLoad, GameError> {
+    let source = catalog_source(install)?;
+    if let Some(catalog) = cache.and_then(|p| read_cache(p, &source)) {
+        return Ok(CatalogLoad {
+            catalog,
+            from_cache: true,
+            cache_error: None,
+        });
+    }
+    let mut catalog = build()?;
+    catalog.source = source;
+    let cache_error = cache
+        .and_then(|p| write_cache(p, &catalog).err())
+        .map(|e| e.to_string());
+    Ok(CatalogLoad {
+        catalog,
+        from_cache: false,
+        cache_error,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_quoted_fields_and_line_endings() {
-        let rows =
-            parse_csv("\u{feff}Key,English\r\nA,\"x, \"\"y\"\"\nz\"\r\nB,plain\n\n").unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                vec!["Key".to_owned(), "English".to_owned()],
-                vec!["A".to_owned(), "x, \"y\"\nz".to_owned()],
-                vec!["B".to_owned(), "plain".to_owned()],
-            ]
-        );
-        assert_eq!(parse_csv("a,b").unwrap(), vec![vec!["a", "b"]]);
-        assert_eq!(parse_csv("a,").unwrap(), vec![vec!["a", ""]]);
-        assert!(
-            parse_csv("a\n\nb,\"c")
-                .unwrap_err()
-                .contains("第 3 行：引号没有闭合")
-        );
-    }
-
-    #[test]
-    fn tolerates_loose_quoting() {
-        assert_eq!(
-            parse_csv("K, \"a, b\", c\nL,say \"hi\",\"x\"y\n").unwrap(),
-            vec![vec!["K", "a, b", " c"], vec!["L", "say \"hi\"", "xy"]]
-        );
-    }
-
-    #[test]
-    fn merges_sheets_by_language_name() {
-        let mut table = LocalizationTable::new();
-        assert!(LocalizationTable::looks_like_sheet(
-            b"\xEF\xBB\xBFKey,LangA,LangB\n"
-        ));
-        assert!(!LocalizationTable::looks_like_sheet(b"{\"Key\":1}"));
-        table
-            .add_sheet(b"Key,LangA,LangB\nThingOne,One A,One B\nThingTwo,Two A,\n")
-            .unwrap();
-        table
-            .add_sheet(b"Key,LangB,LangC\nThingOne,dup,dup\nThingThree,Three B,Three C\n")
-            .unwrap();
-        assert_eq!(table.languages(), ["LangA", "LangB", "LangC"]);
-        assert_eq!(table.duplicates, 1);
-        let one = table.text("ThingOne").unwrap();
-        assert_eq!(one.get("LangB").map(String::as_str), Some("One B"));
-        assert!(!one.contains_key("LangC"));
-        let two = table.text("ThingTwo").unwrap();
-        assert_eq!(two.len(), 1);
-        let three = table.text("ThingThree").unwrap();
-        assert_eq!(three.get("LangC").map(String::as_str), Some("Three C"));
-        assert!(!three.contains_key("LangA"));
-        assert!(table.text("Missing").is_none());
-
-        assert!(table.add_sheet(b"Name,LangA\n").is_err());
-        assert!(table.add_sheet(b"Key\n").is_err());
-        assert!(table.add_sheet(b"").is_err());
-        assert!(table.add_sheet(&[0xFF, 0xFE]).is_err());
-    }
-
-    #[test]
-    fn derives_the_most_common_prefix() {
-        let keys = [
-            "Group.StatA",
-            "Group.StatB",
-            "Other.StatA",
-            "StatA.Desc",
-            "Unrelated",
-        ];
-        let names: BTreeSet<&str> = ["StatA", "StatB", "StatC"].into_iter().collect();
-        assert_eq!(derive_prefix(keys, &names), Some(("Group.".to_owned(), 2)));
-        let assets: BTreeSet<&str> = ["SwordOne", "Shield"].into_iter().collect();
-        assert_eq!(
-            derive_prefix(["SwordOne", "SwordOne.Desc", "Shield"], &assets),
-            Some((String::new(), 2))
-        );
-        assert_eq!(derive_prefix(["Nothing"], &assets), None);
-    }
-
-    #[test]
-    fn selects_serialized_file_names() {
-        let dir =
-            std::env::temp_dir().join(format!("deskrawl-catalog-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in [
-            "globalgamemanagers",
-            "resources.assets",
-            "resources.assets.resS",
-            "level0",
-            "levelX",
-            "boot.config",
-        ] {
-            std::fs::write(dir.join(name), b"").unwrap();
-        }
-        let names: Vec<String> = serialized_file_paths(&dir)
-            .unwrap()
-            .iter()
-            .map(|p| file_key(p))
-            .collect();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(names, ["globalgamemanagers", "level0", "resources.assets"]);
-    }
-}
+mod tests;

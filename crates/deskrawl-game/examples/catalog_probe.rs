@@ -16,13 +16,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use deskrawl_core::ItemCatalog;
 use deskrawl_game::assets::{CLASS_MONO_BEHAVIOUR, SerializedFile};
 use deskrawl_game::il2cpp::{RuntimeOffsets, read_class, type_info_usage};
 use deskrawl_game::item_catalog::{
-    DATA_DIR, ItemCatalog, build_item_catalog, serialized_file_paths,
+    CatalogBuild, CatalogInputs, DATA_DIR, build_item_catalog, serialized_file_paths,
 };
 use deskrawl_game::model::FieldInfo;
 use deskrawl_game::process::{find_game_process, read_bytes, read_u32, read_u64};
+use deskrawl_game::script_layout::FieldShape;
 use deskrawl_game::{
     GameConnection, GameInstall, GameModel, GameProcess, LogicalKey, LogicalTypes, enum_catalog,
     identify,
@@ -88,7 +90,7 @@ fn name_in(catalog: &ItemCatalog, asset: &str, language: &str) -> String {
     catalog
         .definitions
         .get(asset)
-        .and_then(|d| d.names.get(language))
+        .and_then(|d| d.get(language))
         .cloned()
         .unwrap_or_else(|| "（无）".to_owned())
 }
@@ -121,10 +123,11 @@ fn report_files(install: &GameInstall) -> Result<(), Error> {
     Ok(())
 }
 
-fn report_catalog(catalog: &ItemCatalog, stat_constants: &[(String, i64)], samples: usize) {
+fn report_catalog(build: &CatalogBuild, stat_constants: &[(String, i64)], samples: usize) {
+    let catalog = &build.catalog;
     let enums_stat = stat_constants.len();
     println!("\n== 文件路线：物品目录 ==");
-    let s = &catalog.stats;
+    let s = &build.stats;
     println!(
         "资源文件 {}，本地化表 {}，键 {}（跨表重复 {}）",
         s.files, s.sheets, s.keys, s.duplicate_keys
@@ -135,20 +138,24 @@ fn report_catalog(catalog: &ItemCatalog, stat_constants: &[(String, i64)], sampl
         catalog.languages.join("、")
     );
     println!(
-        "物品键前缀 {:?}，属性键前缀 {:?}",
-        catalog.item_key_prefix, catalog.stat_key_prefix
+        "默认语言 {:?}；组合显示名：解锁 {}，远古 {}；组合字段未解析 {}；备用表 {}",
+        catalog.default_language(),
+        s.composed_unlock,
+        s.composed_ancient,
+        s.unresolved_links,
+        s.fallback_table
     );
     let total = catalog.definitions.len();
     let named = |language: &str| {
         catalog
             .definitions
             .values()
-            .filter(|d| d.names.contains_key(language))
+            .filter(|d| d.contains_key(language))
             .count()
     };
     let mut per_file: BTreeMap<&str, usize> = BTreeMap::new();
-    for d in catalog.definitions.values() {
-        *per_file.entry(d.file.as_str()).or_default() += 1;
+    for (file, _) in build.locations.values() {
+        *per_file.entry(file.as_str()).or_default() += 1;
     }
     println!(
         "物品定义 {total}（资源名重复 {}），分布 {:?}",
@@ -159,7 +166,7 @@ fn report_catalog(catalog: &ItemCatalog, stat_constants: &[(String, i64)], sampl
         catalog
             .definitions
             .values()
-            .filter(|d| !d.names.is_empty())
+            .filter(|d| !d.is_empty())
             .count(),
         named(CHINESE),
         named(ENGLISH)
@@ -182,7 +189,7 @@ fn report_catalog(catalog: &ItemCatalog, stat_constants: &[(String, i64)], sampl
     let missing: Vec<&str> = catalog
         .definitions
         .iter()
-        .filter(|(_, d)| d.names.is_empty())
+        .filter(|(_, d)| d.is_empty())
         .map(|(k, _)| k.as_str())
         .take(samples)
         .collect();
@@ -192,12 +199,11 @@ fn report_catalog(catalog: &ItemCatalog, stat_constants: &[(String, i64)], sampl
         missing.join("、")
     );
     for (asset, d) in catalog.definitions.iter().take(samples) {
+        let (file, path_id) = build.locations.get(asset).cloned().unwrap_or_default();
         println!(
-            "  {asset}（{}:{}）→ {} / {}",
-            d.file,
-            d.path_id,
-            d.names.get(CHINESE).map_or("（无）", String::as_str),
-            d.names.get(ENGLISH).map_or("（无）", String::as_str)
+            "  {asset}（{file}:{path_id}）→ {} / {}",
+            d.get(CHINESE).map_or("（无）", String::as_str),
+            d.get(ENGLISH).map_or("（无）", String::as_str)
         );
     }
     for (stat, t) in catalog.stat_names.iter().take(samples) {
@@ -255,23 +261,41 @@ fn report_layout(model: &GameModel, definition: u32) -> Result<(), Error> {
     Ok(())
 }
 
+/// 由 metadata 推导的各物品定义脚本的序列化布局（`?` 表示形状无法推导）。
+fn report_script_layouts(inputs: &CatalogInputs) {
+    println!("\n== 物品定义脚本的序列化布局（metadata 推导） ==");
+    println!("显示名组合字段：{:?}", inputs.display);
+    for ((class, _, _), layout) in &inputs.scripts {
+        let fields: Vec<String> = layout
+            .fields
+            .iter()
+            .map(|(name, shape)| match shape {
+                Some(FieldShape::Fixed(n)) => format!("{name}:{n}"),
+                Some(FieldShape::Array(n)) => format!("{name}:[{n}]"),
+                None => format!("{name}:?"),
+            })
+            .collect();
+        println!("{class}：{}", fields.join(" "));
+    }
+}
+
 /// 资源文件中物品定义托管字段开头的“图标引用、类型、品质”（按 Unity 序列化规则：PPtr 为
 /// 4 字节文件序号加 8 字节 path ID，枚举为 4 字节整数）。
 fn file_leading_fields(
     install: &GameInstall,
-    catalog: &ItemCatalog,
+    build: &CatalogBuild,
 ) -> Result<HashMap<String, (i32, i32)>, Error> {
     let mut files = HashMap::new();
     let mut out = HashMap::new();
-    for (asset, d) in &catalog.definitions {
-        if !files.contains_key(&d.file) {
-            let path = install.root.join(DATA_DIR).join(&d.file);
-            files.insert(d.file.clone(), SerializedFile::open(&path)?);
+    for (asset, (file_name, path_id)) in &build.locations {
+        if !files.contains_key(file_name) {
+            let path = install.root.join(DATA_DIR).join(file_name);
+            files.insert(file_name.clone(), SerializedFile::open(&path)?);
         }
-        let Some(file) = files.get(&d.file) else {
+        let Some(file) = files.get(file_name) else {
             continue;
         };
-        let Some(object) = file.object(d.path_id) else {
+        let Some(object) = file.object(*path_id) else {
             continue;
         };
         let behaviour = file.mono_behaviour(object)?;
@@ -493,8 +517,9 @@ fn report_live(
     install: &GameInstall,
     model: &GameModel,
     logical: &LogicalTypes,
-    catalog: &ItemCatalog,
+    build: &CatalogBuild,
 ) -> Result<(), Error> {
+    let catalog = &build.catalog;
     println!("\n== 内存路线（只读） ==");
     let pid = find_game_process(args.pid)?;
     let process = GameProcess::open(pid)?;
@@ -547,7 +572,7 @@ fn report_live(
     // 用内存中的托管字段核对文件中解析出的开头字段，验证“键 = 资源名”与文件布局。
     let type_at = offset_of(&def_fields, |f| f.name == "Type", "Type")?;
     let rarity_at = offset_of(&def_fields, |f| f.name == "Rarity", "Rarity")?;
-    let file_fields = file_leading_fields(install, catalog)?;
+    let file_fields = file_leading_fields(install, build)?;
     let (mut same, mut differ) = (0, 0);
     for (&pointer, key) in &by_pointer {
         let Some(&(file_type, file_rarity)) = file_fields.get(key) else {
@@ -659,7 +684,7 @@ fn report_live(
             if catalog
                 .definitions
                 .get(asset)
-                .is_some_and(|d| d.names.contains_key(CHINESE))
+                .is_some_and(|d| d.contains_key(CHINESE))
             {
                 with_zh += 1;
             }
@@ -719,13 +744,9 @@ fn read_localization(
         for (k, v) in entries {
             texts.insert(live.string(k)?, live.string(v)?);
         }
-        let prefix = catalog.item_key_prefix.clone().unwrap_or_default();
         let (mut same, mut differ, mut absent) = (0, 0, 0);
         for (asset, d) in &catalog.definitions {
-            match (
-                texts.get(&format!("{prefix}{asset}")),
-                d.names.get(&language),
-            ) {
+            match (texts.get(asset), d.get(&language)) {
                 (Some(m), Some(f)) if m == f => same += 1,
                 (Some(_), Some(_)) => differ += 1,
                 _ => absent += 1,
@@ -745,9 +766,9 @@ fn run(args: &Args) -> Result<(), Error> {
     let model = GameModel::load(&install)?;
     let logical = identify(&model)?;
     let enums = enum_catalog(&model, &logical)?;
-    let catalog = build_item_catalog(&install, &model, &logical, &enums)?;
+    let build = build_item_catalog(&install, &model, &logical, &enums)?;
     report_catalog(
-        &catalog,
+        &build,
         enums.constants(deskrawl_core::EnumKind::Stat),
         args.samples,
     );
@@ -755,8 +776,9 @@ fn run(args: &Args) -> Result<(), Error> {
         .get(LogicalKey::ItemDefinition)
         .ok_or("缺少物品定义")?;
     report_layout(&model, definition)?;
+    report_script_layouts(&CatalogInputs::from_model(&model, &logical, &enums)?);
     if args.live {
-        if let Err(err) = report_live(args, &install, &model, &logical, &catalog) {
+        if let Err(err) = report_live(args, &install, &model, &logical, &build) {
             println!("内存路线未完成：{err}");
         }
     } else {
