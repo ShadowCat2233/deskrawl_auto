@@ -288,6 +288,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskrawl-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "deskrawl-game"
 version = "0.1.0"
 dependencies = [

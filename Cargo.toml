@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/deskrawl-adapt",
     "crates/deskrawl-adapt-cli",
+    "crates/deskrawl-core",
     "crates/deskrawl-game",
     "crates/deskrawl-http",
     "crates/deskrawl-store",
