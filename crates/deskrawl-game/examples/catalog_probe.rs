@@ -563,6 +563,34 @@ fn report_live(
     }
     println!("内存与文件中的“类型、品质”字段：一致 {same}，不一致 {differ}");
 
+    // 只凭快照已有的 5 个物品定义字段能否区分物品定义。
+    let snapshot_fields = [
+        "Type",
+        "EquipSlot",
+        "Rarity",
+        "UsableClasses",
+        "MaxStackSize",
+    ];
+    let mut offsets = Vec::new();
+    for name in snapshot_fields {
+        offsets.push(offset_of(&def_fields, |f| f.name == name, name)?);
+    }
+    let mut groups: HashMap<Vec<u32>, usize> = HashMap::new();
+    for &pointer in by_pointer.keys() {
+        let mut tuple = Vec::new();
+        for &at in &offsets {
+            tuple.push(read_u32(&process, pointer + at)?);
+        }
+        *groups.entry(tuple).or_default() += 1;
+    }
+    let unique = groups.values().filter(|&&n| n == 1).count();
+    println!(
+        "只用快照的 5 个定义字段：{} 个物品定义分成 {} 组，能唯一确定的 {unique} 个，最大的一组 {} 个",
+        by_pointer.len(),
+        groups.len(),
+        groups.values().max().copied().unwrap_or(0)
+    );
+
     // 本地化管理器：唯一一个有 Dictionary<string, Dictionary<string, string>> 静态字段的类。
     let loc_type = "System.Collections.Generic.Dictionary<System.String, System.Collections.Generic.Dictionary<System.String, System.String>>";
     let loc = unique_type(model, "本地化管理器类型", |_, fields| {
