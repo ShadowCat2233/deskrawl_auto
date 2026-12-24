@@ -31,10 +31,13 @@ pub struct BuiltinKey {
     pub public_key: &'static str,
 }
 
-/// 内置默认信任项（D-014）。项目适配包公钥（`id = "deskrawl-auto-project"`）由维护者流程
-/// 生成后写入（D-017）；在此之前列表为空。只在信任库文件不存在时作为默认内容，用户删除后
-/// 不会自动恢复。
-pub const BUILTIN_TRUSTED_KEYS: &[BuiltinKey] = &[];
+/// 内置默认信任项（D-014）。项目适配包公钥由维护者离线保管私钥（D-017）。只在信任库文件
+/// 不存在时作为默认内容，用户删除后不会自动恢复。
+pub const BUILTIN_TRUSTED_KEYS: &[BuiltinKey] = &[BuiltinKey {
+    id: "deskrawl-auto-project",
+    label: "deskrawl_auto 项目适配包签名",
+    public_key: "Nl4UUPZySbRWgmnlytQ2Gl7DwhiXrvgLccrg5klBYmg=",
+}];
 
 /// 信任库中的一把公钥。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,16 +263,13 @@ mod tests {
     }
 
     #[test]
-    fn builtin_list_is_empty_and_handled() {
-        assert!(BUILTIN_TRUSTED_KEYS.is_empty());
-        assert!(
-            TrustStore::builtin("2026-12-24T00:00:00Z")
-                .unwrap()
-                .keys()
-                .is_empty()
-        );
+    fn builtin_list_contains_project_key() {
+        assert_eq!(BUILTIN_TRUSTED_KEYS.len(), 1);
+        let store = TrustStore::builtin("2026-12-24T00:00:00Z").unwrap();
+        assert_eq!(store.keys().len(), 1);
+        assert_eq!(store.keys()[0].id, "deskrawl-auto-project");
         let missing = std::env::temp_dir().join("deskrawl-adapt-no-such-trust.toml");
-        assert!(TrustStore::load(&missing).unwrap().keys().is_empty());
+        assert_eq!(TrustStore::load(&missing).unwrap().keys().len(), 1);
     }
 
     #[test]

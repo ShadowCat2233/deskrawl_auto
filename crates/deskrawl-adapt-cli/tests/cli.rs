@@ -381,7 +381,7 @@ fn trust_commands_use_the_data_directory_by_default() {
     assert_eq!(code(&list), 0, "{}", stderr(&list));
     let value: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(value["exists"], false);
-    assert_eq!(value["keys"].as_array().map(Vec::len), Some(0));
+    assert_eq!(value["keys"].as_array().map(Vec::len), Some(1));
     assert!(!data_dir.exists(), "只读命令不创建数据目录");
 
     let public = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
@@ -423,7 +423,7 @@ fn trust_commands_use_the_data_directory_by_default() {
     assert_eq!(code(&remove), 0, "{}", stderr(&remove));
     let list = cli!("trust", "list", "--data-dir", data_dir, "--json");
     let value: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
-    assert_eq!(value["keys"].as_array().map(Vec::len), Some(0));
+    assert_eq!(value["keys"].as_array().map(Vec::len), Some(1));
     assert_eq!(
         code(&cli!(
             "trust",

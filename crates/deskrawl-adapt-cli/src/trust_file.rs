@@ -158,7 +158,8 @@ mod tests {
         let dir = temp_dir("explicit");
         let path = dir.join("trust.toml");
         let location = TrustLocation::Explicit(path.clone());
-        assert!(location.load().unwrap().keys().is_empty());
+        let builtin = deskrawl_adapt::BUILTIN_TRUSTED_KEYS.len();
+        assert_eq!(location.load().unwrap().keys().len(), builtin);
         location.update(|t| Ok(t.add(key("alice"))?)).unwrap();
         assert!(
             !dir.read_dir()
@@ -178,7 +179,7 @@ mod tests {
             })
             .count();
         assert_eq!(backups, 1);
-        assert_eq!(location.load().unwrap().keys().len(), 2);
+        assert_eq!(location.load().unwrap().keys().len(), builtin + 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -196,9 +197,16 @@ mod tests {
         let text = std::fs::read_to_string(location.path()).unwrap();
         assert!(text.contains("schema = 1"), "{text}");
         let loaded = location.load().unwrap();
-        assert_eq!(loaded.keys()[0].id, "alice");
+        assert!(loaded.keys().iter().any(|k| k.id == "alice"));
         location.update(|t| Ok(t.remove("alice")?)).unwrap();
-        assert!(location.load().unwrap().keys().is_empty());
+        assert!(
+            !location
+                .load()
+                .unwrap()
+                .keys()
+                .iter()
+                .any(|k| k.id == "alice")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
