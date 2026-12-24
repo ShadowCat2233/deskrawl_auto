@@ -9,7 +9,8 @@
 | M2 | `deskrawl-store` | 原子替换中途失败不损坏原文件；备份可恢复；迁移幂等 |
 | M3 | `deskrawl-game` 只读：进程、模块、PE、IL2CPP metadata、物品对象读取 | `generate --dry-run` 列出布局；真实游戏只读快照摘要与游戏界面人工核对 |
 | M4 | `deskrawl-adapt` + CLI | keygen→pack→sign→verify 往返；任一字节篡改、错误密钥、多余条目、游戏指纹不符均失败 |
-| M5 | `deskrawl-core` 规则引擎、物品目录、快照 | 三值判定属性测试；夹具快照预览测试 |
+| M5a | `deskrawl-core` 规则引擎、枚举目录、快照转换与预览（见 `core-spec.md`） | 三值判定属性测试；可达性与暴力枚举一致；夹具快照预览测试 |
+| M5b | 物品显示名与本地化：技术预研后实现 | 预研结论记录；实时快照中物品可显示名称 |
 | M6 | `deskrawl-app` 与原创前端，发布 v0.1（只读功能） | 只装 WebView2 运行时的干净 Windows 上启动并显示背包 |
 | M7 | 写操作：锁定、搬移 | 每个动作有意图→执行→读回核验回执；`--dry-run` |
 | M8 | `deskrawl-managed` | 模拟后端跑完一轮；任一步注入失败可暂停、恢复、回滚 |
