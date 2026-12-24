@@ -1,0 +1,6 @@
+{
+  "entries": [
+    { "key": "inventory_instance", "type_key": "inventory", "field": "Instance" },
+    { "key": "item_registry_table", "type_key": "item_registry", "field": "items" }
+  ]
+}

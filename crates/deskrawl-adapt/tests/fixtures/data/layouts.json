@@ -1,0 +1,32 @@
+{
+  "types": [
+    {
+      "key": "inventory",
+      "namespace": "",
+      "name": "Inventory",
+      "fields": [
+        { "name": "Instance", "offset": 0, "type": "Inventory", "token": 67108865, "static": true },
+        { "name": "slots", "offset": 16, "type": "System.Collections.Generic.List<InventorySlot>", "token": 67108866, "static": false },
+        { "name": "gold", "offset": 24, "type": "System.Int32", "token": 67108867, "static": false }
+      ]
+    },
+    {
+      "key": "slot",
+      "namespace": "",
+      "name": "InventorySlot",
+      "fields": [
+        { "name": "item", "offset": 16, "type": "Game.Items.ItemInstance", "token": 67108868, "static": false },
+        { "name": "count", "offset": 24, "type": "System.Int32", "token": 67108869, "static": false }
+      ]
+    },
+    {
+      "key": "item_registry",
+      "namespace": "Game.Items",
+      "name": "Registry",
+      "fields": [
+        { "name": "items", "offset": 8, "type": "System.Collections.Generic.Dictionary<System.String, Game.Items.ItemData>", "token": 67108870, "static": true },
+        { "name": "cache", "offset": -1, "type": "System.Object", "token": 67108871, "static": true }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "enums": [
+    { "key": "rarity", "name": "Rarity", "values": [["Common", 0], ["Rare", 1], ["Legendary", 3]] }
+  ]
+}
