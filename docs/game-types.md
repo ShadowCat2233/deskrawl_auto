@@ -125,6 +125,118 @@
 
   显式布局的类型不检查重叠与对齐，自定义打包的类型不检查对齐。
 
+## M3b：运行时读取
+
+本节记录 M3b 如何在运行中的游戏里找到逻辑类型并读取快照。同样**不写偏移数值**：运行时结构偏移在每次连接时从 `GameAssembly.dll` 的导出函数中推导，字段偏移来自上文的 M3a 布局。
+
+### 进程访问
+
+- 用 Toolhelp 进程快照按映像名 `Deskrawl.exe` 查找进程（只取 PID 与名称）。找到零个、多个，或 `--pid` 指定的进程不是游戏时报错。
+- 打开进程只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`，从不写入、注入或挂起游戏。
+- 模块列表不用 `EnumProcessModules`（它需要更高权限），而是读取目标进程 PEB 中的加载器链表。PEB 地址由 `NtQueryInformationProcess(ProcessBasicInformation)` 取得，结构按 Windows SDK `winternl.h` 中公开的 x64 定义。
+- 进程映像与 `GameAssembly.dll` 的路径都必须位于游戏安装目录内（规范化后比较）。
+- 内存中 `GameAssembly.dll` 的 PE 头必须与磁盘文件逐项相同：时间戳、入口点、映像大小、校验和、节数，否则报 `ModuleMismatch`。
+
+### 运行时结构偏移（推导方法）
+
+运行时类对象、字段记录、数组与字符串的内部布局属于 IL2CPP 运行时的私有实现，会随 Unity 版本变化，因此不写死。连接时用 iced-x86 反汇编 `GameAssembly.dll` 的公开导出函数：
+
+- 单字段读取函数，形如“从第一个参数加固定位移处读取后返回”：
+  - `il2cpp_class_get_name`、`il2cpp_class_get_namespace`、`il2cpp_class_get_parent`、`il2cpp_class_get_element_class`
+  - `il2cpp_class_get_static_field_data`、`il2cpp_class_get_type_token`、`il2cpp_class_instance_size`
+  - `il2cpp_class_num_fields`、`il2cpp_array_element_size`
+  - `il2cpp_field_get_name`、`il2cpp_field_get_parent`、`il2cpp_field_get_offset`
+  - `il2cpp_object_get_class`、`il2cpp_array_length`、`il2cpp_string_length`、`il2cpp_string_chars`
+
+  每个函数的位移就是对应成员的位置。跳转桩会先跟随到真正的函数体。
+- `il2cpp_array_object_header_size` 直接返回常量，即数组数据的起点。
+- `il2cpp_class_get_fields` 是迭代器：从中识别字段数组指针的读取位置、与字段数比较的读取，以及迭代步长（字段记录大小）。
+- 推导结果要通过合理性检查：位移互不冲突、对齐、在合理范围内，否则报 `RuntimeLayout`，不会猜测。
+
+### 定位运行时类
+
+- **类型信息引用槽**：IL2CPP 在 `GameAssembly.dll` 的可写数据节中，为代码用到的每个类型保留一个 8 字节引用槽。文件中的初始值是编码值，标记为“类型信息”用途，并带有该类型的 byval `Il2CppType` 序号，最低位为 1。游戏第一次用到该类型时，把槽改写为 `Il2CppClass*`（对齐指针，最低位为 0）。
+  - M3b 在磁盘文件中按逻辑类型的 byval 类型序号找出这些槽。
+  - 连接时读取进程中槽的当前值：若已是指针，就作为候选类对象。同一类型的多个槽指向不同对象时报错。
+- **由对象取得**：某个类型的槽尚未初始化，或文件中没有槽时（本机版本的 `item_definition` 没有槽），在读取时由对象的类指针取得：
+  - 格子数组的元素类得到 `slot`，词条数组的元素类得到 `affix`；
+  - 物品定义沿父类链查找，以兼容子类。
+- 容器与物品注册表必须在连接时定位，因为读取单例要用到它们的静态区。其余类型可以延迟取得。
+
+### 核对规则（与 M3a 不一致即中止）
+
+每个运行时类在使用前都逐项核对，结果缓存，不一致时报 `RuntimeTypeMismatch` 并中止整个连接或快照：
+
+- 类名、命名空间、类型 token、实例大小（引用类型含对象头；值类型为装箱大小）、字段数；
+- 按声明顺序逐个字段核对：
+  - 字段名相同；
+  - 字段记录的所属类指针指向该类；
+  - 运行时偏移等于 M3a 偏移。值类型的实例字段，运行时报告装箱偏移，因此按 M3a 偏移加对象头大小比较。常量与线程静态字段不比较偏移。
+
+本机版本上，8 个逻辑类型全部定位并通过核对：
+
+- 容器、注册表、装备实例、属性枚举由引用槽定位；
+- 格子、物品定义、词条由对象取得。
+
+### 字段角色
+
+读取计划（`plan.rs`）从 M3a 布局中按规则为每个字段确定用途。字段名属于游戏的公开字段名，随版本变化时会报错，不会猜测：
+
+| 逻辑键 | 取得方式 |
+| --- | --- |
+| 容器 | 类型为自身的静态字段（单例）、元素为格子的数组字段 |
+| 格子 | 唯一的物品定义引用、唯一的 `string`（uid）；`int` 与 `bool` 各有一个时按类型取，多个时按名称 `Count`、`Locked` 取 |
+| 物品定义 | `Type`、`EquipSlot`、`Rarity`（基础品质）、`UsableClasses`、`MaxStackSize` |
+| 装备实例 | `ItemLevel`、`Rarity`、`Locked`、`Modifiers`；可选 `UpgradeLevel`、`IsAncient`、`IsBlackMist` |
+| 词条 | 按声明顺序的三个字段：属性、数值类型、数值包装 |
+| 数值包装 | `hash`、`hiddenValue`、`currentCryptoKey`、`fakeValue` |
+| 注册表 | `Dictionary<string, 装备实例>` 静态字段；条目数组、已用条目数、条目内 key/value 的位置与条目大小都取自运行时 `Dictionary`2` 及其 `Entry` 的字段表 |
+
+### 快照字段
+
+快照结构见 `docs/game-spec.md` 第 3.3 节。实现上的说明：
+
+- `slots` 只列出非空格子：格子对象引用为空，或物品引用为空的都不列出。`slot_count` 是数组长度。
+- `instance` 由格子的 `uid` 在注册表中查得；没有 uid（可堆叠材料与宝石）或注册表中查不到时为 `null`。注册表的键就是格子的 uid。装备实例自己的 `InstanceId` 字段是另一个 ID，不参与匹配。
+- 装备实例额外输出 `upgrade_level`、`is_ancient`、`is_black_mist`，对应字段不存在时省略。
+- **资源名 `asset` 被省略**：资源名是 Unity 原生对象的名称，不是 `ItemData` 的托管字段，M3a 布局中没有它的偏移。要读取它，需要依赖 Unity 原生对象的私有布局，超出本规范的只读托管数据范围。
+- 词条 `value` 为解码后的 `float`（以 `f64` 表示，数值与游戏中完全相同）。完整性校验失败时为 `null`，同时在该格子的 `issues` 中记录。
+
+### 一致性
+
+一次读取期间记录读到的每一段原始字节（地址与内容）。读完后逐段重新读取比对，任何一段不同或已不可读，就丢弃结果重新读取。首次读取之后最多重试 3 次，即最多 4 次读取，仍不一致时报 `SnapshotChanged`。单个格子的读取失败只记入该格子的 `issues`，并令 `complete` 为 `false`，不影响其他格子。
+
+### 词条数值 `ObscuredFloat` 的解码（推导过程）
+
+**来源方法。** `StatModifier.Value` 的类型是第三方防篡改库（`ACTk.Runtime.dll`，命名空间 `CodeStage.AntiCheat.ObscuredTypes`）中的 `ObscuredFloat` 结构体，字段为 `hash`、`hiddenValue`、`currentCryptoKey`、`fakeValue`、`hiddenValueOldByte4`。
+
+- 从 metadata 找到该类型的隐式转换方法 `op_Implicit(ObscuredFloat) → Single`。
+- 经 `ACTk.Runtime.dll` 的 `Il2CppCodeGenModule` 方法指针表，得到它的机器码地址。
+- 用 iced-x86 反汇编（`examples/obscured_analysis.rs`）。该方法只调用一个实例方法（取解密值），解码算法就是这个实例方法的逻辑。
+
+**算法。** 以下各量均为 32 位：
+
+1. 若 `hash`、`hiddenValue`、`currentCryptoKey` 全为 0，说明是默认值结构体，值为 `0.0`。游戏此时会就地初始化，只读方不做任何改动，按默认值处理。
+2. 交换 `hiddenValue` 的第 1 与第 2 字节（从最低字节 0 起计）。
+3. 结果与 `currentCryptoKey` 异或，得到 `float` 的位模式。
+4. 完整性校验：对第 3 步得到的位模式，按小端 4 字节做 FNV-1a 的变体。
+   - 初值为标准 FNV-1a 32 位初值加 1，乘数为标准 FNV 32 位素数减 1。
+   - 每字节先异或再乘。
+   - 最后将最低位置 1。
+
+   结果必须等于 `hash`，否则视为完整性校验失败，值为 `null`。
+
+`fakeValue` 只在库的作弊检测开启时才写入，是供作弊工具搜索的诱饵，不用于解码，也不作判断依据。
+
+**证据。**
+
+- 同一类型中，以加密值和密钥为参数的两个静态辅助方法正好互逆：一个先异或再交换字节，一个先交换字节再异或，与第 2、3 步一致。
+- 取解密值的方法在返回前调用一个以位模式为输入的校验方法，并把结果与 `hash` 比较。反汇编后，其常量与循环与第 4 步一致。
+- 本机实测：仓库中 81 件装备共 450 条词条，全部通过完整性校验。解码值与独立获得的参考快照全部一致。
+  - 其中 413 条位级相同。
+  - 其余 37 条仅差 `f64` 末位，原因是参考文件只保留 16 位有效数字；把这些参考值转回 `float` 后与解码值完全相同。
+- 单元测试用相同算法的逆运算（加密）构造数据，往返一致。篡改校验值会被检出。
+
 ## 参考资料
 
 只参考了公开的格式说明，所有代码均为独立编写：
@@ -134,3 +246,6 @@
 - Il2CppDumper（MIT 许可）的 README：IL2CPP 转储的总体流程（metadata 与二进制配合、注册结构的定位思路）。
 - Unity 官方文档：IL2CPP 脚本后端概述。
 - ECMA-335（CLI 标准）：元素类型编码、字段与类型属性标志、压缩整数编码。
+- iced-x86（MIT 许可）的公开 API 文档：x86-64 指令解码与操作数查询。
+- Windows SDK `winternl.h` 与 Microsoft Learn 上 `NtQueryInformationProcess`、`ReadProcessMemory`、`OpenProcess`（进程访问权限）的文档。
+- FNV 哈希的公开说明（Fowler–Noll–Vo，IETF draft-eastlake-fnv）：用于识别完整性校验所用的哈希族。
