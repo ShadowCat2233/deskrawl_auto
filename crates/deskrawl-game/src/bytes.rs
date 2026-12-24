@@ -43,6 +43,55 @@ pub(crate) fn u64_at(data: &[u8], offset: u64, context: &'static str) -> Result<
     array(data, offset, context).map(u64::from_le_bytes)
 }
 
+/// 顺序读取定长记录的游标。
+pub(crate) struct Cursor<'a> {
+    data: &'a [u8],
+    pos: u64,
+    context: &'static str,
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn new(data: &'a [u8], pos: u64, context: &'static str) -> Self {
+        Self { data, pos, context }
+    }
+
+    pub(crate) fn position(&self) -> u64 {
+        self.pos
+    }
+
+    pub(crate) fn u16(&mut self) -> Result<u16, GameError> {
+        let value = u16_at(self.data, self.pos, self.context)?;
+        self.pos += 2;
+        Ok(value)
+    }
+
+    pub(crate) fn u32(&mut self) -> Result<u32, GameError> {
+        let value = u32_at(self.data, self.pos, self.context)?;
+        self.pos += 4;
+        Ok(value)
+    }
+
+    /// 读取 IL2CPP 可变宽度索引（1、2 或 4 字节）；全 1 表示空索引。
+    pub(crate) fn index(&mut self, width: u8) -> Result<Option<u32>, GameError> {
+        let raw = match width {
+            1 => {
+                let v = slice(self.data, self.pos, 1, self.context)?[0];
+                (v != u8::MAX).then_some(u32::from(v))
+            }
+            2 => {
+                let v = u16_at(self.data, self.pos, self.context)?;
+                (v != u16::MAX).then_some(u32::from(v))
+            }
+            _ => {
+                let v = u32_at(self.data, self.pos, self.context)?;
+                (v <= i32::MAX as u32).then_some(v)
+            }
+        };
+        self.pos += u64::from(width);
+        Ok(raw)
+    }
+}
+
 /// 读取从 `offset` 开始、以 NUL 结尾的字节串（不含 NUL）。找不到 NUL 视为越界。
 pub(crate) fn cstr_at<'a>(
     data: &'a [u8],
@@ -92,6 +141,21 @@ mod tests {
         ));
         assert!(slice(&data, u64::MAX, 2, "t").is_err());
         assert!(u16_at(&data, 3, "t").is_err());
+    }
+
+    #[test]
+    fn cursor_reads_variable_width_indices() {
+        let data = [
+            0x05, 0xFF, 0x34, 0x12, 0xFF, 0xFF, 0x01, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let mut c = Cursor::new(&data, 0, "t");
+        assert_eq!(c.index(1).unwrap(), Some(5));
+        assert_eq!(c.index(1).unwrap(), None);
+        assert_eq!(c.index(2).unwrap(), Some(0x1234));
+        assert_eq!(c.index(2).unwrap(), None);
+        assert_eq!(c.index(4).unwrap(), Some(1));
+        assert_eq!(c.index(4).unwrap(), None);
+        assert!(c.u16().is_err());
     }
 
     #[test]

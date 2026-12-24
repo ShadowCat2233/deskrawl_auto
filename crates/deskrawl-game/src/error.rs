@@ -25,6 +25,26 @@ pub enum GameError {
         /// 数据总大小。
         size: u64,
     },
+    /// metadata 文件的魔数不是 `0xFAB11BAF`。
+    #[error("global-metadata.dat 的魔数 0x{found:08X} 不正确（应为 0xFAB11BAF）")]
+    BadMetadataMagic {
+        /// 文件中的魔数。
+        found: u32,
+    },
+    /// metadata 版本未经验证，拒绝按猜测的结构解析。
+    #[error("不支持 global-metadata.dat 版本 {found}（本程序只支持经过验证的版本 {supported}）")]
+    UnsupportedMetadataVersion {
+        /// 文件中的版本号。
+        found: i32,
+        /// 支持的版本号。
+        supported: i32,
+    },
+    /// metadata 内容与已知结构不一致。
+    #[error("global-metadata.dat 内容无效：{reason}")]
+    InvalidMetadata {
+        /// 原因。
+        reason: String,
+    },
     /// PE 文件格式不符合要求。
     #[error("GameAssembly.dll 不是有效的 x64 PE 文件：{reason}")]
     InvalidPe {

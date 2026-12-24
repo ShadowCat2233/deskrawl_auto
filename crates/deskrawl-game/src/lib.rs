@@ -5,7 +5,9 @@
 
 mod bytes;
 mod error;
+pub mod metadata;
 pub mod pe;
 
 pub use error::GameError;
+pub use metadata::Metadata;
 pub use pe::PeImage;

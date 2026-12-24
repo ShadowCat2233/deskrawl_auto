@@ -4,8 +4,8 @@
 
 use std::path::PathBuf;
 
-use deskrawl_game::PeImage;
 use deskrawl_game::pe::function_containing;
+use deskrawl_game::{Metadata, PeImage};
 
 const GAME_DIR_ENV: &str = "DESKRAWL_GAME_DIR";
 
@@ -17,6 +17,30 @@ fn game_dir(test: &str) -> Option<PathBuf> {
             None
         }
     }
+}
+
+#[test]
+fn parses_real_global_metadata() {
+    let Some(dir) = game_dir("parses_real_global_metadata") else {
+        return;
+    };
+    let path = dir.join("Deskrawl_Data/il2cpp_data/Metadata/global-metadata.dat");
+    let md = Metadata::open(&path).unwrap();
+    assert_eq!(
+        md.version(),
+        deskrawl_game::metadata::SUPPORTED_METADATA_VERSION
+    );
+    assert!(md.type_definitions().len() > 1000);
+    assert!(
+        md.images()
+            .iter()
+            .any(|i| md.string(i.name_index).unwrap() == "Assembly-CSharp.dll")
+    );
+    let object = md.find_types("System", "Object").unwrap();
+    assert_eq!(object.len(), 1);
+    let int32 = md.find_types("System", "Int32").unwrap();
+    assert_eq!(int32.len(), 1);
+    assert!(md.type_definition(int32[0]).unwrap().is_value_type());
 }
 
 #[test]
