@@ -53,3 +53,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - `deskrawl_auto` 可执行文件：`--port`、`--data-dir`、`--game-dir`、`--no-window`、`--offline`；以数据目录锁与命名事件实现单实例（第二个实例激活窗口后以 0 退出）；端口被占用时给出中文说明；tao + wry（WebView2）窗口只允许导航到本机服务，记住位置与大小，缺少 WebView2 运行时时提示官方下载页；原创窗口图标。
 - 错误码 `rule_invalid`、`conflict`、`not_connected`，以及错误响应的 `detail`、`errors` 字段（`docs/api.md` 第 5 节）。
 - 物品目录新增品质、物品类型与装备部位的显示名（`ItemCatalog.enum_labels`，本地化键前缀由数据推导，缓存 schema 升为 2）；标注后的预览为这三类枚举附加 `label`，`GET /api/v1/catalog` 同步提供。
+- `POST /api/v1/rules/capacity`：整体替换词条容量并对现有规则重新校验可达性，操作日志记为“修改词条容量”。
+- 原创前端（M6b，原生 JS 与 CSS，无构建链与 npm 依赖，内嵌进二进制）：背包与仓库网格（品质颜色与文字、等级、锁定、判定徽标、方向键导航、按判定/品质/名称筛选）与物品详情（词条与逐条规则解释）；规则列表（排序、启用开关、有效性）与编辑器（枚举选项来自物品目录、`≥`/`≤`/区间条件、命中数量步进器、逐条显示带路径的校验错误、草稿预览、导入导出）与词条容量编辑；适配来源、校验步骤与信任库管理（添加需二次确认）；日志分类、搜索与分页；设置、打开数据目录与按区块重置。事件经带令牌的 `fetch` 流读取，断线后指数退避重连（最长 30 秒）；会话失效时整页提示；浅色与深色主题；严格 CSP 下不使用内联脚本、内联样式或 `innerHTML`。
+- 前端纯函数的 `node:test` 测试（虚构数据），CI 新增对应任务。

@@ -49,7 +49,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --release --workspace --locked
 cargo deny check
+node --test "crates/deskrawl-http/web-tests/*.test.mjs"
 ```
+
+前端是原生 JS 与 CSS（`crates/deskrawl-http/web/`），没有构建步骤，也不引入 npm 依赖；纯函数放在 `logic.js`，用 Node 24 自带的 `node:test` 测试。
+
+The frontend is plain JS and CSS without a build step or npm dependencies; pure functions live in `logic.js` and are tested with Node 24's built-in `node:test`.
 
 ## 编码约定 / Coding conventions
 

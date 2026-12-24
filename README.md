@@ -12,7 +12,19 @@
 
 ### 状态
 
-当前处于 **M1（pre-alpha）**：仓库骨架、社区文件、CI，以及本机 HTTP 服务 `deskrawl-http`（安全中间件、`ping`、`shutdown`、内嵌首页）。尚无可供玩家使用的功能，暂无截图。
+当前处于 **M6（v0.1 预发布，只读）**：桌面窗口与原创前端已可用，能查看背包与仓库、编辑规则并预览判定结果。本版本只读取游戏数据，不会修改游戏；锁定、搬移等写操作在 M7 提供。
+
+### 使用
+
+1. 启动游戏并进入角色。
+2. 运行 `deskrawl_auto.exe`，在窗口右上角点击“连接游戏”。
+3. **背包**页显示背包与仓库的每个格子（名称、品质、等级、锁定、规则判定）；点击格子查看词条与逐条规则的判定解释，可按判定结果、品质或名称筛选。
+4. **规则**页新建或编辑规则：按容器、品质、类型、部位、职业、等级筛选，设置词条条件与命中数量。保存时会校验规则能否达成；“预览”显示当前快照中会命中的格子。规则可导入、导出为 JSON。
+5. **日志**页查看保存、导入、设置等操作记录；**设置**页切换物品名称语言、开关自动刷新、打开数据目录或按区块重置。
+
+常用命令行参数：`--no-window`（不开窗口，只启动本机服务并打印地址，供浏览器打开）、`--port <端口>`、`--data-dir <目录>`、`--game-dir <目录>`、`--offline`。
+
+规则、设置、备份与日志都保存在本机数据目录（默认 `%LOCALAPPDATA%\deskrawl_auto`），助手不会上传任何数据。
 
 ### 路线图
 
@@ -54,6 +66,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --release --workspace --locked
 cargo deny check
+node --test "crates/deskrawl-http/web-tests/*.test.mjs"
 ```
 
 ### 参与贡献
@@ -76,7 +89,19 @@ cargo deny check
 
 ### Status
 
-Currently at **M1 (pre-alpha)**: repository skeleton, community files, CI, and the local HTTP service `deskrawl-http` (security middleware, `ping`, `shutdown`, embedded index page). There are no player-facing features yet, and therefore no screenshots.
+Currently at **M6 (v0.1 pre-release, read-only)**: the desktop window and original frontend let you view your inventory and stash, edit rules and preview their verdicts. This version only reads game data and never modifies the game; write actions such as locking and moving arrive in M7. The interface is in Simplified Chinese; item names can be shown in any language the game ships.
+
+### Usage
+
+1. Start the game and enter a character.
+2. Run `deskrawl_auto.exe` and click the connect button in the top-right corner.
+3. The inventory tab shows every slot of the bag and stash (name, rarity, level, lock, rule verdict). Click a slot for its affixes and a per-rule explanation; filter by verdict, rarity or name.
+4. The rules tab creates and edits rules (container, rarity, type, slot, class and level filters, affix conditions, hit count). Saving checks that a rule can be satisfied; preview lists the slots it would match in the current snapshot. Rules import and export as JSON.
+5. The logs tab lists saved changes; the settings tab switches the item-name language, toggles auto refresh, opens the data folder and resets sections.
+
+Useful flags: `--no-window` (no window; start the local service and print its address for a browser), `--port <port>`, `--data-dir <dir>`, `--game-dir <dir>`, `--offline`.
+
+Rules, settings, backups and logs stay in the local data folder (default `%LOCALAPPDATA%\deskrawl_auto`); nothing is uploaded.
 
 ### Roadmap
 
@@ -108,6 +133,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --release --workspace --locked
 cargo deny check
+node --test "crates/deskrawl-http/web-tests/*.test.mjs"
 ```
 
 ### Contributing

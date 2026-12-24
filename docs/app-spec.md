@@ -112,6 +112,7 @@ trait GameBackend: Send + Sync {
 | POST | `/api/v1/rules/delete` | `{ids, expected_revision}` | 全部存在才删除，否则不改动，返回 404 |
 | POST | `/api/v1/rules/reorder` | `{ids, expected_revision}` | `ids` 必须是现有全部规则 id 的一个排列 |
 | POST | `/api/v1/rules/import` | `{document, mode: append\|replace, expected_revision}` | 整份文档先完整校验。`append` 时 id 冲突的规则自动改名为新 id 并在响应中列出。返回 `{imported, renamed}` |
+| POST | `/api/v1/rules/capacity` | `{affix_capacity, expected_revision}` | 整体替换词条容量（M6b）；现有规则随之重新校验可达性，错误路径相对整份文档（如 `rules[0].min_hits`）。日志事件 `capacity_saved`。返回 `{affix_capacity, revision}` |
 | GET | `/api/v1/rules/export` | — | 规则文档本身，`Content-Disposition: attachment; filename="rules.json"` |
 | POST | `/api/v1/rules/preview` | `{rule}` | 单条规则（未保存的草稿）对当前快照的预览，不写盘 |
 | GET | `/api/v1/adapt` | — | `{source, package?, steps?, sources:[...]}` |
@@ -180,7 +181,7 @@ deskrawl-adapt release-verify --public-key <base64> --in <SHA256SUMS> --sig <SHA
   - **适配**：当前来源、校验步骤结果、来源管理、信任库管理（添加时要求二次确认）。
   - **日志**：分类筛选、搜索、分页。
   - **设置**：语言（表中全部语言）、监控开关与间隔、网络开关、打开数据目录、按区块重置。
-- **事件**：通过 `EventSource` 订阅 `/events`。连接断开时指数退避重连，最长 30 秒。
+- **事件**：订阅 `/events`。连接断开时指数退避重连，最长 30 秒。`EventSource` 不能附加 `X-Assistant-Token` 请求头，因此实现改用 `fetch` 读取响应流并按 SSE 格式自行解析（M6b 实现决定）。
 - **令牌**：令牌失效（`session_expired`）时，整页显示“会话已失效，请重新打开助手页面”。
 - **安全**：
   - 只用 `textContent` 或 DOM API 插入文本，不使用 `innerHTML` 拼接数据；
