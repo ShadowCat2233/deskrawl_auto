@@ -7,6 +7,7 @@
 //!   对游戏进程只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`，从不写入。
 //! - M5a：从 metadata 构建规则引擎的枚举目录，并把快照转换为 `deskrawl_core::Snapshot`。
 
+pub mod assets;
 mod bytes;
 pub mod catalog;
 pub mod connection;
@@ -15,6 +16,7 @@ mod error;
 pub mod identify;
 pub mod il2cpp;
 pub mod install;
+pub mod item_catalog;
 pub mod layouts;
 pub mod metadata;
 pub mod model;

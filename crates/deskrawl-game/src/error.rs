@@ -271,6 +271,33 @@ pub enum GameError {
         /// 原因。
         reason: String,
     },
+    /// Unity 资源文件内容与已知格式不一致。
+    #[error("Unity 资源文件 {} 无效：{reason}", path.display())]
+    InvalidAssetFile {
+        /// 文件路径。
+        path: PathBuf,
+        /// 原因。
+        reason: String,
+    },
+    /// Unity 资源文件的格式版本未经验证，拒绝按猜测的结构解析。
+    #[error(
+        "不支持 Unity 资源文件 {} 的格式版本 {found}（本程序只支持经过验证的版本 {supported}）",
+        path.display()
+    )]
+    UnsupportedAssetVersion {
+        /// 文件路径。
+        path: PathBuf,
+        /// 文件中的版本号。
+        found: u32,
+        /// 支持的版本号。
+        supported: u32,
+    },
+    /// 无法从游戏资源文件建立物品目录。
+    #[error("无法建立物品目录：{reason}")]
+    CatalogData {
+        /// 原因。
+        reason: String,
+    },
     /// 多次重试后读取期间仍有变化。
     #[error("连续 {attempts} 次读取期间游戏数据都在变化，请稍后重试")]
     SnapshotChanged {

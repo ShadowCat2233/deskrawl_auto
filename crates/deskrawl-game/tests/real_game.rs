@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use deskrawl_core::EnumKind;
 use deskrawl_game::install::{GAME_ASSEMBLY, GLOBAL_METADATA};
+use deskrawl_game::item_catalog::build_item_catalog;
 use deskrawl_game::pe::function_containing;
 use deskrawl_game::{
     GameInstall, GameModel, LogicalKey, Metadata, PeImage, build_layouts, enum_catalog,
@@ -199,6 +200,34 @@ fn builds_enum_catalog_from_metadata() {
         catalog.value_of(EnumKind::Rarity, first_name),
         Some(*first_value)
     );
+}
+
+#[test]
+fn builds_item_catalog_from_asset_files() {
+    let Some(dir) = game_dir("builds_item_catalog_from_asset_files") else {
+        return;
+    };
+    let install = GameInstall::from_dir(&dir).unwrap();
+    let model = GameModel::load(&install).unwrap();
+    let logical = identify(&model).unwrap();
+    let enums = enum_catalog(&model, &logical).unwrap();
+    let catalog = build_item_catalog(&install, &model, &logical, &enums).unwrap();
+    let named = catalog
+        .definitions
+        .values()
+        .filter(|d| !d.names.is_empty())
+        .count();
+    println!(
+        "物品定义 {}，有显示名 {named}，语言 {}，属性名 {}/{}",
+        catalog.definitions.len(),
+        catalog.languages.len(),
+        catalog.stat_names.len(),
+        enums.constants(EnumKind::Stat).len()
+    );
+    assert!(!catalog.definitions.is_empty());
+    assert!(named * 2 > catalog.definitions.len());
+    assert!(catalog.languages.len() >= 2);
+    assert!(catalog.stat_names.len() * 2 > enums.constants(EnumKind::Stat).len());
 }
 
 #[test]
