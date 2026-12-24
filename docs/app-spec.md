@@ -106,7 +106,7 @@ trait GameBackend: Send + Sync {
 | POST | `/api/v1/game/disconnect` | `{}` | `{ok:true}` |
 | POST | `/api/v1/game/refresh` | `{}` | 202；重新读取快照 |
 | GET | `/api/v1/game/snapshot` | — | `{snapshot, preview}`。`preview` 是当前规则的预览，按设置的语言加上显示名（`label_preview`）。未连接时返回 409，code 为 `not_connected` |
-| GET | `/api/v1/catalog` | — | `{enums:{kind:[{name,value,label?}]}, languages, language}`。供规则编辑器的下拉框使用：属性的 `label` 来自物品目录，其他枚举只有常量名 |
+| GET | `/api/v1/catalog` | — | `{enums:{kind:[{name,value,label?}]}, languages, language}`。供规则编辑器的下拉框使用：属性、品质、物品类型与装备部位的 `label` 来自物品目录（见 `catalog-spec.md`），其他枚举只有常量名 |
 | GET | `/api/v1/rules` | — | 规则文档，以及每条规则的编译状态 `{id, valid, errors}` |
 | POST | `/api/v1/rules/save` | `{rule, expected_revision}` | 新增或按 `id` 替换一条规则。先按 `core-spec.md` 校验，包括可达性；失败返回 400，code 为 `rule_invalid`，附 `errors:[{path,message}]`。成功时经 store 原子保存（自动备份），返回 `{rule, revision}` |
 | POST | `/api/v1/rules/delete` | `{ids, expected_revision}` | 全部存在才删除，否则不改动，返回 404 |

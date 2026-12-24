@@ -103,6 +103,14 @@ fn labeled_fixture_preview_matches_expected_output() {
     let mut stripped = labeled.clone();
     for slot in &mut stripped.slots {
         slot.name = None;
+        if let Some(definition) = &mut slot.item.definition {
+            definition.item_type.label = None;
+            definition.equip_slot.label = None;
+            definition.base_rarity.label = None;
+        }
+        if let Some(instance) = &mut slot.item.instance {
+            instance.rarity.label = None;
+        }
         for affix in slot
             .item
             .instance
@@ -144,5 +152,32 @@ fn labeled_fixture_preview_matches_expected_output() {
             Some("Stat Alpha (elf)".to_owned()),
             Some("Stat Beta".to_owned())
         ]
+    );
+
+    // 品质与类型：所选语言 → English → 常量名。
+    let enum_labels = |p: &deskrawl_core::Preview| -> Vec<(Option<String>, Option<String>)> {
+        p.slots
+            .iter()
+            .filter_map(|s| s.item.definition.as_ref())
+            .map(|d| (d.base_rarity.label.clone(), d.item_type.label.clone()))
+            .collect()
+    };
+    let owned = |pairs: &[(&str, &str)]| -> Vec<(Option<String>, Option<String>)> {
+        pairs
+            .iter()
+            .map(|(r, t)| (Some((*r).to_owned()), Some((*t).to_owned())))
+            .collect()
+    };
+    assert_eq!(
+        enum_labels(&elvish),
+        owned(&[
+            ("Aran", "Weapon"),
+            ("Aran", "Weapon"),
+            ("RarityCommon", "TypeGem"),
+            ("Epic", "TypeArmor"),
+            ("Aran", "Weapon"),
+            ("Epic", "TypeArmor"),
+            ("RarityRare", "TypeArmor"),
+        ])
     );
 }

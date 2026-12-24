@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::EnumKind;
+
 /// 各语言的文本：语言名（本地化表的列名，原样保存）到文本；缺少或为空的语言不出现。
 pub type LocalizedText = BTreeMap<String, String>;
 
@@ -21,6 +23,10 @@ pub struct ItemCatalog {
     pub definitions: BTreeMap<String, LocalizedText>,
     /// 属性枚举常量名到各语言显示名。
     pub stat_names: BTreeMap<String, LocalizedText>,
+    /// 其他枚举（品质、物品类型、装备部位）的常量名到各语言显示名，按枚举种类分组；
+    /// 本地化表中找不到对应键的种类不出现。
+    #[serde(default)]
+    pub enum_labels: BTreeMap<EnumKind, BTreeMap<String, LocalizedText>>,
     /// 构建来源指纹。
     pub source: CatalogSource,
 }
@@ -73,6 +79,15 @@ impl ItemCatalog {
     /// 属性显示名：所选语言 → [`ENGLISH`]；都没有时为 `None`。
     pub fn stat_name(&self, constant: &str, language: &str) -> Option<&str> {
         pick(self.stat_names.get(constant)?, language)
+    }
+
+    /// 枚举常量的显示名：属性取 [`ItemCatalog::stat_name`]，其他种类取 `enum_labels`；
+    /// 所选语言 → [`ENGLISH`]；都没有时为 `None`。
+    pub fn enum_label(&self, kind: EnumKind, constant: &str, language: &str) -> Option<&str> {
+        if kind == EnumKind::Stat {
+            return self.stat_name(constant, language);
+        }
+        pick(self.enum_labels.get(&kind)?.get(constant)?, language)
     }
 }
 
@@ -144,6 +159,53 @@ mod tests {
         assert_eq!(c.item_name("Missing", "Elvish"), None);
         assert_eq!(c.stat_name("StatA", "Elvish"), Some("Elf A"));
         assert_eq!(c.stat_name("StatA", "English"), None);
+    }
+
+    #[test]
+    fn enum_labels_fall_back_to_english() {
+        let mut c = catalog(&["Elvish", "English"]);
+        c.enum_labels.entry(EnumKind::Rarity).or_default().insert(
+            "RarityEpic".to_owned(),
+            text(&[("Elvish", "Elf Epic"), ("English", "Epic")]),
+        );
+        c.stat_names
+            .insert("StatA".to_owned(), text(&[("English", "Stat A")]));
+        assert_eq!(
+            c.enum_label(EnumKind::Rarity, "RarityEpic", "Elvish"),
+            Some("Elf Epic")
+        );
+        assert_eq!(
+            c.enum_label(EnumKind::Rarity, "RarityEpic", "Dwarvish"),
+            Some("Epic")
+        );
+        assert_eq!(c.enum_label(EnumKind::Rarity, "RarityRare", "Elvish"), None);
+        assert_eq!(
+            c.enum_label(EnumKind::ItemType, "RarityEpic", "Elvish"),
+            None
+        );
+        assert_eq!(
+            c.enum_label(EnumKind::Stat, "StatA", "Elvish"),
+            Some("Stat A")
+        );
+    }
+
+    #[test]
+    fn enum_labels_are_optional_in_json() {
+        let json = r#"{"languages":[],"definitions":{},"stat_names":{},
+            "source":{"game_build":null,"metadata_sha256":"","files":[]}}"#;
+        let parsed: ItemCatalog = serde_json::from_str(json).unwrap();
+        assert!(parsed.enum_labels.is_empty());
+        let mut c = catalog(&["English"]);
+        c.enum_labels
+            .entry(EnumKind::EquipSlot)
+            .or_default()
+            .insert("SlotHand".to_owned(), text(&[("English", "Hand")]));
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(
+            text.contains(r#""enum_labels":{"equip_slot":{"SlotHand""#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<ItemCatalog>(&text).ok(), Some(c));
     }
 
     #[test]

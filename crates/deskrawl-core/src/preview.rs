@@ -106,6 +106,9 @@ pub struct Named {
     pub value: i64,
     /// 常量名。
     pub name: Option<String>,
+    /// 显示名（仅由 [`label_preview`] 为品质、物品类型与装备部位附加）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// 附常量名的位标志值。
@@ -192,6 +195,7 @@ fn named(catalog: &EnumCatalog, kind: EnumKind, value: i32) -> Named {
     Named {
         value,
         name: catalog.name_of(kind, value).map(str::to_owned),
+        label: None,
     }
 }
 
@@ -361,11 +365,21 @@ pub fn preview(snapshot: &Snapshot, compiled: &CompiledRuleSet, catalog: &EnumCa
     }
 }
 
-/// 为预览附加显示名：每个有物品定义的格子附加 `name`，每条词条附加 `stat_label`。
-/// `language` 为空时使用目录的默认语言。纯函数，不改变任何判定结果。
+fn label_named(named: &mut Named, kind: EnumKind, catalog: &ItemCatalog, language: &str) {
+    named.label = named.name.as_deref().map(|constant| {
+        catalog
+            .enum_label(kind, constant, language)
+            .unwrap_or(constant)
+            .to_owned()
+    });
+}
+
+/// 为预览附加显示名：每个有物品定义的格子附加 `name`，每条词条附加 `stat_label`，
+/// 品质、物品类型与装备部位附加 `label`。`language` 为空时使用目录的默认语言。
+/// 纯函数，不改变任何判定结果。
 ///
 /// - 物品名：所选语言 → `English` → 资源名 → 物品类型常量名；都没有时不附加。
-/// - 属性名：所选语言 → `English` → 属性常量名；都没有时不附加。
+/// - 属性名与其他枚举名：所选语言 → `English` → 常量名；都没有时不附加。
 pub fn label_preview(
     mut preview: Preview,
     catalog: &ItemCatalog,
@@ -381,7 +395,28 @@ pub fn label_preview(
                 .or(d.item_type.name.as_deref())
                 .map(str::to_owned)
         });
+        if let Some(definition) = &mut slot.item.definition {
+            label_named(
+                &mut definition.item_type,
+                EnumKind::ItemType,
+                catalog,
+                language,
+            );
+            label_named(
+                &mut definition.equip_slot,
+                EnumKind::EquipSlot,
+                catalog,
+                language,
+            );
+            label_named(
+                &mut definition.base_rarity,
+                EnumKind::Rarity,
+                catalog,
+                language,
+            );
+        }
         if let Some(instance) = &mut slot.item.instance {
+            label_named(&mut instance.rarity, EnumKind::Rarity, catalog, language);
             for affix in &mut instance.affixes {
                 affix.stat_label = affix.stat.name.as_deref().map(|constant| {
                     catalog

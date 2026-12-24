@@ -235,6 +235,20 @@ fn inputs() -> CatalogInputs {
             ancient_of: "AncientOf".to_owned(),
         }),
         stat_constants: vec!["StatA".to_owned(), "StatB".to_owned()],
+        enum_constants: [
+            (
+                EnumKind::Rarity,
+                vec!["RarityCommon", "RarityEpic", "RarityLegend"],
+            ),
+            (
+                EnumKind::ItemType,
+                vec!["TypeWeapon", "TypeArmor", "TypeGem", "TypeRing"],
+            ),
+            (EnumKind::EquipSlot, vec!["SlotHand", "SlotBody"]),
+        ]
+        .into_iter()
+        .map(|(kind, names)| (kind, names.into_iter().map(str::to_owned).collect()))
+        .collect(),
     }
 }
 
@@ -245,7 +259,10 @@ FoxSlave,Fox,狐狸\n\
 UI.Ancient,Ancient,远古\n";
 const SHEET_TWO: &str = "Key,Chinese (Simplified),English,Elvish\n\
 Stats.StatA,属性甲,Stat A,\n\
-Stats.Other,别的,Other,\n";
+Stats.Other,别的,Other,\n\
+Grade_RarityEpic,史诗,Epic,\n\
+Grade_RarityLegend,,Legend,Aran\n\
+Kind.TypeWeapon,武器,Weapon,\n";
 
 /// 合成安装目录：`resources.assets` 含脚本、本地化表、随从与三个定义（其一为子类）；
 /// `sharedassets0.assets` 经外部文件表引用脚本，含远古版本与一个重名定义。
@@ -371,6 +388,28 @@ fn builds_catalog_from_synthetic_install() {
         ])
     );
     assert_eq!(catalog.stat_names.keys().collect::<Vec<_>>(), ["StatA"]);
+    // 品质有一半以上的常量有键；物品类型只有四分之一，视为巧合；装备部位没有键。
+    assert_eq!(
+        catalog.enum_labels.keys().collect::<Vec<_>>(),
+        [&EnumKind::Rarity]
+    );
+    let rarity = &catalog.enum_labels[&EnumKind::Rarity];
+    assert_eq!(
+        rarity["RarityEpic"].iter().collect::<Vec<_>>(),
+        [
+            (&ZH.to_owned(), &"史诗".to_owned()),
+            (&"English".to_owned(), &"Epic".to_owned())
+        ]
+    );
+    assert_eq!(
+        catalog.enum_label(EnumKind::Rarity, "RarityLegend", ZH),
+        Some("Legend")
+    );
+    assert_eq!(
+        catalog.enum_label(EnumKind::Rarity, "RarityLegend", "Elvish"),
+        Some("Aran")
+    );
+    assert!(!rarity.contains_key("RarityCommon"));
     assert_eq!(
         build.locations["AncientSword"],
         ("sharedassets0.assets".to_owned(), 30)
@@ -385,7 +424,7 @@ fn builds_catalog_from_synthetic_install() {
             files: 2,
             sheets: 2,
             fallback_table: false,
-            keys: 6,
+            keys: 9,
             duplicate_keys: 0,
             definitions: 4,
             duplicate_definitions: 1,
@@ -511,8 +550,9 @@ fn caches_round_trip_and_rebuild_on_mismatch() {
     assert_eq!(first.catalog.source, catalog_source(&install).unwrap());
     let text = std::fs::read_to_string(&cache).unwrap();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["schema"], 1);
+    assert_eq!(value["schema"], CACHE_SCHEMA);
     assert!(value["definitions"]["SwordOne"].is_object());
+    assert!(value["enum_labels"]["rarity"]["RarityEpic"].is_object());
     assert_eq!(
         std::fs::read_dir(cache.parent().unwrap()).unwrap().count(),
         1,
@@ -534,9 +574,9 @@ fn caches_round_trip_and_rebuild_on_mismatch() {
     );
     assert_eq!(builds.get(), 2);
 
-    // schema 不符。
+    // schema 不符（包括上一版不含枚举显示名的缓存）。
     let mut other = value.clone();
-    other["schema"] = 2.into();
+    other["schema"] = (CACHE_SCHEMA - 1).into();
     std::fs::write(&cache, serde_json::to_vec(&other).unwrap()).unwrap();
     assert!(read_cache(&cache, &first.catalog.source).is_none());
     assert!(

@@ -15,6 +15,7 @@
 //!   组合所需的托管字段按 Unity 序列化规则从资源文件中定位（见 [`crate::script_layout`]），
 //!   定位不了时回退为普通定义。
 //! - 属性的本地化键形如“前缀 + 常量名”，前缀不写死，而是在全部键中选取能匹配最多常量名的前缀。
+//!   品质、物品类型与装备部位按同样方法各自推导前缀；匹配不到一半常量的种类不生成显示名。
 //!
 //! 目录在运行时构建，不入库；缓存只留在调用方指定的本机路径。
 
@@ -41,7 +42,7 @@ pub const DATA_DIR: &str = "Deskrawl_Data";
 /// 本地化表首行首格。
 pub const KEY_HEADER: &str = "Key";
 /// 缓存文件结构版本。
-pub const CACHE_SCHEMA: u64 = 1;
+pub const CACHE_SCHEMA: u64 = 2;
 /// 回退语言列名。
 pub const ENGLISH: &str = deskrawl_core::ENGLISH;
 const MAX_SHEET_BYTES: usize = 64 * 1024 * 1024;
@@ -387,7 +388,13 @@ pub struct CatalogInputs {
     pub display: Option<DisplayFields>,
     /// 属性枚举常量名。
     pub stat_constants: Vec<String>,
+    /// [`LABELLED_KINDS`] 中各枚举的常量名。
+    pub enum_constants: BTreeMap<EnumKind, Vec<String>>,
 }
+
+/// 除属性外需要显示名的枚举种类。
+pub const LABELLED_KINDS: [EnumKind; 3] =
+    [EnumKind::Rarity, EnumKind::ItemType, EnumKind::EquipSlot];
 
 /// 物品定义类型及其全部子类的类型索引，以脚本键索引。
 fn definition_scripts(
@@ -493,10 +500,18 @@ impl CatalogInputs {
         if stat_constants.is_empty() {
             return Err(catalog_error("枚举目录中缺少属性枚举"));
         }
+        let enum_constants = LABELLED_KINDS
+            .iter()
+            .map(|&kind| {
+                let names = enums.constants(kind).iter().map(|(n, _)| n.clone());
+                (kind, names.collect())
+            })
+            .collect();
         Ok(Self {
             scripts,
             display: display_fields(model, definition)?,
             stat_constants,
+            enum_constants,
         })
     }
 }
@@ -618,6 +633,32 @@ impl Namer<'_> {
                 .collect(),
         )
     }
+}
+
+/// 枚举常量的显示名：键形如“前缀 + 常量名”，前缀由 [`derive_prefix`] 选取；
+/// 匹配的常量少于 `min_hits` 个时视为没有对应的键。
+fn constant_labels(
+    table: &LocalizationTable,
+    constants: &[String],
+    min_hits: usize,
+) -> BTreeMap<String, LocalizedText> {
+    let set: BTreeSet<&str> = constants.iter().map(String::as_str).collect();
+    let mut out = BTreeMap::new();
+    let Some((prefix, hits)) = derive_prefix(table.keys(), &set) else {
+        return out;
+    };
+    if hits < min_hits {
+        return out;
+    }
+    for name in set {
+        if let Some(text) = table
+            .text(&format!("{prefix}{name}"))
+            .filter(|t| !t.is_empty())
+        {
+            out.insert(name.to_owned(), text);
+        }
+    }
+    out
 }
 
 /// 从资源目录建立物品目录。CSV 本地化表缺失且给出了 `fallback` 时，用它提供的表。
@@ -784,16 +825,13 @@ pub fn build_from_files(
     }
     stats.definitions = definitions.len();
 
-    let stat_set: BTreeSet<&str> = inputs.stat_constants.iter().map(String::as_str).collect();
-    let mut stat_names = BTreeMap::new();
-    if let Some((prefix, _)) = derive_prefix(table.keys(), &stat_set) {
-        for name in stat_set {
-            if let Some(text) = table
-                .text(&format!("{prefix}{name}"))
-                .filter(|t| !t.is_empty())
-            {
-                stat_names.insert(name.to_owned(), text);
-            }
+    let stat_names = constant_labels(&table, &inputs.stat_constants, 1);
+    let mut enum_labels = BTreeMap::new();
+    for (kind, constants) in &inputs.enum_constants {
+        // 常量少的枚举容易被巧合的键匹配，因此要求至少一半常量有键。
+        let labels = constant_labels(&table, constants, constants.len().div_ceil(2).max(1));
+        if !labels.is_empty() {
+            enum_labels.insert(*kind, labels);
         }
     }
 
@@ -802,6 +840,7 @@ pub fn build_from_files(
             languages: table.languages().to_vec(),
             definitions,
             stat_names,
+            enum_labels,
             source: CatalogSource::default(),
         },
         stats,

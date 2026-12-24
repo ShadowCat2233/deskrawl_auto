@@ -9,6 +9,15 @@
     "StatA": { "Elvish": "Stat Alpha (elf)", "English": "Stat Alpha", "Chinese (Simplified)": "属性甲" },
     "StatB": { "English": "Stat Beta" }
   },
+  "enum_labels": {
+    "rarity": {
+      "RarityLegend": { "Elvish": "Aran", "English": "Legend", "Chinese (Simplified)": "传说夹具" },
+      "RarityEpic": { "English": "Epic" }
+    },
+    "item_type": {
+      "TypeWeapon": { "English": "Weapon", "Chinese (Simplified)": "武器夹具" }
+    }
+  },
   "source": {
     "game_build": "1",
     "metadata_sha256": "0000000000000000000000000000000000000000000000000000000000000000",

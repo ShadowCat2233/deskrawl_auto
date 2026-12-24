@@ -29,6 +29,10 @@ M5b 按 `catalog-spike.md` 第 6 节的提纲实现混合方案：资源名取�
   - 新增纯函数 `label_preview(preview_json_or_struct, &ItemCatalog, language)`：为每个格子附加 `name`，为每条词条附加 `stat_label`。
   - 没有目录时，预览输出与 M5a 完全相同。
   - 判定逻辑不读取名称。规则仍按常量名匹配，名称只用于显示。
+- **枚举显示名（M6b）**：
+  - 品质、物品类型与装备部位按属性相同的方法各自推导本地化键前缀；匹配到的常量不足该枚举常量数的一半时视为巧合，不生成显示名。不硬编码任何游戏文本或前缀。
+  - 结果存入 `ItemCatalog.enum_labels`（枚举种类 → 常量名 → 各语言文本），缓存 schema 因此升为 2；旧缓存按 schema 不符丢弃重建。
+  - `label_preview` 为品质、物品类型、装备部位的 `{value, name}` 附加 `label`（所选语言 → `English` → 常量名）；`GET /api/v1/catalog` 的这三类枚举在有显示名时带 `label`。
 - **隐私**：目录缓存含游戏文本，只留在本机数据目录；不写日志，不进入任何导出或诊断包。
 
 ## 2. 验收

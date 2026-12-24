@@ -17,15 +17,18 @@
         "definition": {
           "item_type": {
             "value": 0,
-            "name": "TypeWeapon"
+            "name": "TypeWeapon",
+            "label": "武器夹具"
           },
           "equip_slot": {
             "value": 1,
-            "name": "SlotHand"
+            "name": "SlotHand",
+            "label": "SlotHand"
           },
           "base_rarity": {
             "value": 3,
-            "name": "RarityLegend"
+            "name": "RarityLegend",
+            "label": "传说夹具"
           },
           "classes": {
             "value": 3,
@@ -41,7 +44,8 @@
           "item_level": 820,
           "rarity": {
             "value": 3,
-            "name": "RarityLegend"
+            "name": "RarityLegend",
+            "label": "传说夹具"
           },
           "locked": false,
           "upgrade_level": null,
@@ -171,15 +175,18 @@
         "definition": {
           "item_type": {
             "value": 0,
-            "name": "TypeWeapon"
+            "name": "TypeWeapon",
+            "label": "武器夹具"
           },
           "equip_slot": {
             "value": 1,
-            "name": "SlotHand"
+            "name": "SlotHand",
+            "label": "SlotHand"
           },
           "base_rarity": {
             "value": 3,
-            "name": "RarityLegend"
+            "name": "RarityLegend",
+            "label": "传说夹具"
           },
           "classes": {
             "value": 1,
@@ -194,7 +201,8 @@
           "item_level": 900,
           "rarity": {
             "value": 3,
-            "name": "RarityLegend"
+            "name": "RarityLegend",
+            "label": "传说夹具"
           },
           "locked": true,
           "upgrade_level": null,
@@ -324,15 +332,18 @@
         "definition": {
           "item_type": {
             "value": 2,
-            "name": "TypeGem"
+            "name": "TypeGem",
+            "label": "TypeGem"
           },
           "equip_slot": {
             "value": 0,
-            "name": "SlotNone"
+            "name": "SlotNone",
+            "label": "SlotNone"
           },
           "base_rarity": {
             "value": 0,
-            "name": "RarityCommon"
+            "name": "RarityCommon",
+            "label": "RarityCommon"
           },
           "classes": {
             "value": 7,
@@ -416,15 +427,18 @@
         "definition": {
           "item_type": {
             "value": 1,
-            "name": "TypeArmor"
+            "name": "TypeArmor",
+            "label": "TypeArmor"
           },
           "equip_slot": {
             "value": 2,
-            "name": "SlotBody"
+            "name": "SlotBody",
+            "label": "SlotBody"
           },
           "base_rarity": {
             "value": 2,
-            "name": "RarityEpic"
+            "name": "RarityEpic",
+            "label": "Epic"
           },
           "classes": {
             "value": 4,
@@ -505,15 +519,18 @@
         "definition": {
           "item_type": {
             "value": 0,
-            "name": "TypeWeapon"
+            "name": "TypeWeapon",
+            "label": "武器夹具"
           },
           "equip_slot": {
             "value": 1,
-            "name": "SlotHand"
+            "name": "SlotHand",
+            "label": "SlotHand"
           },
           "base_rarity": {
             "value": 3,
-            "name": "RarityLegend"
+            "name": "RarityLegend",
+            "label": "传说夹具"
           },
           "classes": {
             "value": 3,
@@ -529,7 +546,8 @@
           "item_level": 810,
           "rarity": {
             "value": 3,
-            "name": "RarityLegend"
+            "name": "RarityLegend",
+            "label": "传说夹具"
           },
           "locked": false,
           "upgrade_level": null,
@@ -658,15 +676,18 @@
         "definition": {
           "item_type": {
             "value": 1,
-            "name": "TypeArmor"
+            "name": "TypeArmor",
+            "label": "TypeArmor"
           },
           "equip_slot": {
             "value": 2,
-            "name": "SlotBody"
+            "name": "SlotBody",
+            "label": "SlotBody"
           },
           "base_rarity": {
             "value": 2,
-            "name": "RarityEpic"
+            "name": "RarityEpic",
+            "label": "Epic"
           },
           "classes": {
             "value": 6,
@@ -682,7 +703,8 @@
           "item_level": 500,
           "rarity": {
             "value": 2,
-            "name": "RarityEpic"
+            "name": "RarityEpic",
+            "label": "Epic"
           },
           "locked": false,
           "upgrade_level": 1,
@@ -853,15 +875,18 @@
         "definition": {
           "item_type": {
             "value": 1,
-            "name": "TypeArmor"
+            "name": "TypeArmor",
+            "label": "TypeArmor"
           },
           "equip_slot": {
             "value": 2,
-            "name": "SlotBody"
+            "name": "SlotBody",
+            "label": "SlotBody"
           },
           "base_rarity": {
             "value": 1,
-            "name": "RarityRare"
+            "name": "RarityRare",
+            "label": "RarityRare"
           },
           "classes": {
             "value": 2,
@@ -876,7 +901,8 @@
           "item_level": 300,
           "rarity": {
             "value": 1,
-            "name": "RarityRare"
+            "name": "RarityRare",
+            "label": "RarityRare"
           },
           "locked": false,
           "upgrade_level": null,

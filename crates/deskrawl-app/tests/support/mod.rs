@@ -157,6 +157,14 @@ pub fn item_catalog() -> ItemCatalog {
         text(&[("English", "Might"), (CHINESE, "力量")]),
     );
     catalog
+        .enum_labels
+        .entry(EnumKind::Rarity)
+        .or_default()
+        .insert(
+            "TierGrand".to_owned(),
+            text(&[("English", "Grand"), (CHINESE, "宏伟")]),
+        );
+    catalog
 }
 
 pub fn snapshot(counter: u32) -> Snapshot {

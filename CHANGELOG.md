@@ -52,3 +52,4 @@ All notable changes to this project are documented here. The format follows [Kee
 - `deskrawl-app`（M6a）：应用状态与 `app-spec.md` 第 3 节全部接口：状态与 SSE 事件、连接/断开/刷新/快照、枚举与物品目录、规则的保存/删除/排序/导入/导出/预览（`expected_revision` 防覆盖）、适配包校验与加载、信任库、定时刷新、settings、操作日志查询、窗口激活。游戏访问经 `GameBackend` trait，测试使用虚构数据的替身。
 - `deskrawl_auto` 可执行文件：`--port`、`--data-dir`、`--game-dir`、`--no-window`、`--offline`；以数据目录锁与命名事件实现单实例（第二个实例激活窗口后以 0 退出）；端口被占用时给出中文说明；tao + wry（WebView2）窗口只允许导航到本机服务，记住位置与大小，缺少 WebView2 运行时时提示官方下载页；原创窗口图标。
 - 错误码 `rule_invalid`、`conflict`、`not_connected`，以及错误响应的 `detail`、`errors` 字段（`docs/api.md` 第 5 节）。
+- 物品目录新增品质、物品类型与装备部位的显示名（`ItemCatalog.enum_labels`，本地化键前缀由数据推导，缓存 schema 升为 2）；标注后的预览为这三类枚举附加 `label`，`GET /api/v1/catalog` 同步提供。

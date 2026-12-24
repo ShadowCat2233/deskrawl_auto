@@ -207,6 +207,21 @@ fn report_catalog(build: &CatalogBuild, stat_constants: &[(String, i64)], sample
             t.get(ENGLISH).map_or("（无）", String::as_str)
         );
     }
+    for kind in deskrawl_game::item_catalog::LABELLED_KINDS {
+        let labels = catalog.enum_labels.get(&kind);
+        println!(
+            "{}显示名 {} 个",
+            kind.label(),
+            labels.map_or(0, BTreeMap::len)
+        );
+        for (constant, t) in labels.into_iter().flatten().take(samples) {
+            println!(
+                "  {constant} → {} / {}",
+                t.get(CHINESE).map_or("（无）", String::as_str),
+                t.get(ENGLISH).map_or("（无）", String::as_str)
+            );
+        }
+    }
 }
 
 /// 物品定义各实例字段是否满足 Unity 序列化条件（公开、非只读、非 NonSerialized），

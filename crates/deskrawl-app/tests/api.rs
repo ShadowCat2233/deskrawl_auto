@@ -161,6 +161,10 @@ fn connect_snapshot_catalog_refresh_disconnect() {
     );
     assert_eq!(value["preview"]["totals"]["matched"], 1);
     assert_eq!(value["snapshot"]["containers"][0]["kind"], "inventory");
+    let blade = &slots[0]["item"];
+    assert_eq!(blade["instance"]["rarity"]["label"], "宏伟");
+    assert_eq!(blade["definition"]["base_rarity"]["label"], "宏伟");
+    assert_eq!(blade["definition"]["item_type"]["label"], "KindBlade");
 
     let catalog = h.get("/api/v1/catalog").json();
     assert_eq!(catalog["language"], CHINESE);
@@ -170,8 +174,15 @@ fn connect_snapshot_catalog_refresh_disconnect() {
         json!({"name": "StatMight", "value": 1, "label": "力量"})
     );
     assert_eq!(
-        catalog["enums"]["rarity"][1],
-        json!({"name": "TierGrand", "value": 3})
+        catalog["enums"]["rarity"],
+        json!([
+            {"name": "TierPlain", "value": 0},
+            {"name": "TierGrand", "value": 3, "label": "宏伟"}
+        ])
+    );
+    assert_eq!(
+        catalog["enums"]["item_type"][0],
+        json!({"name": "KindBlade", "value": 1})
     );
 
     let before = h.state()["game"]["snapshot_at"].clone();

@@ -770,12 +770,13 @@ impl App {
                 .constants(kind)
                 .iter()
                 .map(|(constant, value)| {
-                    let label = (kind == deskrawl_core::EnumKind::Stat)
-                        .then(|| {
-                            let catalog = inner.item_catalog.as_ref()?;
-                            catalog.stat_name(constant, language.as_deref()?)
-                        })
-                        .flatten();
+                    let label = inner
+                        .item_catalog
+                        .as_ref()
+                        .zip(language.as_deref())
+                        .and_then(|(catalog, language)| {
+                            catalog.enum_label(kind, constant, language)
+                        });
                     match label {
                         Some(label) => json!({ "name": constant, "value": value, "label": label }),
                         None => json!({ "name": constant, "value": value }),
