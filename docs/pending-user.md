@@ -8,7 +8,9 @@
 | --- | --- | --- | --- |
 | P-001 | M4 | 离线备份 `C:\Users\Administrator\Desktop\pro\deskrawl_auto-keys\` 中的两把私钥 `adapt-project.key`（适配包签名）与 `release.key`（发布签名），备份后可从该目录删除私钥文件；之后签名时需临时放回。公钥见 `SECURITY.md` | D-014、D-017：私钥由维护者保管 |
 | P-002 | M9 | 本人登录 Steam，完成登录、上架、出售的真实验收 | D-018：涉及账号与资金 |
-| P-003 | M6 后 | 创建公开 GitHub 仓库并推送，检查 CI 首次运行结果 | D-019：公开发布由维护者操作 |
+| P-003 | M6 后 | 创建公开 GitHub 仓库并推送，检查 CI 首次运行结果；本地已有 `v0.1.0` 标签与已签名的 `dist\`（`SHA256SUMS.sig`），可作为首个 GitHub Release 上传 | D-019：公开发布由维护者操作 |
+| P-004 | 公开前 | 核对 `THIRD_PARTY_LICENSES.md` 中 4 个未随包附带许可证文件的 MIT 依赖（`webview2-com`、`webview2-com-sys`、`webview2-com-macros`、`iced-x86`）的版权行是否与上游仓库一致 | 许可证署名需要维护者确认 |
+| P-005 | 公开前 | 提交 `44dd14c` 单独检出时无法编译（文件在下一个提交 `15b8df0` 中补齐）；推送前可选择用交互式变基合并这两个提交 | 改写历史由维护者决定 |
 
 ## 已处理
 
