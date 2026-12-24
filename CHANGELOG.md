@@ -27,3 +27,11 @@ All notable changes to this project are documented here. The format follows [Kee
 - `deskrawl-game`：`ObscuredFloat` 词条数值的解码与完整性校验（推导过程见 `docs/game-types.md`）。
 - `deskrawl-game`：第 3.3 节结构的背包与仓库快照：读后逐段比对原始字节，变化时最多重试 3 次，否则报 `SnapshotChanged`；单格失败只记入该格子。
 - `deskrawl-game` 的 `snapshot`、`compare_reference`、`obscured_analysis` 示例；模拟内存单元测试，以及仅在 `DESKRAWL_GAME_LIVE=1` 时运行的实机集成测试。
+- `deskrawl-game`：`steam_build_id` 从 Steam 应用清单（`appmanifest_*.acf`）读取游戏的 build ID。
+- `deskrawl-adapt`（M4）：GAP v1 容器检查（条目名、目录与符号链接、`..` 路径、重复条目、压缩方式、声明与实际大小、各项上限），zip 与包目录两种形式校验完全相同；确定性打包（固定条目顺序、1980-01-01 时间戳与权限）。
+- `deskrawl-adapt`：检测重复键的严格 JSON 解析、RFC 8785（JCS）规范化（含 ECMAScript 数字格式）、manifest 字段约束与未知字段拒绝；Ed25519 签名（域前缀、strict 验签、拒绝弱公钥）、base64 种子私钥文件（拒绝覆盖）与 TOML 信任库（内置默认信任项为空列表）。
+- `deskrawl-adapt`：第 6 节第 1–6 步加载校验，逐步记录通过/跳过/失败，失败时错误指明步骤；第 7 步以 `check_runtime` 接口供连接游戏的调用方使用；数据只保存在内存中。
+- `deskrawl-adapt`：`file:`、`dir:`、`https://` 来源；HTTPS 使用 reqwest + rustls（ring 与系统证书验证），只接受 HTTPS、禁止跳转、响应不超过 16 MiB、超时 30 秒、仅发送 `deskrawl_auto/<版本>` User-Agent，只在调用方显式请求时联网。
+- `deskrawl-adapt`：调用 `deskrawl-game` 布局生成并推导 `statics.json` 的本机生成（未签名目录，或只在内存中使用的本机适配数据）。
+- `deskrawl-adapt-cli`：`deskrawl-adapt` 命令行工具，提供 `keygen`、`generate`、`pack`、`sign`、`verify`、`inspect`、`diff`、`trust list|add|remove`，退出码 0/1/2/3；默认信任库位于数据目录，经 `deskrawl-store` 加锁、备份并原子写入。
+- GAP 全流程、确定性打包、第 10.4 节逐项篡改、随机字节与随机变异（各数千次）测试；设置 `DESKRAWL_GAME_DIR` 时从真实游戏目录生成，否则使用合成夹具。
