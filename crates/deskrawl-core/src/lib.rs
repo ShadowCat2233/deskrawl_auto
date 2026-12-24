@@ -1,27 +1,46 @@
 //! deskrawl_auto 的规则引擎。
 //!
-//! 本 crate 实现 `docs/core-spec.md`：物品模型、枚举目录、规则文档的解析与校验（含可达性）。
-//! 纯计算：无 I/O、无异步运行时、无平台 API。
+//! 本 crate 实现 `docs/core-spec.md`：物品模型、枚举目录、规则文档的解析与校验（含可达性）、
+//! 规则编译、三值判定与预览。纯计算：无 I/O、无异步运行时、无平台 API。
 //!
 //! ```
-//! use deskrawl_core::RuleSet;
+//! use deskrawl_core::{EnumCatalog, EnumKind, RuleSet, Snapshot, preview};
 //!
+//! let mut catalog = EnumCatalog::new();
+//! catalog.insert(EnumKind::Rarity, vec![("RarityEpic".to_owned(), 3)]);
 //! let rules = RuleSet::from_json_str(r#"{"schema": 1, "affix_capacity": {}, "rules": []}"#)
 //!     .map_err(|e| e.len())?;
-//! assert!(rules.rules.is_empty());
+//! let compiled = rules.compile(&catalog).map_err(|e| e.len())?;
+//! let snapshot = Snapshot {
+//!     captured_at: "2026-12-24T00:00:00.000Z".to_owned(),
+//!     complete: true,
+//!     issues: Vec::new(),
+//!     containers: Vec::new(),
+//! };
+//! let result = preview(&snapshot, &compiled, &catalog);
+//! assert_eq!(result.totals.matched, 0);
 //! # Ok::<(), usize>(())
 //! ```
 
 mod catalog;
+mod compile;
 mod error;
+mod eval;
 mod model;
+mod preview;
 mod reach;
 mod rules;
 
 pub use catalog::{EnumCatalog, EnumKind};
+pub use compile::{CompiledCondition, CompiledEntry, CompiledRule, CompiledRuleSet, RuleStatus};
 pub use error::RuleError;
+pub use eval::{Check, Evaluation, Outcome, Subject, Tri, Verdict, VerdictKind, combine, evaluate};
 pub use model::{
     Affix, Container, ContainerKind, Instance, InstanceState, ItemDef, Slot, Snapshot,
+};
+pub use preview::{
+    AffixView, DefinitionView, Flags, InstanceView, InvalidRule, ItemView, Named, Preview,
+    RuleCount, RuleExplanation, SlotPreview, Totals, preview,
 };
 pub use reach::{max_hits, observed_capacity, rule_capacity, single_affix_masks};
 pub use rules::{
