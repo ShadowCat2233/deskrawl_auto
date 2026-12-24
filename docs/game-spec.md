@@ -61,12 +61,65 @@ cargo run -p deskrawl-game --example dump -- --game <游戏目录> [--filter <�
 
 ## 3. M3b：进程只读读取
 
-（M3b 开始前补充细则。）要求概要：
+### 3.1 进程
 
-- 进程枚举按可执行文件名 `Deskrawl.exe`（不区分大小写）；打开进程只申请读取与查询权限；核对进程镜像路径与游戏目录一致；枚举模块取得 `GameAssembly.dll` 基址。
-- 读取有地址范围与长度上限；所有读取失败返回错误。
-- 使用 M3a 生成并经核对的布局，读取背包、仓库与装备实例，输出快照；读取期间对象变化时检测并重试，不返回半新半旧的数据。
-- 词条数值若被游戏的防篡改包装类型保护，解码方法须从游戏代码与运行时行为中独立得出，并以游戏界面显示值核对。
+- 按可执行文件名 `Deskrawl.exe`（不区分大小写）枚举进程；多于一个时要求调用方指定 PID。
+- 只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`（若取模块列表必须，可加 `PROCESS_QUERY_INFORMATION`）。拒绝访问时给出可操作的中文提示（例如权限级别不一致）。
+- 核对进程镜像路径所在目录与 M3a 使用的游戏目录相同；核对进程中 `GameAssembly.dll` 的模块路径也在该目录下。
+- 读取接口：地址必须位于用户态范围，单次长度有上限（64 MiB）；读取不完整即报错。
+
+### 3.2 运行时类型定位
+
+- 从 M3a 的结果出发定位每个逻辑类型在进程中的运行时类对象，以及访问单例所需的静态字段数据。定位方法由实现者依据公开的 IL2CPP 运行时结构与本机文件确定。
+- **必须交叉核对**：运行时类对象中的类型名、命名空间与 metadata 一致；运行时字段表中的字段名与偏移与 M3a 的布局逐项一致。任何不一致都中止读取并报告具体类型，不得继续用可能错误的偏移读数据。
+- 定位只在连接时做一次并缓存；游戏进程退出、`GameAssembly.dll` 基址变化时失效。
+
+### 3.3 快照
+
+`snapshot() -> Result<Snapshot, GameError>`，结构（serde，字段名固定）：
+
+```json
+{
+  "schema": 1,
+  "pid": 1234,
+  "captured_at": "2026-12-24T07:29:16.882Z",
+  "complete": true,
+  "issues": [],
+  "containers": {
+    "inventory": { "available": true, "slot_count": 60, "slots": [] },
+    "storage":   { "available": true, "slot_count": 400, "slots": [
+      {
+        "index": 0, "count": 1, "uid": "…", "slot_locked": false,
+        "item": { "asset": "…", "item_type": 0, "equip_slot": 0, "base_rarity": 0, "class_mask": 0, "max_stack": 1 },
+        "instance": { "item_level": 841, "rarity": 3, "locked": true,
+                      "affixes": [ { "stat": 21, "kind": 0, "value": 1.0499999523162842 } ] }
+      }
+    ] }
+  }
+}
+```
+
+- `slots` 只列出非空格子，按 `index` 升序。`instance` 仅当格子 `uid` 能在 `item_registry` 中找到对应装备实例时出现，否则为 `null`。
+- `item` 中某字段在该版本中不存在时省略该字段，并在 `docs/game-types.md` 说明。可增加其他经核实的字段（例如强化等级、黑雾/远古标志、镶嵌），名称用英文蛇形命名并在文档中说明含义。
+- 单个格子读取失败时记入该格子的 `issues` 并把 `complete` 置为 `false`，不中断整个快照；结构性错误（类型核对失败、容器对象不可读）使对应容器 `available: false`。
+
+### 3.4 一致性
+
+读取期间游戏可能正在移动物品。实现者必须检测读取过程中被读对象是否变化（例如读取结束后重新比对容器数组、格子对象、注册表与词条数组的原始字节），发现变化时整体重试，最多 3 次，仍不一致则返回 `SnapshotChanged` 错误。不得返回混合了新旧状态的快照。
+
+### 3.5 词条数值
+
+词条数值字段被游戏的防篡改包装类型保护。解码算法必须由实现者**独立**从游戏代码（反汇编 `GameAssembly.dll` 中该包装类型的取值方法，可使用 iced-x86 等 MIT 许可库）与运行时数据得出，并在 `docs/game-types.md` 中描述推导过程与依据。包装类型若带完整性校验值，解码时必须校验，校验失败作为该格子的 issue。
+
+### 3.6 参考数据
+
+维护者授权从一个外部来源采集了当时游戏状态的中性观察数据，存放在仓库外 `C:\Users\Administrator\Desktop\pro\deskrawl_auto-oracle\reference-snapshot.json`（字段：`index`、`count`、`uid`、`slot_locked`、`asset`、`item_level`、`rarity`、`locked`、`affixes: [[stat, kind, value]]`）。它只能用于核对读取结果，不得据此硬编码任何数值。游戏状态可能在采集后发生变化，比对时以 `uid` 关联，差异需能解释（物品被移动、新增或删除）。
+
+### 3.7 M3b 验收
+
+- 单元测试：用模拟内存（实现一个内存读取 trait 的测试替身）覆盖类型核对失败、读取期间变化重试、单格失败不影响其他格、完整性校验失败。
+- 集成测试（仅当 `DESKRAWL_GAME_LIVE=1` 且游戏运行时执行，否则跳过并打印原因）：连接、核对、取得快照；`complete == true`。
+- 示例程序 `examples/snapshot.rs` 输出快照 JSON；与参考数据按 `uid` 比对：两边都存在的物品，其 `index`、`count`、`item_level`、`rarity`、`locked`、全部词条的 `stat`/`kind`/`value`（按位相等或差值 ≤ 1e-6）一致的比例须为 100%，任何不一致都要解释。
 
 ## 4. 错误与安全
 
