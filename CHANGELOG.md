@@ -41,3 +41,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `deskrawl-core` 的规则文档正反例、可达性暴力枚举对比、三值判定与组合的属性测试（各数千组），以及虚构夹具的完整预览输出测试。
 - `deskrawl-game`：从 metadata 按快照字段的声明类型构建 6 个枚举的目录（`GameConnection::catalog`）；快照到 `deskrawl_core::Snapshot` 的转换（快照 JSON 格式不变）；`snapshot` 示例新增 `--rules` 预览摘要与 `--preview-out`。
 - M5b 物品目录预研（`docs/catalog-spike.md`）：`deskrawl-game` 新增 Unity SerializedFile（格式 22）只读解析 `assets`，以及从资源文件构建物品资源名与本地化文本目录的原型 `item_catalog`（运行时构建，不入库）；`catalog_probe` 示例统计文件路线与内存路线的覆盖情况。
+- `deskrawl-core`（M5b）：物品目录 `ItemCatalog`（各语言的物品显示名与属性名、来源指纹；默认语言依次为简体中文、`English`、第一列）与 `LocalizedText`；`ItemDef.asset`；纯函数 `label_preview` 为预览附加格子 `name` 与词条 `stat_label`。不附加时输出与 M5a 完全相同，判定从不读取名称。
+- `deskrawl-game`（M5b，`docs/catalog-spec.md`）：由 metadata 推导已裁剪类型树的脚本序列化布局（`script_layout`）；从资源文件建立物品目录，按反汇编确认的游戏规则组合解锁物品与远古物品的显示名（规则与证据见 `docs/game-types.md`）。
+- `deskrawl-game`：物品目录缓存（JSON，`"schema": 1`，调用方给出路径，同目录临时文件后替换）；来源指纹为参与文件的相对路径、大小与修改时间，`global-metadata.dat` 的 SHA-256 与 Steam build ID；缓存损坏、版本不符或指纹不符时静默重建。
+- `deskrawl-game`：按结构识别辅助类型存档系统与本地化管理器（不属于 GAP 逻辑键，失败不影响连接）；快照的物品定义新增 `asset`，由存档系统字典在一致性比对的同一遍中反查，字典为空时记一条快照级问题并省略全部 `asset`；`GameConnection::item_catalog`（资源文件缺少本地化表时回退到内存中的本地化管理器）与 `read_localization`。
+- `snapshot` 示例的 `--rules` 摘要显示默认语言的物品名与词条名，新增 `--catalog-cache`；`display_name_analysis` 示例；`catalog_probe` 的内存路线改用 `GameConnection`。实机测试核对每个有物品的格子都有目录中的资源名，并与内存本地化表逐语言比对。
