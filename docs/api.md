@@ -23,6 +23,10 @@
 | 4 | 所有带请求体的请求 | `Content-Length` 不得超过 1 048 576 字节；实际读到的字节数也不得超过该值 | 413 `payload_too_large` |
 | 5 | `/api/v1/` 下的 POST | 请求体为空时视为 `{}`；否则必须是 UTF-8 JSON **对象** | 400 `invalid_request` |
 
+- `HEAD` 与 `GET` 适用相同规则（包括 `HEAD /api/v1/ping` 免令牌），响应不含正文。
+- `Host`、`Origin`、`X-Assistant-Token` 任一出现多次，按对应规则判为失败。
+- 请求体超限后，服务端继续丢弃至多 8 MiB 或 5 秒的剩余数据再回 413，避免连接被重置导致客户端看不到错误。
+
 `Origin` 接受 `http://127.0.0.1` 和 `null`，是因为 WebView2 对页面发起的请求可能改写 Origin；真正的防线是第 3 条令牌。
 
 ## 4. 通用响应头
