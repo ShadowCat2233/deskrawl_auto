@@ -1,0 +1,26 @@
+[package]
+name = "deskrawl-http"
+description = "deskrawl_auto 本机 HTTP 服务：安全中间件、路由与内嵌静态资源"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+getrandom.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true
