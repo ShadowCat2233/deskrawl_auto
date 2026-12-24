@@ -1,0 +1,25 @@
+deskrawl_auto
+Copyright (c) 2026 deskrawl_auto contributors
+
+本项目以 MIT OR Apache-2.0 双许可证发布，见 LICENSE-MIT 与 LICENSE-APACHE。
+Licensed under MIT OR Apache-2.0; see LICENSE-MIT and LICENSE-APACHE.
+
+非官方项目，与 Deskrawl 游戏开发者及任何既有助手项目无关联。
+Unofficial project; not affiliated with the developers of Deskrawl or any existing assistant project.
+
+第三方内嵌资源 / Bundled third-party resources
+----------------------------------------------
+
+目前没有内嵌任何第三方资源（字体、图标、图片、脚本、样式）。界面资源均为本项目原创。
+No third-party resources (fonts, icons, images, scripts, stylesheets) are bundled at this time.
+All interface assets are original to this project.
+
+第三方 Rust crate / Third-party Rust crates
+-------------------------------------------
+
+编译进二进制的 Rust crate 各自遵循其许可证。允许的许可证清单由 deny.toml 规定并由
+cargo deny check 在 CI 中强制执行；完整的第三方许可证清单（THIRD_PARTY）将在发布流程中生成。
+
+Rust crates compiled into the binaries remain under their own licenses. The allowed license
+list is defined in deny.toml and enforced by `cargo deny check` in CI; a complete third-party
+license listing (THIRD_PARTY) will be generated as part of the release process.

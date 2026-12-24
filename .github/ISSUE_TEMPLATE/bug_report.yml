@@ -1,0 +1,55 @@
+name: 问题报告 / Bug report
+description: 报告程序缺陷 / Report a defect
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全漏洞请不要在这里提交，请按 SECURITY.md 私下报告。
+        Do not report security vulnerabilities here; follow SECURITY.md instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述 / Summary
+      description: 发生了什么？你期望发生什么？ / What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本或提交 / Version or commit
+      placeholder: "0.1.0 / abc1234"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 系统 / Operating system
+      placeholder: "Windows 11 24H2 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / Logs
+      description: 请先删除令牌、Cookie、账号等敏感信息。 / Remove tokens, cookies and account details first.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认 / Confirmation
+      options:
+        - label: 我已搜索过现有 issue。 / I searched existing issues.
+          required: true
+        - label: 我提供的内容不含他人项目的源码或资源。 / My report contains no code or assets from other projects.
+          required: true

@@ -1,0 +1,31 @@
+name: 功能建议 / Feature request
+description: 提出新功能或改进 / Suggest a feature or improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题 / Problem
+      description: 你在使用中遇到了什么不便？ / What problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案 / Proposal
+      description: 用你自己的话描述期望的行为。 / Describe the desired behavior in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 其他方案 / Alternatives considered
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认 / Confirmation
+      options:
+        - label: 我已查看 docs/roadmap.md 与现有 issue。 / I checked docs/roadmap.md and existing issues.
+          required: true
+        - label: 描述中不含他人项目的源码、截图或界面文字。 / The description contains no code, screenshots or UI text from other projects.
+          required: true
