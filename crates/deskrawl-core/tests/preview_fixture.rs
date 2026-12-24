@@ -1,12 +1,16 @@
-//! 夹具快照预览测试（`docs/core-spec.md` 第 5、7 节）：虚构的目录、快照与规则，断言完整预览输出。
+//! 夹具快照预览测试（`docs/core-spec.md` 第 5、7 节，`docs/catalog-spec.md` 第 2 节）：虚构的
+//! 目录、快照、规则与物品目录（虚构的名称与语言列），断言完整预览输出与标注后的输出。
 //!
-//! 设置 `DESKRAWL_UPDATE_FIXTURES=1` 时改为重写 `expected_preview.json`，重写后须人工核对。
+//! 设置 `DESKRAWL_UPDATE_FIXTURES=1` 时改为重写 `expected_preview.json` 与
+//! `expected_labeled_preview.json`，重写后须人工核对。
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 
-use deskrawl_core::{EnumCatalog, RuleSet, Snapshot, observed_capacity, preview};
+use deskrawl_core::{
+    EnumCatalog, ItemCatalog, RuleSet, Snapshot, label_preview, observed_capacity, preview,
+};
 use serde_json::Value;
 
 fn fixture(name: &str) -> PathBuf {
@@ -71,5 +75,74 @@ fn fixture_preview_matches_expected_output() {
     assert_eq!(
         serde_json::to_value(observed_capacity(&snapshot, &catalog)).unwrap(),
         serde_json::json!({"RarityEpic": 1, "RarityLegend": 2, "RarityRare": 1})
+    );
+}
+
+#[test]
+fn labeled_fixture_preview_matches_expected_output() {
+    let catalog: EnumCatalog = serde_json::from_str(&read("catalog.json")).unwrap();
+    let items: ItemCatalog = serde_json::from_str(&read("item_catalog.json")).unwrap();
+    let snapshot: Snapshot = serde_json::from_str(&read("snapshot.json")).unwrap();
+    let compiled = RuleSet::from_json_str(&read("rules.json"))
+        .unwrap()
+        .compile(&catalog)
+        .unwrap();
+    let plain = preview(&snapshot, &compiled, &catalog);
+
+    let labeled = label_preview(plain.clone(), &items, None);
+    let text = serde_json::to_string_pretty(&labeled).unwrap() + "\n";
+    if std::env::var("DESKRAWL_UPDATE_FIXTURES").as_deref() == Ok("1") {
+        std::fs::write(fixture("expected_labeled_preview.json"), text).unwrap();
+        return;
+    }
+    let actual: Value = serde_json::from_str(&text).unwrap();
+    let expected: Value = serde_json::from_str(&read("expected_labeled_preview.json")).unwrap();
+    assert_eq!(actual, expected);
+
+    // 显示名不影响判定：去掉名称后与未标注的预览相同。
+    let mut stripped = labeled.clone();
+    for slot in &mut stripped.slots {
+        slot.name = None;
+        for affix in slot
+            .item
+            .instance
+            .iter_mut()
+            .flat_map(|i| i.affixes.iter_mut())
+        {
+            affix.stat_label = None;
+        }
+    }
+    assert_eq!(stripped, plain);
+
+    let names = |p: &deskrawl_core::Preview| -> Vec<Option<String>> {
+        p.slots.iter().map(|s| s.name.clone()).collect()
+    };
+    let elvish = label_preview(plain.clone(), &items, Some("Elvish"));
+    assert_eq!(
+        names(&elvish),
+        [
+            Some("Lhain Megil"),
+            Some("Fixture Axe"),
+            Some("FixtureGem"),
+            Some("Lhain Coll"),
+            Some("Lhain Megil"),
+            Some("TypeArmor"),
+            None,
+            Some("Lhain Coll"),
+        ]
+        .map(|n| n.map(str::to_owned))
+    );
+    let labels: Vec<Option<String>> = elvish.slots[0]
+        .item
+        .instance
+        .iter()
+        .flat_map(|i| i.affixes.iter().map(|a| a.stat_label.clone()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            Some("Stat Alpha (elf)".to_owned()),
+            Some("Stat Beta".to_owned())
+        ]
     );
 }

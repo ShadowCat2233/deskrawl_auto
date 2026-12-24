@@ -1,7 +1,8 @@
 //! deskrawl_auto 的规则引擎。
 //!
 //! 本 crate 实现 `docs/core-spec.md`：物品模型、枚举目录、规则文档的解析与校验（含可达性）、
-//! 规则编译、三值判定与预览。纯计算：无 I/O、无异步运行时、无平台 API。
+//! 规则编译、三值判定与预览，以及物品目录与预览显示名（`docs/catalog-spec.md`）。
+//! 纯计算：无 I/O、无异步运行时、无平台 API。
 //!
 //! ```
 //! use deskrawl_core::{EnumCatalog, EnumKind, RuleSet, Snapshot, preview};
@@ -26,6 +27,7 @@ mod catalog;
 mod compile;
 mod error;
 mod eval;
+mod item_catalog;
 mod model;
 mod preview;
 mod reach;
@@ -35,12 +37,15 @@ pub use catalog::{EnumCatalog, EnumKind};
 pub use compile::{CompiledCondition, CompiledEntry, CompiledRule, CompiledRuleSet, RuleStatus};
 pub use error::RuleError;
 pub use eval::{Check, Evaluation, Outcome, Subject, Tri, Verdict, VerdictKind, combine, evaluate};
+pub use item_catalog::{
+    CatalogSource, ENGLISH, FileStamp, ItemCatalog, LocalizedText, is_simplified_chinese,
+};
 pub use model::{
     Affix, Container, ContainerKind, Instance, InstanceState, ItemDef, Slot, Snapshot,
 };
 pub use preview::{
     AffixView, DefinitionView, Flags, InstanceView, InvalidRule, ItemView, Named, Preview,
-    RuleCount, RuleExplanation, SlotPreview, Totals, preview,
+    RuleCount, RuleExplanation, SlotPreview, Totals, label_preview, preview,
 };
 pub use reach::{max_hits, observed_capacity, rule_capacity, single_affix_masks};
 pub use rules::{

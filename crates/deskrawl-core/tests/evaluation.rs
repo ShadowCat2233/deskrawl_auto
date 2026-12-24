@@ -111,6 +111,7 @@ fn random_instance(rng: &mut Rng) -> Instance {
 
 fn random_item(rng: &mut Rng) -> ItemDef {
     ItemDef {
+        asset: None,
         item_type: rng.range(0, 2) as i32,
         equip_slot: rng.range(0, 2) as i32,
         base_rarity: rng.range(0, 3) as i32,
@@ -376,6 +377,7 @@ fn gear(affixes: Vec<Affix>) -> Slot {
         uid: Some("u".to_owned()),
         slot_locked: false,
         item: Some(ItemDef {
+            asset: None,
             item_type: 0,
             equip_slot: 1,
             base_rarity: 1,

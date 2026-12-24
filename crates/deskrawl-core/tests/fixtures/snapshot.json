@@ -10,13 +10,13 @@
       "slots": [
         {
           "index": 7, "count": 1, "uid": "s7", "slot_locked": false,
-          "item": { "item_type": 1, "equip_slot": 2, "base_rarity": 1, "class_mask": 2, "max_stack": 1 },
+          "item": { "asset": "FixtureCloak", "item_type": 1, "equip_slot": 2, "base_rarity": 1, "class_mask": 2, "max_stack": 1 },
           "instance": { "state": "present", "item_level": 300, "rarity": 1, "locked": false,
                         "affixes": [ { "stat": 12, "kind": 0, "value": 4.0 } ] }
         },
         {
           "index": 0, "count": 1, "uid": "s0", "slot_locked": false,
-          "item": { "item_type": 0, "equip_slot": 1, "base_rarity": 3, "class_mask": 3, "max_stack": 1 },
+          "item": { "asset": "FixtureBlade", "item_type": 0, "equip_slot": 1, "base_rarity": 3, "class_mask": 3, "max_stack": 1 },
           "instance": { "state": "present", "item_level": 810, "rarity": 3, "locked": false,
                         "affixes": [ { "stat": 10, "kind": 0, "value": null },
                                      { "stat": 11, "kind": 1, "value": 0.15 } ],
@@ -43,26 +43,26 @@
       "slots": [
         {
           "index": 0, "count": 1, "uid": "i0", "slot_locked": false,
-          "item": { "item_type": 0, "equip_slot": 1, "base_rarity": 3, "class_mask": 3, "max_stack": 1 },
+          "item": { "asset": "FixtureBlade", "item_type": 0, "equip_slot": 1, "base_rarity": 3, "class_mask": 3, "max_stack": 1 },
           "instance": { "state": "present", "item_level": 820, "rarity": 3, "locked": false,
                         "affixes": [ { "stat": 10, "kind": 0, "value": 12.5 },
                                      { "stat": 11, "kind": 1, "value": 0.1 } ] }
         },
         {
           "index": 1, "count": 1, "uid": "i1", "slot_locked": false,
-          "item": { "item_type": 0, "equip_slot": 1, "base_rarity": 3, "class_mask": 1, "max_stack": 1 },
+          "item": { "asset": "FixtureAxe", "item_type": 0, "equip_slot": 1, "base_rarity": 3, "class_mask": 1, "max_stack": 1 },
           "instance": { "state": "present", "item_level": 900, "rarity": 3, "locked": true,
                         "affixes": [ { "stat": 11, "kind": 1, "value": 0.2 },
                                      { "stat": 10, "kind": 0, "value": 10.0 } ] }
         },
         {
           "index": 2, "count": 5, "uid": null, "slot_locked": false,
-          "item": { "item_type": 2, "equip_slot": 0, "base_rarity": 0, "class_mask": 7, "max_stack": 99 },
+          "item": { "asset": "FixtureGem", "item_type": 2, "equip_slot": 0, "base_rarity": 0, "class_mask": 7, "max_stack": 99 },
           "instance": { "state": "none" }
         },
         {
           "index": 5, "count": 1, "uid": "i5", "slot_locked": false,
-          "item": { "item_type": 1, "equip_slot": 2, "base_rarity": 2, "class_mask": 4, "max_stack": 1 },
+          "item": { "asset": "FixtureCloak", "item_type": 1, "equip_slot": 2, "base_rarity": 2, "class_mask": 4, "max_stack": 1 },
           "instance": { "state": "missing" }
         }
       ]

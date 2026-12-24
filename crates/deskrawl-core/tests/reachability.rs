@@ -185,6 +185,7 @@ fn user_requirement_capacity_one_two_stats() {
 fn observed_capacity_per_rarity() {
     let catalog = support::catalog();
     let item = ItemDef {
+        asset: None,
         item_type: 0,
         equip_slot: 1,
         base_rarity: 2,
@@ -214,7 +215,7 @@ fn observed_capacity_per_rarity() {
         count: 1,
         uid: Some(format!("u{index}")),
         slot_locked: false,
-        item: Some(item),
+        item: Some(item.clone()),
         instance: state,
         issues: Vec::new(),
     };

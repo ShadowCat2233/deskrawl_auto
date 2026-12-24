@@ -31,6 +31,7 @@ impl Narrow<'_> {
 
 fn item(n: &mut Narrow<'_>, item: &ItemSnapshot) -> engine::ItemDef {
     engine::ItemDef {
+        asset: None,
         item_type: n.i32("item_type", item.item_type),
         equip_slot: n.i32("equip_slot", item.equip_slot),
         base_rarity: n.i32("base_rarity", item.base_rarity),
@@ -191,7 +192,10 @@ mod tests {
         assert_eq!(i.upgrade_level, Some(2));
         assert_eq!(inventory.slots[1].instance, engine::InstanceState::Missing);
         assert_eq!(inventory.slots[2].instance, engine::InstanceState::None);
-        assert_eq!(inventory.slots[2].item.map(|d| d.base_rarity), Some(3));
+        assert_eq!(
+            inventory.slots[2].item.as_ref().map(|d| d.base_rarity),
+            Some(3)
+        );
         assert_eq!(inventory.slots[3].issues.len(), 1);
         assert!(inventory.slots[3].issues[0].contains("count"));
         let storage = &converted.containers[1];

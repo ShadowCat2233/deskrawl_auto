@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::catalog::{EnumCatalog, EnumKind};
 use crate::compile::{CompiledRuleSet, RuleStatus};
 use crate::eval::{Check, Outcome, Verdict, VerdictKind, combine, evaluate};
+use crate::item_catalog::{ENGLISH, ItemCatalog};
 use crate::model::{ContainerKind, InstanceState, Slot, Snapshot};
 use crate::rules::Action;
 
@@ -42,6 +43,9 @@ pub struct SlotPreview {
     pub action: Option<Action>,
     /// 这一格是否会产生写操作。
     pub planned: bool,
+    /// 物品显示名（仅由 [`label_preview`] 附加）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// 物品数据（附枚举常量名）。
     pub item: ItemView,
     /// 每条参与判定的规则的结果与解释，按文档顺序。
@@ -135,6 +139,9 @@ pub struct ItemView {
 /// 物品定义。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DefinitionView {
+    /// 资源名（只供 [`label_preview`] 查找显示名，不输出）。
+    #[serde(skip)]
+    pub asset: Option<String>,
     /// 物品类型。
     pub item_type: Named,
     /// 装备部位。
@@ -171,6 +178,9 @@ pub struct InstanceView {
 pub struct AffixView {
     /// 属性。
     pub stat: Named,
+    /// 属性显示名（仅由 [`label_preview`] 附加）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stat_label: Option<String>,
     /// 数值类型。
     pub kind: Named,
     /// 数值；`null` 表示完整性校验失败。
@@ -186,7 +196,8 @@ fn named(catalog: &EnumCatalog, kind: EnumKind, value: i32) -> Named {
 }
 
 fn item_view(slot: &Slot, catalog: &EnumCatalog) -> ItemView {
-    let definition = slot.item.map(|d| DefinitionView {
+    let definition = slot.item.as_ref().map(|d| DefinitionView {
+        asset: d.asset.clone(),
         item_type: named(catalog, EnumKind::ItemType, d.item_type),
         equip_slot: named(catalog, EnumKind::EquipSlot, d.equip_slot),
         base_rarity: named(catalog, EnumKind::Rarity, d.base_rarity),
@@ -217,6 +228,7 @@ fn item_view(slot: &Slot, catalog: &EnumCatalog) -> ItemView {
                     .iter()
                     .map(|a| AffixView {
                         stat: named(catalog, EnumKind::Stat, a.stat),
+                        stat_label: None,
                         kind: named(catalog, EnumKind::ModifierKind, a.kind),
                         value: a.value,
                     })
@@ -323,6 +335,7 @@ pub fn preview(snapshot: &Snapshot, compiled: &CompiledRuleSet, catalog: &EnumCa
             rule_id: decider.map(|e| e.id.clone()),
             action,
             planned,
+            name: None,
             item: item_view(slot, catalog),
             explanations,
         });
@@ -346,4 +359,38 @@ pub fn preview(snapshot: &Snapshot, compiled: &CompiledRuleSet, catalog: &EnumCa
         totals,
         invalid_rules,
     }
+}
+
+/// 为预览附加显示名：每个有物品定义的格子附加 `name`，每条词条附加 `stat_label`。
+/// `language` 为空时使用目录的默认语言。纯函数，不改变任何判定结果。
+///
+/// - 物品名：所选语言 → `English` → 资源名 → 物品类型常量名；都没有时不附加。
+/// - 属性名：所选语言 → `English` → 属性常量名；都没有时不附加。
+pub fn label_preview(
+    mut preview: Preview,
+    catalog: &ItemCatalog,
+    language: Option<&str>,
+) -> Preview {
+    let language = language.or(catalog.default_language()).unwrap_or(ENGLISH);
+    for slot in &mut preview.slots {
+        slot.name = slot.item.definition.as_ref().and_then(|d| {
+            let asset = d.asset.as_deref();
+            asset
+                .and_then(|a| catalog.item_name(a, language))
+                .or(asset)
+                .or(d.item_type.name.as_deref())
+                .map(str::to_owned)
+        });
+        if let Some(instance) = &mut slot.item.instance {
+            for affix in &mut instance.affixes {
+                affix.stat_label = affix.stat.name.as_deref().map(|constant| {
+                    catalog
+                        .stat_name(constant, language)
+                        .unwrap_or(constant)
+                        .to_owned()
+                });
+            }
+        }
+    }
+    preview
 }

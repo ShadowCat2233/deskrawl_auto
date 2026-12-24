@@ -1,0 +1,166 @@
+//! 物品目录（`docs/catalog-spec.md`）：资源名与属性常量名到各语言显示名的纯数据映射。
+//!
+//! 目录只用于显示，判定逻辑不读取名称。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// 各语言的文本：语言名（本地化表的列名，原样保存）到文本；缺少或为空的语言不出现。
+pub type LocalizedText = BTreeMap<String, String>;
+
+/// 默认语言之后的回退语言列名。
+pub const ENGLISH: &str = "English";
+
+/// 物品目录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemCatalog {
+    /// 本地化表的语言列名，按表头顺序。
+    pub languages: Vec<String>,
+    /// 资源名到各语言显示名。
+    pub definitions: BTreeMap<String, LocalizedText>,
+    /// 属性枚举常量名到各语言显示名。
+    pub stat_names: BTreeMap<String, LocalizedText>,
+    /// 构建来源指纹。
+    pub source: CatalogSource,
+}
+
+/// 目录的构建来源：来源不变时可以直接使用缓存。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSource {
+    /// Steam 构建号（若有）。
+    pub game_build: Option<String>,
+    /// `global-metadata.dat` 的 SHA-256（小写十六进制）。
+    pub metadata_sha256: String,
+    /// 参与构建的文件，按相对路径排序。
+    pub files: Vec<FileStamp>,
+}
+
+/// 一个参与构建的文件。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    /// 相对游戏目录的路径（以 `/` 分隔）。
+    pub path: String,
+    /// 大小（字节）。
+    pub size: u64,
+    /// 修改时间（自 UNIX 纪元起的纳秒数）。
+    pub modified: u64,
+}
+
+/// 语言列名是否表示简体中文：按列名自身的写法识别（含 `Chinese` 与 `Simplified`，
+/// 不区分大小写与分隔符；或含“简体”），不使用其他翻译表。
+pub fn is_simplified_chinese(language: &str) -> bool {
+    let lower = language.to_lowercase();
+    (lower.contains("chinese") && lower.contains("simplified")) || language.contains("简体")
+}
+
+impl ItemCatalog {
+    /// 默认语言：表头中的简体中文列；没有时取 [`ENGLISH`]；再没有时取第一种语言。
+    pub fn default_language(&self) -> Option<&str> {
+        self.languages
+            .iter()
+            .find(|l| is_simplified_chinese(l))
+            .or_else(|| self.languages.iter().find(|l| l.as_str() == ENGLISH))
+            .or_else(|| self.languages.first())
+            .map(String::as_str)
+    }
+
+    /// 物品显示名：所选语言 → [`ENGLISH`]；都没有时为 `None`。
+    pub fn item_name(&self, asset: &str, language: &str) -> Option<&str> {
+        pick(self.definitions.get(asset)?, language)
+    }
+
+    /// 属性显示名：所选语言 → [`ENGLISH`]；都没有时为 `None`。
+    pub fn stat_name(&self, constant: &str, language: &str) -> Option<&str> {
+        pick(self.stat_names.get(constant)?, language)
+    }
+}
+
+fn pick<'a>(text: &'a LocalizedText, language: &str) -> Option<&'a str> {
+    text.get(language)
+        .or_else(|| text.get(ENGLISH))
+        .filter(|t| !t.is_empty())
+        .map(String::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(pairs: &[(&str, &str)]) -> LocalizedText {
+        pairs
+            .iter()
+            .map(|(l, t)| ((*l).to_owned(), (*t).to_owned()))
+            .collect()
+    }
+
+    fn catalog(languages: &[&str]) -> ItemCatalog {
+        ItemCatalog {
+            languages: languages.iter().map(|l| (*l).to_owned()).collect(),
+            ..ItemCatalog::default()
+        }
+    }
+
+    #[test]
+    fn picks_default_language() {
+        assert_eq!(
+            catalog(&["Elvish", "English", "Chinese (Simplified)"]).default_language(),
+            Some("Chinese (Simplified)")
+        );
+        assert_eq!(
+            catalog(&["Elvish", "simplified-chinese"]).default_language(),
+            Some("simplified-chinese")
+        );
+        assert_eq!(
+            catalog(&["Chinese (Traditional)", "English"]).default_language(),
+            Some("English")
+        );
+        assert_eq!(
+            catalog(&["Elvish", "Dwarvish"]).default_language(),
+            Some("Elvish")
+        );
+        assert_eq!(catalog(&[]).default_language(), None);
+        assert!(is_simplified_chinese("简体中文"));
+        assert!(!is_simplified_chinese("Chinese"));
+    }
+
+    #[test]
+    fn falls_back_to_english() {
+        let mut c = catalog(&["Elvish", "English"]);
+        c.definitions.insert(
+            "Blade".to_owned(),
+            text(&[("Elvish", "Elf Blade"), ("English", "Blade EN")]),
+        );
+        c.definitions
+            .insert("Rock".to_owned(), text(&[("English", "Rock EN")]));
+        c.definitions
+            .insert("Empty".to_owned(), text(&[("Elvish", "")]));
+        c.stat_names
+            .insert("StatA".to_owned(), text(&[("Elvish", "Elf A")]));
+        assert_eq!(c.item_name("Blade", "Elvish"), Some("Elf Blade"));
+        assert_eq!(c.item_name("Blade", "Dwarvish"), Some("Blade EN"));
+        assert_eq!(c.item_name("Rock", "Elvish"), Some("Rock EN"));
+        assert_eq!(c.item_name("Empty", "Elvish"), None);
+        assert_eq!(c.item_name("Missing", "Elvish"), None);
+        assert_eq!(c.stat_name("StatA", "Elvish"), Some("Elf A"));
+        assert_eq!(c.stat_name("StatA", "English"), None);
+    }
+
+    #[test]
+    fn round_trips_through_json() {
+        let mut c = catalog(&["English"]);
+        c.definitions
+            .insert("Blade".to_owned(), text(&[("English", "Blade")]));
+        c.source = CatalogSource {
+            game_build: Some("42".to_owned()),
+            metadata_sha256: "ab".repeat(32),
+            files: vec![FileStamp {
+                path: "Data/a.assets".to_owned(),
+                size: 10,
+                modified: 20,
+            }],
+        };
+        let json = serde_json::to_string(&c).unwrap_or_default();
+        assert_eq!(serde_json::from_str::<ItemCatalog>(&json).ok(), Some(c));
+    }
+}

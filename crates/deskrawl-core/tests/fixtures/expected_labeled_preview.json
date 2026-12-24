@@ -1,0 +1,1004 @@
+{
+  "complete": false,
+  "write_allowed": false,
+  "slots": [
+    {
+      "container": "inventory",
+      "index": 0,
+      "outcome": "match",
+      "rule_id": "r-lock",
+      "action": "lock",
+      "planned": true,
+      "name": "夹具之刃",
+      "item": {
+        "count": 1,
+        "uid": "i0",
+        "slot_locked": false,
+        "definition": {
+          "item_type": {
+            "value": 0,
+            "name": "TypeWeapon"
+          },
+          "equip_slot": {
+            "value": 1,
+            "name": "SlotHand"
+          },
+          "base_rarity": {
+            "value": 3,
+            "name": "RarityLegend"
+          },
+          "classes": {
+            "value": 3,
+            "names": [
+              "ClassA",
+              "ClassB"
+            ]
+          },
+          "max_stack": 1
+        },
+        "instance_state": "present",
+        "instance": {
+          "item_level": 820,
+          "rarity": {
+            "value": 3,
+            "name": "RarityLegend"
+          },
+          "locked": false,
+          "upgrade_level": null,
+          "is_ancient": null,
+          "is_black_mist": null,
+          "affixes": [
+            {
+              "stat": {
+                "value": 10,
+                "name": "StatA"
+              },
+              "stat_label": "属性甲",
+              "kind": {
+                "value": 0,
+                "name": "KindFlat"
+              },
+              "value": 12.5
+            },
+            {
+              "stat": {
+                "value": 11,
+                "name": "StatB"
+              },
+              "stat_label": "Stat Beta",
+              "kind": {
+                "value": 1,
+                "name": "KindPercent"
+              },
+              "value": 0.1
+            }
+          ]
+        },
+        "issues": []
+      },
+      "explanations": [
+        {
+          "rule_id": "r-lock",
+          "verdict": "match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "true"
+            },
+            {
+              "subject": "class",
+              "result": "true"
+            },
+            {
+              "subject": "instance",
+              "result": "true"
+            },
+            {
+              "subject": "rarity",
+              "result": "true"
+            },
+            {
+              "subject": "level",
+              "result": "true"
+            },
+            {
+              "subject": "stat",
+              "index": 0,
+              "result": "true",
+              "affixes": [
+                0
+              ]
+            },
+            {
+              "subject": "stat",
+              "index": 1,
+              "result": "true",
+              "affixes": [
+                1
+              ]
+            },
+            {
+              "subject": "hits",
+              "hits": 2,
+              "unknown": 0,
+              "min_hits": 2,
+              "result": "true"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-store",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "rarity",
+              "result": "false"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-gems",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "false"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "container": "inventory",
+      "index": 1,
+      "outcome": "match",
+      "rule_id": "r-lock",
+      "action": "lock",
+      "planned": false,
+      "name": "Fixture Axe",
+      "item": {
+        "count": 1,
+        "uid": "i1",
+        "slot_locked": false,
+        "definition": {
+          "item_type": {
+            "value": 0,
+            "name": "TypeWeapon"
+          },
+          "equip_slot": {
+            "value": 1,
+            "name": "SlotHand"
+          },
+          "base_rarity": {
+            "value": 3,
+            "name": "RarityLegend"
+          },
+          "classes": {
+            "value": 1,
+            "names": [
+              "ClassA"
+            ]
+          },
+          "max_stack": 1
+        },
+        "instance_state": "present",
+        "instance": {
+          "item_level": 900,
+          "rarity": {
+            "value": 3,
+            "name": "RarityLegend"
+          },
+          "locked": true,
+          "upgrade_level": null,
+          "is_ancient": null,
+          "is_black_mist": null,
+          "affixes": [
+            {
+              "stat": {
+                "value": 11,
+                "name": "StatB"
+              },
+              "stat_label": "Stat Beta",
+              "kind": {
+                "value": 1,
+                "name": "KindPercent"
+              },
+              "value": 0.2
+            },
+            {
+              "stat": {
+                "value": 10,
+                "name": "StatA"
+              },
+              "stat_label": "属性甲",
+              "kind": {
+                "value": 0,
+                "name": "KindFlat"
+              },
+              "value": 10.0
+            }
+          ]
+        },
+        "issues": []
+      },
+      "explanations": [
+        {
+          "rule_id": "r-lock",
+          "verdict": "match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "true"
+            },
+            {
+              "subject": "class",
+              "result": "true"
+            },
+            {
+              "subject": "instance",
+              "result": "true"
+            },
+            {
+              "subject": "rarity",
+              "result": "true"
+            },
+            {
+              "subject": "level",
+              "result": "true"
+            },
+            {
+              "subject": "stat",
+              "index": 0,
+              "result": "true",
+              "affixes": [
+                1
+              ]
+            },
+            {
+              "subject": "stat",
+              "index": 1,
+              "result": "true",
+              "affixes": [
+                0
+              ]
+            },
+            {
+              "subject": "hits",
+              "hits": 2,
+              "unknown": 0,
+              "min_hits": 2,
+              "result": "true"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-store",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "rarity",
+              "result": "false"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-gems",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "false"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "container": "inventory",
+      "index": 2,
+      "outcome": "match",
+      "rule_id": "r-gems",
+      "action": "mark",
+      "planned": false,
+      "name": "FixtureGem",
+      "item": {
+        "count": 5,
+        "uid": null,
+        "slot_locked": false,
+        "definition": {
+          "item_type": {
+            "value": 2,
+            "name": "TypeGem"
+          },
+          "equip_slot": {
+            "value": 0,
+            "name": "SlotNone"
+          },
+          "base_rarity": {
+            "value": 0,
+            "name": "RarityCommon"
+          },
+          "classes": {
+            "value": 7,
+            "names": [
+              "ClassA",
+              "ClassB",
+              "ClassC"
+            ]
+          },
+          "max_stack": 99
+        },
+        "instance_state": "none",
+        "instance": null,
+        "issues": []
+      },
+      "explanations": [
+        {
+          "rule_id": "r-lock",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "false"
+            },
+            {
+              "subject": "class",
+              "result": "true"
+            },
+            {
+              "subject": "instance",
+              "result": "false"
+            },
+            {
+              "subject": "rarity",
+              "result": "false"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-store",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "rarity",
+              "result": "false"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-gems",
+          "verdict": "match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "true"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "container": "inventory",
+      "index": 5,
+      "outcome": "unknown",
+      "rule_id": "r-store",
+      "action": null,
+      "planned": false,
+      "name": "夹具斗篷",
+      "item": {
+        "count": 1,
+        "uid": "i5",
+        "slot_locked": false,
+        "definition": {
+          "item_type": {
+            "value": 1,
+            "name": "TypeArmor"
+          },
+          "equip_slot": {
+            "value": 2,
+            "name": "SlotBody"
+          },
+          "base_rarity": {
+            "value": 2,
+            "name": "RarityEpic"
+          },
+          "classes": {
+            "value": 4,
+            "names": [
+              "ClassC"
+            ]
+          },
+          "max_stack": 1
+        },
+        "instance_state": "missing",
+        "instance": null,
+        "issues": []
+      },
+      "explanations": [
+        {
+          "rule_id": "r-lock",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "false"
+            },
+            {
+              "subject": "class",
+              "result": "false"
+            },
+            {
+              "subject": "instance",
+              "result": "unknown"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-store",
+          "verdict": "unknown",
+          "reasons": [
+            "格子有 uid，但注册表中查不到装备实例"
+          ],
+          "checks": [
+            {
+              "subject": "instance",
+              "result": "unknown"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-gems",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "false"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "container": "storage",
+      "index": 0,
+      "outcome": "unknown",
+      "rule_id": "r-lock",
+      "action": null,
+      "planned": false,
+      "name": "夹具之刃",
+      "item": {
+        "count": 1,
+        "uid": "s0",
+        "slot_locked": false,
+        "definition": {
+          "item_type": {
+            "value": 0,
+            "name": "TypeWeapon"
+          },
+          "equip_slot": {
+            "value": 1,
+            "name": "SlotHand"
+          },
+          "base_rarity": {
+            "value": 3,
+            "name": "RarityLegend"
+          },
+          "classes": {
+            "value": 3,
+            "names": [
+              "ClassA",
+              "ClassB"
+            ]
+          },
+          "max_stack": 1
+        },
+        "instance_state": "present",
+        "instance": {
+          "item_level": 810,
+          "rarity": {
+            "value": 3,
+            "name": "RarityLegend"
+          },
+          "locked": false,
+          "upgrade_level": null,
+          "is_ancient": false,
+          "is_black_mist": null,
+          "affixes": [
+            {
+              "stat": {
+                "value": 10,
+                "name": "StatA"
+              },
+              "stat_label": "属性甲",
+              "kind": {
+                "value": 0,
+                "name": "KindFlat"
+              },
+              "value": null
+            },
+            {
+              "stat": {
+                "value": 11,
+                "name": "StatB"
+              },
+              "stat_label": "Stat Beta",
+              "kind": {
+                "value": 1,
+                "name": "KindPercent"
+              },
+              "value": 0.15
+            }
+          ]
+        },
+        "issues": []
+      },
+      "explanations": [
+        {
+          "rule_id": "r-lock",
+          "verdict": "unknown",
+          "reasons": [
+            "条件 0 依赖数值缺失的词条 0"
+          ],
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "true"
+            },
+            {
+              "subject": "class",
+              "result": "true"
+            },
+            {
+              "subject": "instance",
+              "result": "true"
+            },
+            {
+              "subject": "rarity",
+              "result": "true"
+            },
+            {
+              "subject": "level",
+              "result": "true"
+            },
+            {
+              "subject": "stat",
+              "index": 0,
+              "result": "unknown",
+              "affixes": [
+                0
+              ]
+            },
+            {
+              "subject": "stat",
+              "index": 1,
+              "result": "true",
+              "affixes": [
+                1
+              ]
+            },
+            {
+              "subject": "hits",
+              "hits": 1,
+              "unknown": 1,
+              "min_hits": 2,
+              "result": "unknown"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-store",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "rarity",
+              "result": "false"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-gems",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "false"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "container": "storage",
+      "index": 3,
+      "outcome": "match",
+      "rule_id": "r-store",
+      "action": "move_to_storage",
+      "planned": false,
+      "name": "TypeArmor",
+      "item": {
+        "count": 1,
+        "uid": "s3",
+        "slot_locked": false,
+        "definition": {
+          "item_type": {
+            "value": 1,
+            "name": "TypeArmor"
+          },
+          "equip_slot": {
+            "value": 2,
+            "name": "SlotBody"
+          },
+          "base_rarity": {
+            "value": 2,
+            "name": "RarityEpic"
+          },
+          "classes": {
+            "value": 6,
+            "names": [
+              "ClassB",
+              "ClassC"
+            ]
+          },
+          "max_stack": 1
+        },
+        "instance_state": "present",
+        "instance": {
+          "item_level": 500,
+          "rarity": {
+            "value": 2,
+            "name": "RarityEpic"
+          },
+          "locked": false,
+          "upgrade_level": 1,
+          "is_ancient": null,
+          "is_black_mist": null,
+          "affixes": [
+            {
+              "stat": {
+                "value": 12,
+                "name": "StatC"
+              },
+              "stat_label": "StatC",
+              "kind": {
+                "value": 2,
+                "name": "KindMult"
+              },
+              "value": 0.3
+            }
+          ]
+        },
+        "issues": []
+      },
+      "explanations": [
+        {
+          "rule_id": "r-lock",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "false"
+            },
+            {
+              "subject": "class",
+              "result": "false"
+            },
+            {
+              "subject": "instance",
+              "result": "true"
+            },
+            {
+              "subject": "rarity",
+              "result": "false"
+            },
+            {
+              "subject": "level",
+              "result": "false"
+            },
+            {
+              "subject": "stat",
+              "index": 0,
+              "result": "false"
+            },
+            {
+              "subject": "stat",
+              "index": 1,
+              "result": "false"
+            },
+            {
+              "subject": "hits",
+              "hits": 0,
+              "unknown": 0,
+              "min_hits": 2,
+              "result": "false"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-store",
+          "verdict": "match",
+          "checks": [
+            {
+              "subject": "rarity",
+              "result": "true"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-gems",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "false"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "container": "storage",
+      "index": 4,
+      "outcome": "unknown",
+      "rule_id": "r-lock",
+      "action": null,
+      "planned": false,
+      "item": {
+        "count": 1,
+        "uid": "s4",
+        "slot_locked": false,
+        "definition": null,
+        "instance_state": "missing",
+        "instance": null,
+        "issues": [
+          "物品定义：读取失败"
+        ]
+      },
+      "explanations": [
+        {
+          "rule_id": "r-lock",
+          "verdict": "unknown",
+          "reasons": [
+            "格子没有物品定义",
+            "格子读取有问题：物品定义：读取失败"
+          ],
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item",
+              "result": "unknown"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-store",
+          "verdict": "unknown",
+          "reasons": [
+            "格子没有物品定义",
+            "格子读取有问题：物品定义：读取失败"
+          ],
+          "checks": [
+            {
+              "subject": "item",
+              "result": "unknown"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-gems",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "false"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "container": "storage",
+      "index": 7,
+      "outcome": "no_match",
+      "rule_id": null,
+      "action": null,
+      "planned": false,
+      "name": "夹具斗篷",
+      "item": {
+        "count": 1,
+        "uid": "s7",
+        "slot_locked": false,
+        "definition": {
+          "item_type": {
+            "value": 1,
+            "name": "TypeArmor"
+          },
+          "equip_slot": {
+            "value": 2,
+            "name": "SlotBody"
+          },
+          "base_rarity": {
+            "value": 1,
+            "name": "RarityRare"
+          },
+          "classes": {
+            "value": 2,
+            "names": [
+              "ClassB"
+            ]
+          },
+          "max_stack": 1
+        },
+        "instance_state": "present",
+        "instance": {
+          "item_level": 300,
+          "rarity": {
+            "value": 1,
+            "name": "RarityRare"
+          },
+          "locked": false,
+          "upgrade_level": null,
+          "is_ancient": null,
+          "is_black_mist": null,
+          "affixes": [
+            {
+              "stat": {
+                "value": 12,
+                "name": "StatC"
+              },
+              "stat_label": "StatC",
+              "kind": {
+                "value": 0,
+                "name": "KindFlat"
+              },
+              "value": 4.0
+            }
+          ]
+        },
+        "issues": []
+      },
+      "explanations": [
+        {
+          "rule_id": "r-lock",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "true"
+            },
+            {
+              "subject": "item_type",
+              "result": "false"
+            },
+            {
+              "subject": "class",
+              "result": "false"
+            },
+            {
+              "subject": "instance",
+              "result": "true"
+            },
+            {
+              "subject": "rarity",
+              "result": "false"
+            },
+            {
+              "subject": "level",
+              "result": "false"
+            },
+            {
+              "subject": "stat",
+              "index": 0,
+              "result": "false"
+            },
+            {
+              "subject": "stat",
+              "index": 1,
+              "result": "false"
+            },
+            {
+              "subject": "hits",
+              "hits": 0,
+              "unknown": 0,
+              "min_hits": 2,
+              "result": "false"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-store",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "rarity",
+              "result": "false"
+            }
+          ]
+        },
+        {
+          "rule_id": "r-gems",
+          "verdict": "no_match",
+          "checks": [
+            {
+              "subject": "container",
+              "result": "false"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "per_rule": [
+    {
+      "rule_id": "r-lock",
+      "matched": 2,
+      "unknown": 2
+    },
+    {
+      "rule_id": "r-store",
+      "matched": 1,
+      "unknown": 2
+    },
+    {
+      "rule_id": "r-gems",
+      "matched": 1,
+      "unknown": 0
+    }
+  ],
+  "totals": {
+    "matched": 4,
+    "unknown": 3,
+    "no_match": 1,
+    "planned_writes": 1
+  },
+  "invalid_rules": [
+    {
+      "rule_id": "r-retired",
+      "reasons": [
+        "rules[4].stats[0].stat：属性 StatRetired 不在枚举目录中"
+      ]
+    }
+  ]
+}

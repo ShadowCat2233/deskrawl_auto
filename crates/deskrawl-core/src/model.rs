@@ -78,8 +78,11 @@ pub struct Slot {
 }
 
 /// 物品定义（枚举字段均为游戏枚举的数值）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemDef {
+    /// 资源名（物品目录的键）；取不到时为 `None`。判定不读取该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
     /// 物品类型。
     pub item_type: i32,
     /// 装备部位。

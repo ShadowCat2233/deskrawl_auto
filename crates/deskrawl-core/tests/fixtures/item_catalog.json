@@ -1,0 +1,17 @@
+{
+  "languages": ["Elvish", "English", "Chinese (Simplified)"],
+  "definitions": {
+    "FixtureBlade": { "Elvish": "Lhain Megil", "English": "Fixture Blade", "Chinese (Simplified)": "夹具之刃" },
+    "FixtureCloak": { "Elvish": "Lhain Coll", "English": "Fixture Cloak", "Chinese (Simplified)": "夹具斗篷" },
+    "FixtureAxe": { "English": "Fixture Axe" }
+  },
+  "stat_names": {
+    "StatA": { "Elvish": "Stat Alpha (elf)", "English": "Stat Alpha", "Chinese (Simplified)": "属性甲" },
+    "StatB": { "English": "Stat Beta" }
+  },
+  "source": {
+    "game_build": "1",
+    "metadata_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "files": [{ "path": "Fixture_Data/fixture.assets", "size": 1, "modified": 0 }]
+  }
+}
