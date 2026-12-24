@@ -470,6 +470,8 @@ fn scripts_avoid_html_injection_and_eval() {
         "view-adapt.js",
         "view-logs.js",
         "view-settings.js",
+        "view-receipts.js",
+        "writes.js",
     ] {
         let response = server.send("GET", &format!("/assets/{name}"), &[]);
         assert_eq!(response.status, 200, "{name}");

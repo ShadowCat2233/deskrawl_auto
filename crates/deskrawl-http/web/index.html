@@ -15,7 +15,7 @@
     <img class="brand-mark" src="/assets/favicon.svg" alt="" width="28" height="28">
     <div>
       <h1 class="brand-name">Deskrawl Auto <span class="badge">非官方</span></h1>
-      <p class="brand-version">版本 {{APP_VERSION}} · 只读预览</p>
+      <p class="brand-version">版本 {{APP_VERSION}}</p>
     </div>
   </div>
   <div class="game-bar" id="game-bar" aria-live="polite"></div>
@@ -24,6 +24,7 @@
   <button type="button" role="tab" id="tab-inventory" aria-controls="panel-inventory" data-tab="inventory">背包</button>
   <button type="button" role="tab" id="tab-rules" aria-controls="panel-rules" data-tab="rules">规则</button>
   <button type="button" role="tab" id="tab-adapt" aria-controls="panel-adapt" data-tab="adapt">适配</button>
+  <button type="button" role="tab" id="tab-receipts" aria-controls="panel-receipts" data-tab="receipts">回执</button>
   <button type="button" role="tab" id="tab-logs" aria-controls="panel-logs" data-tab="logs">日志</button>
   <button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" data-tab="settings">设置</button>
 </nav>
@@ -32,10 +33,11 @@
   <section class="panel" role="tabpanel" id="panel-inventory" aria-labelledby="tab-inventory" tabindex="-1"></section>
   <section class="panel" role="tabpanel" id="panel-rules" aria-labelledby="tab-rules" tabindex="-1" hidden></section>
   <section class="panel" role="tabpanel" id="panel-adapt" aria-labelledby="tab-adapt" tabindex="-1" hidden></section>
+  <section class="panel" role="tabpanel" id="panel-receipts" aria-labelledby="tab-receipts" tabindex="-1" hidden></section>
   <section class="panel" role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" tabindex="-1" hidden></section>
   <section class="panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" tabindex="-1" hidden></section>
 </main>
-<footer class="footer">本工具只在本机运行，与游戏开发商无关联。当前版本只读取游戏数据，不会修改游戏。</footer>
+<footer class="footer">本工具只在本机运行，与游戏开发商无关联。写操作只改变物品的锁定状态，每次应用前自动备份游戏存档，并生成回执。</footer>
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="expired" id="expired" role="alertdialog" aria-labelledby="expired-title" hidden>
   <div class="expired-card">

@@ -18,6 +18,7 @@ import {
   enumOptions,
   errorSummary,
   labelOf,
+  lockPlan,
   moveItem,
   namedText,
   newRuleId,
@@ -27,6 +28,7 @@ import {
   slotName,
   slotRarity,
 } from "./logic.js";
+import { previewThenApply } from "./writes.js";
 
 const TRI = [
   { value: "", label: "不限" },
@@ -47,6 +49,7 @@ export function createRules(ctx, root) {
   const messages = el("div", { class: "messages", attrs: { "aria-live": "polite" } });
   const listHost = el("div", { class: "rule-list-host" });
   const capacityHost = el("div", { class: "capacity-host" });
+  const planHost = el("section", { class: "card plan-host", attrs: { "aria-label": "锁定计划" } });
   const editorHost = el("div", { class: "editor-host" });
   const importMode = select(
     [
@@ -72,7 +75,7 @@ export function createRules(ctx, root) {
     el(
       "div",
       { class: "rules-layout" },
-      el("div", { class: "rules-side" }, listHost, capacityHost),
+      el("div", { class: "rules-side" }, planHost, listHost, capacityHost),
       editorHost,
     ),
   );
@@ -656,20 +659,77 @@ export function createRules(ctx, root) {
     replace(messages, pageErrors ? errorList(pageErrors) : null);
   }
 
+  // ---- 锁定计划（M7） ----
+
+  function renderPlan() {
+    const snapshot = store.snapshot;
+    if (!ctx.connected() || !snapshot?.preview) {
+      replace(
+        planHost,
+        el("h2", { text: "锁定计划" }),
+        el("p", { class: "muted small", text: "连接游戏后，按当前规则列出需要锁定的格子。" }),
+      );
+      return;
+    }
+    const plan = lockPlan(snapshot.preview.slots);
+    const allowed = store.state?.write_allowed === true;
+    const busy = store.state?.operation?.status === "running";
+    const reasons = store.state?.write_blockers ?? [];
+    const names = plan.slice(0, 5).map((s) => `${CONTAINER_TEXT[s.container]}第 ${s.index + 1} 格 ${slotName(s)}`);
+    replace(
+      planHost,
+      el("h2", { text: "锁定计划" }),
+      el("p", {
+        text: plan.length
+          ? `当前规则需要锁定 ${plan.length} 格${plan.length > 50 ? "（每次最多执行 50 格）" : ""}。结果为“未知”的格子不会执行。`
+          : "当前规则没有需要锁定的格子。",
+      }),
+      names.length ? el("ul", { class: "plan-list" }, ...names.map((text) => el("li", { text }))) : null,
+      plan.length > names.length ? el("p", { class: "muted small", text: `等 ${plan.length} 格` }) : null,
+      button(
+        "执行锁定计划",
+        (e) =>
+          ctx.run(e.currentTarget, async () => {
+            try {
+              await previewThenApply(ctx, {
+                path: "/rules/apply",
+                body: { expected_snapshot: snapshot.snapshot.captured_at },
+                title: "执行锁定计划",
+              });
+            } catch (err) {
+              if (err instanceof ApiError && err.info.code === "stale_snapshot") {
+                toast("快照已更新，已重新读取，请确认最新的计划后再执行。", "error");
+                await ctx.loadSnapshot();
+                return;
+              }
+              throw err;
+            }
+          }),
+        { iconName: "lock", kind: "primary", disabled: !allowed || busy || plan.length === 0 },
+      ),
+      allowed ? null : el("p", { class: "muted small", text: reasons.join("；") }),
+    );
+  }
+
   ctx.onChange((change) => {
     if (change === "rules") {
       renderList();
       renderCapacity();
+      renderPlan();
     } else if (change === "catalog") {
       renderList();
       renderCapacity();
       renderEditor();
     } else if (change === "snapshot") {
       updateObserved();
+      renderPlan();
+    } else if (change === "state" || change === "operation") {
+      renderPlan();
     }
   });
   renderList();
   renderCapacity();
   renderEditor();
+  renderPlan();
   return { show() {} };
 }

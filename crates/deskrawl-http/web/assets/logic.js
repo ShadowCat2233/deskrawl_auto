@@ -85,6 +85,10 @@ const CODE_TEXT = {
   disabled: "该功能已关闭。",
   payload_too_large: "请求过大。",
   internal: "内部错误。",
+  online_character: "当前是在线角色，设置中未允许对在线角色写入。",
+  stale_snapshot: "快照已更新，请先查看最新的预览。",
+  write_failed: "写操作失败。",
+  first_apply_single: "第一次应用只允许一项，成功后才允许批量。",
 };
 
 export function actionText(action) {
@@ -512,6 +516,74 @@ export function documentWarnings(documents) {
     }
   }
   return out;
+}
+
+// ---- 写操作（M7） ----
+
+export const WRITE_MODE_TEXT = { dry_run: "预演", test: "测试写入", apply: "应用" };
+const ITEM_OUTCOME_TEXT = {
+  planned: "将写入",
+  ok: "已完成",
+  no_op: "已是目标状态",
+  refused: "未执行（检查未通过）",
+  failed: "失败",
+  rolled_back: "读回不一致，已恢复原值",
+  skipped: "已跳过",
+};
+const BATCH_OUTCOME_TEXT = { ok: "成功", refused: "有项未执行", failed: "失败", cancelled: "已取消" };
+const PERSISTENCE_TEXT = {
+  not_applicable: "无需保存",
+  pending: "等待游戏保存",
+  persisted: "游戏已开始保存",
+  unknown: "保存状态未知",
+};
+
+export function itemOutcomeText(outcome) {
+  return ITEM_OUTCOME_TEXT[outcome] ?? String(outcome ?? "");
+}
+
+export function batchOutcomeText(outcome) {
+  return BATCH_OUTCOME_TEXT[outcome] ?? String(outcome ?? "");
+}
+
+export function persistenceText(persistence) {
+  return PERSISTENCE_TEXT[persistence] ?? String(persistence ?? "");
+}
+
+// 发起写入的目标：从快照中取格子的 uid 摘要（没有 uid 时为 null）。
+export function writeItem(snapshot, container, index) {
+  const block = snapshot?.containers?.find((c) => c.kind === container);
+  const slot = block?.slots?.find((s) => s.index === index);
+  if (!slot) {
+    return null;
+  }
+  return { container, index, uid_digest: slot.uid_digest ?? null };
+}
+
+// 当前预览中的锁定计划：需要执行、动作为锁定且结果为命中的格子。
+export function lockPlan(slots) {
+  return (slots ?? []).filter((s) => s.planned && s.action === "lock" && s.outcome === "match");
+}
+
+// 回执标题，例如“应用锁定 1 项 · 成功”。
+export function receiptTitle(receipt) {
+  const action = receipt?.action === "unlock" ? "解锁" : "锁定";
+  const mode = WRITE_MODE_TEXT[receipt?.mode] ?? receipt?.mode ?? "";
+  const count = receipt?.items?.length ?? 0;
+  return `${mode}${action} ${count} 项 · ${batchOutcomeText(receipt?.outcome)}`;
+}
+
+// 回执中一项的说明，例如“背包第 1 格 阿尔法之刃：已完成”。
+export function receiptItemText(item) {
+  const where = `${item.action.container === "storage" ? "仓库" : "背包"}第 ${item.action.index + 1} 格`;
+  const name = item.subject?.name || item.subject?.asset || "";
+  const text = `${where}${name ? ` ${name}` : ""}：${itemOutcomeText(item.outcome)}`;
+  return item.error ? `${text}（${item.error}）` : text;
+}
+
+// 预演结果中将要写入的项数。
+export function plannedCount(receipt) {
+  return (receipt?.items ?? []).filter((i) => i.outcome === "planned").length;
 }
 
 // 按格子序号把预览格子排进容器的全部格子位置；空位为 `null`。

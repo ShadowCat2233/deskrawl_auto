@@ -17,7 +17,9 @@ import {
   slotName,
   slotRarity,
   verdictText,
+  writeItem,
 } from "./logic.js";
+import { previewThenApply } from "./writes.js";
 
 const CONTAINER_TEXT = { inventory: "背包", storage: "仓库" };
 
@@ -28,9 +30,62 @@ export function createInventory(ctx, root) {
 
   const toolbar = el("div", { class: "toolbar" });
   const summary = el("p", { class: "summary", attrs: { "aria-live": "polite" } });
+  const blockers = el("div", { attrs: { "aria-live": "polite" } });
   const grids = el("div", { class: "grids" });
   const detail = el("aside", { class: "detail", attrs: { "aria-live": "polite", "aria-label": "物品详情" } });
-  replace(root, toolbar, summary, el("div", { class: "inventory-layout" }, grids, detail));
+  let writeHost = null;
+  replace(root, toolbar, blockers, summary, el("div", { class: "inventory-layout" }, grids, detail));
+
+  function renderBlockers() {
+    const list = store.state?.write_blockers ?? [];
+    if (!ctx.connected() || list.length === 0) {
+      replace(blockers);
+      return;
+    }
+    replace(
+      blockers,
+      el(
+        "div",
+        { class: "banner banner-warn write-blockers" },
+        icon("warn"),
+        el("span", { text: "锁定与解锁暂不可用：" }),
+        el("ul", {}, ...list.map((text) => el("li", { text }))),
+      ),
+    );
+  }
+
+  // 格子详情中的锁定/解锁按钮：先预演，确认后应用。
+  function renderWriteControls() {
+    const slot = currentSlot();
+    if (!writeHost || !slot) return;
+    const locked = slotLocked(slot);
+    const target = writeItem(store.snapshot?.snapshot, slot.container, slot.index);
+    const allowed = store.state?.write_allowed === true;
+    const busy = store.state?.operation?.status === "running";
+    const reasons = store.state?.write_blockers ?? [];
+    const label = locked ? "解锁" : "锁定";
+    replace(
+      writeHost,
+      button(
+        label,
+        (e) =>
+          ctx.run(e.currentTarget, () =>
+            previewThenApply(ctx, {
+              path: locked ? "/inventory/unlock" : "/inventory/lock",
+              body: { items: [target] },
+              title: `${label} ${slotName(slot)}`,
+            }),
+          ),
+        {
+          iconName: locked ? "unlock" : "lock",
+          kind: "primary",
+          disabled: !allowed || !target || busy,
+          title: allowed ? `先预演，确认后再${label}` : reasons.join("；"),
+        },
+      ),
+      allowed ? null : el("p", { class: "muted small", text: reasons.join("；") }),
+    );
+  }
 
   function rarityEntries() {
     return store.catalog?.enums?.rarity ?? [];
@@ -309,9 +364,11 @@ export function createInventory(ctx, root) {
   function renderDetail() {
     const slot = currentSlot();
     if (!slot) {
+      writeHost = null;
       replace(detail, el("p", { class: "muted", text: "选择一个格子查看详情。可以用方向键在格子间移动。" }));
       return;
     }
+    writeHost = el("div", { class: "write-controls" });
     const item = slot.item;
     const definition = item.definition;
     const instance = item.instance;
@@ -385,6 +442,7 @@ export function createInventory(ctx, root) {
         slot.action ? `（${actionText(slot.action)}${slot.planned ? "，需要执行" : "，无需执行"}）` : "",
       ),
       list,
+      writeHost,
       item.issues?.length ? el("p", { class: "banner banner-warn", text: `读取问题：${item.issues.join("；")}` }) : null,
       el("h3", { text: `词条（${instance?.affixes?.length ?? 0}）` }),
       instance ? affixes : el("p", { class: "muted", text: item.instance_state === "missing" ? "装备数据暂未读到，稍后刷新快照。" : "不是装备。" }),
@@ -395,6 +453,7 @@ export function createInventory(ctx, root) {
         renderGrids();
       }, { iconName: "close", kind: "ghost" }),
     );
+    renderWriteControls();
   }
 
   ctx.onChange((change) => {
@@ -403,12 +462,15 @@ export function createInventory(ctx, root) {
     } else if (change === "catalog") {
       renderToolbar();
       renderGrids();
-    } else if (change === "state") {
+    } else if (change === "state" || change === "operation") {
       renderMonitor();
       renderSummary();
+      renderBlockers();
+      renderWriteControls();
     }
   });
   renderToolbar();
   renderGrids();
+  renderBlockers();
   return { show() {} };
 }

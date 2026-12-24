@@ -1,4 +1,4 @@
-// 设置页：语言、监控、网络、数据目录、按区块重置。
+// 设置页：语言、监控、网络、写操作、数据目录、按区块重置。
 
 import { ApiError } from "./api.js";
 import { button, confirmDialog, el, field, replace, toast } from "./dom.js";
@@ -10,8 +10,11 @@ const SECTIONS = [
   { value: "network", label: "网络" },
   { value: "adapt", label: "适配包来源" },
   { value: "window", label: "窗口位置与大小" },
+  { value: "writes", label: "写操作" },
   { value: "all", label: "全部设置" },
 ];
+
+const ONLINE_RISK = "在线存档由服务器保存，本地备份无法回滚。";
 
 export function createSettings(ctx, root) {
   const { store, api } = ctx;
@@ -41,6 +44,26 @@ export function createSettings(ctx, root) {
     const monitorOn = el("input", { type: "checkbox", checked: settings.monitor.enabled });
     const interval = el("input", { type: "number", min: MONITOR_MIN, max: MONITOR_MAX, step: 1, value: settings.monitor.interval_secs });
     const network = el("input", { type: "checkbox", checked: settings.network.enabled });
+    const wasOnline = settings.writes?.allow_online === true;
+    const allowOnline = el("input", {
+      type: "checkbox",
+      checked: wasOnline,
+      on: {
+        change: async () => {
+          if (!allowOnline.checked || wasOnline) return;
+          const ok = await confirmDialog({
+            title: "允许对在线角色写入",
+            body: [
+              ONLINE_RISK,
+              "写入可能在下一次服务器同步时被覆盖，或与服务器数据冲突。只在你清楚后果时打开，保存设置后生效。",
+            ],
+            confirmText: "我已了解风险，允许",
+            danger: true,
+          });
+          allowOnline.checked = ok;
+        },
+      },
+    });
     const errorHost = el("div");
     const saveButton = el("button", { type: "submit", class: "btn btn-primary", text: "保存设置" });
     form.onsubmit = async (event) => {
@@ -56,11 +79,17 @@ export function createSettings(ctx, root) {
         language: language.value || null,
         monitor: { enabled: monitorOn.checked, interval_secs: seconds },
         network: { enabled: network.checked },
+        writes: { ...settings.writes, allow_online: allowOnline.checked },
       };
+      const body = { settings: next, expected_revision: doc.revision };
+      if (allowOnline.checked && !wasOnline) {
+        body.confirm_allow_online = true;
+      }
       await ctx.run(saveButton, async () => {
         try {
-          await api.post("/settings", { settings: next, expected_revision: doc.revision });
+          await api.post("/settings", body);
           toast("设置已保存。", "ok");
+          await ctx.loadState();
         } catch (err) {
           if (err instanceof ApiError && err.info.code === "conflict") {
             toast("设置已在别处被修改，已重新读取。", "error");
@@ -85,6 +114,13 @@ export function createSettings(ctx, root) {
       store.state?.offline && settings.network.enabled
         ? el("p", { class: "muted small", text: "本次以 --offline 启动，联网已被命令行禁止。" })
         : null,
+      el(
+        "fieldset",
+        { class: "write-settings" },
+        el("legend", { text: "写操作" }),
+        el("label", { class: "check" }, allowOnline, el("span", { text: "允许对在线角色写入（锁定、解锁）" })),
+        el("p", { class: "banner banner-warn small", text: `风险：${ONLINE_RISK}打开时需要再次确认。` }),
+      ),
       errorHost,
       el("div", { class: "form-actions" }, saveButton),
     );

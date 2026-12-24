@@ -7,9 +7,10 @@ import { createInventory } from "./view-inventory.js";
 import { createRules } from "./view-rules.js";
 import { createAdapt } from "./view-adapt.js";
 import { createLogs } from "./view-logs.js";
+import { createReceipts } from "./view-receipts.js";
 import { createSettings } from "./view-settings.js";
 
-const TABS = ["inventory", "rules", "adapt", "logs", "settings"];
+const TABS = ["inventory", "rules", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
@@ -278,12 +279,20 @@ function handleEvent(name, data) {
       }
     }
   } else if (name === "operation") {
-    if (data.status === "failed") {
-      toast(`操作失败：${data.message ?? ""}`, "error");
-    } else if (data.status === "done" && data.message) {
-      toast(data.message, "ok");
+    // 写操作的结果由发起处的对话框与回执页展示。
+    if (data.kind !== "write") {
+      if (data.status === "failed") {
+        toast(`操作失败：${data.message ?? ""}`, "error");
+      } else if (data.status === "done" && data.message) {
+        toast(data.message, "ok");
+      }
     }
     notify("operation");
+    if (data.kind === "write" && data.status !== "running") {
+      notify("receipts");
+    }
+  } else if (name === "receipt") {
+    notify("receipts");
   } else if (name === "snapshot") {
     if (data.captured_at !== store.snapshot?.snapshot?.captured_at) {
       ctx.loadSnapshot();
@@ -306,6 +315,7 @@ async function start() {
   views.inventory = createInventory(ctx, document.getElementById("panel-inventory"));
   views.rules = createRules(ctx, document.getElementById("panel-rules"));
   views.adapt = createAdapt(ctx, document.getElementById("panel-adapt"));
+  views.receipts = createReceipts(ctx, document.getElementById("panel-receipts"));
   views.logs = createLogs(ctx, document.getElementById("panel-logs"));
   views.settings = createSettings(ctx, document.getElementById("panel-settings"));
   ctx.onChange((change) => {

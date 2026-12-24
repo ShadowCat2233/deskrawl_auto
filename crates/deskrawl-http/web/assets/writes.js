@@ -1,0 +1,111 @@
+// 写操作流程（M7）：先预演，展示将写入的项并确认，再应用；回执的显示。
+
+import { ApiError } from "./api.js";
+import { confirmDialog, el, toast } from "./dom.js";
+import {
+  errorSummary,
+  formatTime,
+  persistenceText,
+  plannedCount,
+  receiptItemText,
+  receiptTitle,
+} from "./logic.js";
+
+const RECEIPT_WAIT_MS = 120000;
+const RECEIPT_POLL_MS = 300;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// 发起写操作并等待回执写出（操作结束时写出）。
+export async function submit(api, path, body) {
+  const accepted = await api.post(path, body);
+  const deadline = Date.now() + RECEIPT_WAIT_MS;
+  while (Date.now() < deadline) {
+    await sleep(RECEIPT_POLL_MS);
+    try {
+      return await api.get(`/receipts/${accepted.receipt_id}`);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.info.code === "not_found")) {
+        throw err;
+      }
+    }
+  }
+  throw new Error("等待回执超时，请稍后在“回执”页查看。");
+}
+
+// 回执详情（逐项列出结果与前置检查）。
+export function receiptView(receipt, { compact = false } = {}) {
+  const items = el("ol", { class: "receipt-items" });
+  for (const item of receipt.items ?? []) {
+    const failed = (item.preconditions ?? []).filter((c) => !c.ok);
+    items.append(
+      el(
+        "li",
+        { data: { outcome: item.outcome } },
+        el("span", { text: receiptItemText(item) }),
+        !compact && failed.length
+          ? el("span", { class: "muted small", text: ` 未通过：${failed.map((c) => c.detail || c.check).join("；")}` })
+          : null,
+      ),
+    );
+  }
+  const facts = [];
+  if (!compact) {
+    facts.push(`时间 ${formatTime(receipt.started_at)}`);
+    if (receipt.persistence && receipt.persistence !== "not_applicable") {
+      facts.push(persistenceText(receipt.persistence));
+    }
+    if (receipt.backup) {
+      facts.push(`已备份存档 ${receipt.backup.files} 个文件（${receipt.backup.id}）`);
+    }
+    if (receipt.truncated) {
+      facts.push(`另有 ${receipt.truncated} 项超出单批上限，未包含`);
+    }
+  }
+  return el(
+    "div",
+    { class: "receipt" },
+    el("p", { class: "receipt-title", data: { outcome: receipt.outcome }, text: receiptTitle(receipt) }),
+    facts.length ? el("p", { class: "muted small", text: facts.join(" · ") }) : null,
+    receipt.error ? el("p", { class: "banner banner-warn", text: receipt.error }) : null,
+    items,
+  );
+}
+
+// 预演 → 确认 → 应用。`body` 不含 mode。返回应用的回执；取消或预演无可写项时返回 null。
+export async function previewThenApply(ctx, { path, body, title }) {
+  const preview = await submit(ctx.api, path, { ...body, mode: "dry_run" });
+  const planned = plannedCount(preview);
+  if (planned === 0) {
+    await confirmDialog({
+      title,
+      body: ["预演结果：没有需要写入的项。", receiptView(preview, { compact: true })],
+      confirmText: "知道了",
+    });
+    return null;
+  }
+  const firstApply = ctx.store.state?.writes?.applied_before !== true;
+  const ok = await confirmDialog({
+    title,
+    body: [
+      `预演通过，将写入 ${planned} 项。应用前会自动备份游戏存档。`,
+      firstApply ? "这是本数据目录中的第一次应用，只允许一项；成功后才允许批量。" : null,
+      "写入后游戏界面的锁定图标可能要切换一次页面才会更新。",
+      receiptView(preview, { compact: true }),
+    ].filter(Boolean),
+    confirmText: "应用",
+  });
+  if (!ok) {
+    return null;
+  }
+  const receipt = await submit(ctx.api, path, { ...body, mode: "apply" });
+  toast(receiptTitle(receipt), receipt.outcome === "ok" ? "ok" : "error");
+  return receipt;
+}
+
+// 写操作错误的一行说明。
+export function writeErrorText(err) {
+  return err instanceof ApiError ? errorSummary(err.info) : String(err?.message ?? err);
+}

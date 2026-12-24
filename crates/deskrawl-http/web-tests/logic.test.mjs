@@ -36,6 +36,14 @@ import {
   slotLocked,
   slotName,
   slotRarity,
+  batchOutcomeText,
+  itemOutcomeText,
+  lockPlan,
+  persistenceText,
+  plannedCount,
+  receiptItemText,
+  receiptTitle,
+  writeItem,
 } from "../web/assets/logic.js";
 
 function slot({ container = "inventory", index = 0, outcome = "no_match", name, rarity, base, affixes = 0, locked = false, slotLockedFlag = false, type = "TypeBlade" } = {}) {
@@ -308,5 +316,70 @@ describe("日志查询串", () => {
       logQueryString({ category: "rules", query: "保存 规则", before: "2026-12-24T08:00:00.000Z", limit: 50 }),
       "?category=rules&query=%E4%BF%9D%E5%AD%98+%E8%A7%84%E5%88%99&before=2026-12-24T08%3A00%3A00.000Z&limit=50",
     );
+  });
+});
+
+describe("写操作", () => {
+  const snapshot = {
+    containers: [
+      { kind: "inventory", slots: [{ index: 0, uid_digest: "0123456789abcdef" }, { index: 3 }] },
+      { kind: "storage", slots: [] },
+    ],
+  };
+
+  it("取格子的 uid 摘要", () => {
+    assert.deepEqual(writeItem(snapshot, "inventory", 0), {
+      container: "inventory",
+      index: 0,
+      uid_digest: "0123456789abcdef",
+    });
+    assert.deepEqual(writeItem(snapshot, "inventory", 3), { container: "inventory", index: 3, uid_digest: null });
+    assert.equal(writeItem(snapshot, "storage", 0), null);
+    assert.equal(writeItem(null, "inventory", 0), null);
+  });
+
+  it("锁定计划只含需要执行的命中锁定", () => {
+    const slots = [
+      { index: 0, planned: true, action: "lock", outcome: "match" },
+      { index: 1, planned: false, action: "lock", outcome: "match" },
+      { index: 2, planned: true, action: "mark", outcome: "match" },
+      { index: 3, planned: false, action: null, outcome: "unknown" },
+    ];
+    assert.deepEqual(lockPlan(slots).map((s) => s.index), [0]);
+    assert.deepEqual(lockPlan(undefined), []);
+  });
+
+  it("回执文字", () => {
+    const receipt = {
+      mode: "apply",
+      action: "lock",
+      outcome: "failed",
+      items: [
+        { action: { container: "inventory", index: 0 }, subject: { name: "阿尔法之刃" }, outcome: "ok" },
+        { action: { container: "storage", index: 4 }, subject: { asset: "pebble_beta" }, outcome: "rolled_back", error: "读回不一致" },
+        { action: { container: "inventory", index: 1 }, subject: {}, outcome: "planned" },
+      ],
+    };
+    assert.equal(receiptTitle(receipt), "应用锁定 3 项 · 失败");
+    assert.equal(receiptItemText(receipt.items[0]), "背包第 1 格 阿尔法之刃：已完成");
+    assert.equal(
+      receiptItemText(receipt.items[1]),
+      "仓库第 5 格 pebble_beta：读回不一致，已恢复原值（读回不一致）",
+    );
+    assert.equal(receiptItemText(receipt.items[2]), "背包第 2 格：将写入");
+    assert.equal(plannedCount(receipt), 1);
+    assert.equal(itemOutcomeText("skipped"), "已跳过");
+    assert.equal(batchOutcomeText("cancelled"), "已取消");
+    assert.equal(persistenceText("persisted"), "游戏已开始保存");
+    assert.equal(itemOutcomeText("future"), "future");
+  });
+
+  it("新错误码有固定文案", () => {
+    for (const code of ["online_character", "stale_snapshot", "write_failed", "first_apply_single"]) {
+      const info = errorFromResponse(400, { error: { code, message: "" } });
+      assert.notEqual(errorSummary(info), "");
+    }
+    const info = errorFromResponse(400, { error: { code: "first_apply_single", message: "x" }, detail: "实际 2 项" });
+    assert.match(errorSummary(info), /实际 2 项/);
   });
 });
