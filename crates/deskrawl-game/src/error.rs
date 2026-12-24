@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// 游戏文件解析与布局生成的错误。
+/// 游戏文件解析、布局生成与进程只读读取的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum GameError {
     /// 文件系统操作失败。
@@ -141,6 +141,149 @@ pub enum GameError {
         /// 原因。
         reason: String,
     },
+    /// 枚举进程失败。
+    #[error("无法枚举系统进程（错误码 {code}）")]
+    ProcessList {
+        /// Win32 错误码。
+        code: u32,
+    },
+    /// 没有运行中的游戏进程。
+    #[error("没有找到运行中的 Deskrawl.exe，请先启动游戏并进入角色")]
+    ProcessNotFound,
+    /// 指定的 PID 不是游戏进程。
+    #[error("进程 {pid} 不存在或不是 Deskrawl.exe")]
+    ProcessNotGame {
+        /// 指定的 PID。
+        pid: u32,
+    },
+    /// 有多个游戏进程。
+    #[error(
+        "找到多个 Deskrawl.exe 进程（PID：{}），请指定其中一个",
+        join_pids(pids)
+    )]
+    ProcessAmbiguous {
+        /// 全部候选 PID。
+        pids: Vec<u32>,
+    },
+    /// 打开进程被拒绝。
+    #[error(
+        "无权读取进程 {pid}（拒绝访问）。游戏可能以管理员身份运行而本程序没有，或游戏受保护；请以相同的权限级别运行本程序"
+    )]
+    ProcessAccessDenied {
+        /// PID。
+        pid: u32,
+    },
+    /// 打开进程或查询进程信息失败。
+    #[error("无法访问进程 {pid}：{operation}失败（错误码 {code}）")]
+    ProcessQuery {
+        /// PID。
+        pid: u32,
+        /// 失败的操作。
+        operation: &'static str,
+        /// Win32 错误码或 NTSTATUS。
+        code: i64,
+    },
+    /// 游戏进程已退出。
+    #[error("游戏进程 {pid} 已退出，请重新连接")]
+    ProcessExited {
+        /// PID。
+        pid: u32,
+    },
+    /// 进程或模块的路径不在指定的游戏目录中。
+    #[error("{what} 的路径 {} 不在游戏目录 {} 中", actual.display(), expected.display())]
+    PathMismatch {
+        /// 被核对的对象。
+        what: &'static str,
+        /// 期望的目录。
+        expected: PathBuf,
+        /// 实际路径。
+        actual: PathBuf,
+    },
+    /// 进程中找不到某个模块。
+    #[error("游戏进程中没有加载 {name}")]
+    ModuleNotFound {
+        /// 模块文件名。
+        name: String,
+    },
+    /// 进程中的模块与磁盘文件不一致。
+    #[error("进程中的 {name} 与磁盘文件不一致（{reason}），游戏可能已更新，请重启游戏")]
+    ModuleMismatch {
+        /// 模块文件名。
+        name: String,
+        /// 不一致的项目。
+        reason: String,
+    },
+    /// 读取地址不在用户态范围内。
+    #[error("读取地址 0x{address:X}（长度 {len}）不在用户态地址范围内")]
+    InvalidAddress {
+        /// 地址。
+        address: u64,
+        /// 长度。
+        len: u64,
+    },
+    /// 单次读取超过上限。
+    #[error("单次读取 {len} 字节超过上限 {max} 字节")]
+    ReadTooLarge {
+        /// 请求长度。
+        len: u64,
+        /// 上限。
+        max: u64,
+    },
+    /// 读取进程内存失败或不完整。
+    #[error("读取进程内存 0x{address:X}（长度 {len}）失败：只读到 {read} 字节（错误码 {code}）")]
+    MemoryRead {
+        /// 地址。
+        address: u64,
+        /// 请求长度。
+        len: u64,
+        /// 实际读到的字节数。
+        read: u64,
+        /// Win32 错误码。
+        code: u32,
+    },
+    /// 无法从 GameAssembly.dll 的导出函数推导 IL2CPP 运行时结构。
+    #[error("无法推导 IL2CPP 运行时结构：{reason}")]
+    RuntimeLayout {
+        /// 原因。
+        reason: String,
+    },
+    /// 进程中找不到逻辑类型的运行时类对象。
+    #[error("未能在游戏进程中定位逻辑类型 {key} 的运行时类：{reason}")]
+    RuntimeTypeNotFound {
+        /// 逻辑键。
+        key: &'static str,
+        /// 原因。
+        reason: String,
+    },
+    /// 运行时类与 metadata/M3a 布局不一致。
+    #[error("逻辑类型 {key}（{type_name}）的运行时类与游戏文件不一致：{reason}；已中止读取")]
+    RuntimeTypeMismatch {
+        /// 逻辑键。
+        key: &'static str,
+        /// 期望的类型全名。
+        type_name: String,
+        /// 不一致之处。
+        reason: String,
+    },
+    /// 运行时对象结构不符合预期。
+    #[error("游戏进程中的对象无效：{reason}")]
+    InvalidObject {
+        /// 原因。
+        reason: String,
+    },
+    /// 多次重试后读取期间仍有变化。
+    #[error("连续 {attempts} 次读取期间游戏数据都在变化，请稍后重试")]
+    SnapshotChanged {
+        /// 尝试次数。
+        attempts: u32,
+    },
+}
+
+fn join_pids(pids: &[u32]) -> String {
+    pids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 fn join_paths(paths: &[PathBuf]) -> String {

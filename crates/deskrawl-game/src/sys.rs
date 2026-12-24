@@ -1,13 +1,220 @@
 //! 本 crate 中唯一调用 Win32 API 的模块。
+//!
+//! 对游戏进程只做只读访问：打开进程时只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`，
+//! 不调用任何写入、分配、远程线程、调试或挂起相关的 API。
 #![allow(unsafe_code)]
 
 use std::ffi::OsString;
 use std::iter;
+use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_SUCCESS,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_READ, QueryFullProcessImageNameW,
+};
+
+/// 打开游戏进程时申请的全部权限。
+pub(crate) const PROCESS_READ_ACCESS: u32 = PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION;
+
+const MAX_IMAGE_PATH: usize = 32 * 1024;
+
+/// 进程列表中的一项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessEntry {
+    pub(crate) pid: u32,
+    pub(crate) exe_name: OsString,
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: 句柄由本模块的 Win32 调用返回且有效，只在这里关闭一次。
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// 列出当前全部进程（PID 与可执行文件名）。失败时返回 Win32 错误码。
+pub(crate) fn list_processes() -> Result<Vec<ProcessEntry>, u32> {
+    // SAFETY: 无指针参数；返回的句柄在下面检查有效性后交给 OwnedHandle 关闭。
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        // SAFETY: 无参数，读取本线程的最后错误码。
+        return Err(unsafe { GetLastError() });
+    }
+    let snapshot = OwnedHandle(snapshot);
+    // SAFETY: PROCESSENTRY32W 是只含整数与数组的 C 结构体，全零是合法值。
+    let mut entry: PROCESSENTRY32W = unsafe { mem::zeroed() };
+    entry.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut out = Vec::new();
+    // SAFETY: 句柄有效；entry 指向本函数持有、dwSize 已正确设置的结构体。
+    let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while ok != 0 {
+        let name = &entry.szExeFile;
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        out.push(ProcessEntry {
+            pid: entry.th32ProcessID,
+            exe_name: OsString::from_wide(&name[..end]),
+        });
+        // SAFETY: 同上。
+        ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    // SAFETY: 无参数，读取本线程的最后错误码。
+    let last = unsafe { GetLastError() };
+    if last != ERROR_NO_MORE_FILES && out.is_empty() {
+        return Err(last);
+    }
+    Ok(out)
+}
+
+/// 以只读权限打开的进程句柄。
+pub(crate) struct ProcessHandle {
+    handle: OwnedHandle,
+}
+
+// SAFETY: 进程句柄是内核对象引用，可在线程间转移；本类型只调用线程安全的只读查询 API。
+unsafe impl Send for ProcessHandle {}
+// SAFETY: 同上，所有方法都只读取，不修改句柄本身。
+unsafe impl Sync for ProcessHandle {}
+
+impl std::fmt::Debug for ProcessHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessHandle").finish_non_exhaustive()
+    }
+}
+
+/// 以 [`PROCESS_READ_ACCESS`] 打开进程。失败时返回 Win32 错误码。
+pub(crate) fn open_process_for_read(pid: u32) -> Result<ProcessHandle, u32> {
+    // SAFETY: 无指针参数；返回空句柄表示失败。
+    let handle = unsafe { OpenProcess(PROCESS_READ_ACCESS, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: 无参数，读取本线程的最后错误码。
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(ProcessHandle {
+        handle: OwnedHandle(handle),
+    })
+}
+
+/// 读取失败：Win32 错误码与已读取的字节数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadFailure {
+    pub(crate) code: u32,
+    pub(crate) read: usize,
+}
+
+/// `PROCESS_BASIC_INFORMATION` 的 x64 布局（只用到 PEB 地址）。
+#[repr(C)]
+struct BasicInformation {
+    exit_status: i32,
+    peb_base_address: usize,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+impl ProcessHandle {
+    /// 进程映像的完整 Win32 路径。
+    pub(crate) fn image_path(&self) -> Result<OsString, u32> {
+        let mut buffer = vec![0u16; 1024];
+        loop {
+            let mut size = buffer.len() as u32;
+            // SAFETY: lpexename 指向长度为 size 个 UTF-16 单元的可写缓冲区，lpdwsize 指向局部变量；
+            // 成功时系统写入 size 个字符（不含 NUL）。
+            let ok = unsafe {
+                QueryFullProcessImageNameW(
+                    self.handle.0,
+                    PROCESS_NAME_WIN32,
+                    buffer.as_mut_ptr(),
+                    &mut size,
+                )
+            };
+            if ok != 0 {
+                let len = (size as usize).min(buffer.len());
+                return Ok(OsString::from_wide(&buffer[..len]));
+            }
+            // SAFETY: 无参数，读取本线程的最后错误码。
+            let code = unsafe { GetLastError() };
+            if buffer.len() >= MAX_IMAGE_PATH
+                || code != windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER
+            {
+                return Err(code);
+            }
+            buffer.resize(buffer.len() * 4, 0);
+        }
+    }
+
+    /// 读取 `address` 起的 `buf.len()` 字节，必须完整读取。
+    pub(crate) fn read(&self, address: u64, buf: &mut [u8]) -> Result<(), ReadFailure> {
+        let mut read: usize = 0;
+        // SAFETY: lpbuffer 指向长度为 buf.len() 的可写切片，系统最多写入 nsize 字节；
+        // lpnumberofbytesread 指向局部变量。目标地址只在游戏进程中被读取，不会在本进程解引用。
+        let ok = unsafe {
+            ReadProcessMemory(
+                self.handle.0,
+                address as usize as *const core::ffi::c_void,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut read,
+            )
+        };
+        if ok == 0 || read != buf.len() {
+            let code = if ok == 0 {
+                // SAFETY: 无参数，读取本线程的最后错误码。
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+            return Err(ReadFailure { code, read });
+        }
+        Ok(())
+    }
+
+    /// 进程环境块（PEB）的地址。失败时返回 NTSTATUS。
+    pub(crate) fn peb_address(&self) -> Result<u64, i32> {
+        // SAFETY: BasicInformation 只含整数，全零是合法值。
+        let mut info: BasicInformation = unsafe { mem::zeroed() };
+        let mut returned: u32 = 0;
+        // SAFETY: 输出缓冲区指向本函数持有的、大小正确的 repr(C) 结构体；returnlength 指向局部变量。
+        // ProcessBasicInformation 只需 PROCESS_QUERY_LIMITED_INFORMATION。
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.handle.0,
+                ProcessBasicInformation,
+                (&mut info as *mut BasicInformation).cast(),
+                mem::size_of::<BasicInformation>() as u32,
+                &mut returned,
+            )
+        };
+        if status < 0 {
+            return Err(status);
+        }
+        Ok(info.peb_base_address as u64)
+    }
+
+    /// 进程是否仍在运行。
+    pub(crate) fn is_running(&self) -> bool {
+        let mut code: u32 = 0;
+        // SAFETY: lpexitcode 指向局部变量；该 API 只需 PROCESS_QUERY_LIMITED_INFORMATION。
+        let ok = unsafe { GetExitCodeProcess(self.handle.0, &mut code) };
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+}
 
 /// 读取 `HKEY_CURRENT_USER\<subkey>` 下的字符串值。值不存在时返回 `Ok(None)`，
 /// 其他失败返回 Win32 错误码。
@@ -81,6 +288,25 @@ mod tests {
     fn missing_value_is_none() {
         let value = read_current_user_string("Software\\deskrawl-auto-test-missing", "Nope");
         assert_eq!(value, Ok(None));
+    }
+
+    #[test]
+    fn lists_and_reads_own_process() {
+        let pid = std::process::id();
+        let processes = list_processes().unwrap();
+        assert!(processes.iter().any(|p| p.pid == pid));
+        let handle = open_process_for_read(pid).unwrap();
+        assert!(handle.is_running());
+        let path = std::path::PathBuf::from(handle.image_path().unwrap());
+        assert_eq!(path, std::env::current_exe().unwrap());
+        let value: u64 = 0x1122_3344_5566_7788;
+        let mut buf = [0u8; 8];
+        handle
+            .read(&value as *const u64 as usize as u64, &mut buf)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(buf), value);
+        assert!(handle.read(0x10, &mut buf).is_err());
+        assert_ne!(handle.peb_address().unwrap(), 0);
     }
 
     #[test]
