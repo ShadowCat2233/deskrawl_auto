@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use deskrawl_adapt::container::is_valid_key_id;
 use deskrawl_adapt::fsutil::write_atomic;
+use deskrawl_adapt::signature::parse_release_signature;
 use deskrawl_adapt::source::read_zip_file;
 use deskrawl_adapt::time::now_rfc3339;
 use deskrawl_adapt::verify::current_tool_version;
 use deskrawl_adapt::{
     AdaptError, CheckedPackage, GenerateOptions, PackageFiles, PackageInput, PackageSource,
-    SecretKey, SignaturePolicy, StepStatus, TrustStore, TrustedKey, VerifyOptions, check_package,
-    sign_package,
+    PublicKey, SecretKey, SignaturePolicy, StepStatus, TrustStore, TrustedKey, VerifyOptions,
+    check_package, sign_package,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -54,6 +55,71 @@ pub fn run(command: Command) -> Result<()> {
         } => inspect(&source, &trust, json),
         Command::Diff { a, b, json } => diff_command(&a, &b, json),
         Command::Trust { action } => trust(action),
+        Command::ReleaseSign { key, input, out } => release_sign(&key, &input, &out),
+        Command::ReleaseVerify {
+            public_key,
+            input,
+            sig,
+        } => release_verify(&public_key, &input, &sig),
+    }
+}
+
+// SHA256SUMS 只有几行；上限只为避免误把大文件读入内存。
+const MAX_RELEASE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RELEASE_SIGNATURE_BYTES: u64 = 1024;
+
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let io = |source| AdaptError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = std::fs::File::open(path).map_err(io)?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() as u64 > limit {
+        return Err(UsageError(format!("{} 超过 {limit} 字节", path.display())).into());
+    }
+    Ok(bytes)
+}
+
+fn release_sign(key: &Path, input: &Path, out: &Path) -> Result<()> {
+    let secret = SecretKey::read_file(key)?;
+    let bytes = read_limited(input, MAX_RELEASE_INPUT_BYTES)?;
+    write_atomic(out, secret.sign_release(&bytes).as_bytes())?;
+    println!(
+        "已为 {} 生成发布签名，写入 {}（公钥 {}）",
+        input.display(),
+        out.display(),
+        secret.public_key()
+    );
+    Ok(())
+}
+
+fn release_verify(public_key: &str, input: &Path, sig: &Path) -> Result<()> {
+    let key =
+        PublicKey::from_base64(public_key).map_err(|e| UsageError(format!("--public-key {e}")))?;
+    let bytes = read_limited(input, MAX_RELEASE_INPUT_BYTES)?;
+    let signature = read_limited(sig, MAX_RELEASE_SIGNATURE_BYTES)?;
+    let verdict = std::str::from_utf8(&signature)
+        .map_err(|_| "签名文件不是 UTF-8 文本".to_owned())
+        .and_then(parse_release_signature)
+        .and_then(|signature| {
+            if key.verify_release(&bytes, &signature) {
+                Ok(())
+            } else {
+                Err("签名与文件或公钥不符".to_owned())
+            }
+        });
+    match verdict {
+        Ok(()) => {
+            println!("发布签名验证通过：{}", input.display());
+            Ok(())
+        }
+        Err(reason) => {
+            eprintln!("发布签名验证失败：{reason}");
+            Err(AlreadyReported(crate::exit::VERIFY_FAILED).into())
+        }
     }
 }
 

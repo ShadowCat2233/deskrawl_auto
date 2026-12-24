@@ -106,6 +106,30 @@ pub enum Command {
         #[command(subcommand)]
         action: TrustAction,
     },
+    /// 为发布文件（SHA256SUMS）签名，与适配包签名使用不同的定义域。
+    ReleaseSign {
+        /// 私钥文件。
+        #[arg(long)]
+        key: PathBuf,
+        /// 被签名的文件。
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// 输出的签名文件（单行 base64）。
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 用发布公钥验证发布文件的签名。
+    ReleaseVerify {
+        /// Ed25519 公钥（32 字节的 base64）。
+        #[arg(long)]
+        public_key: String,
+        /// 被签名的文件。
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// 签名文件。
+        #[arg(long)]
+        sig: PathBuf,
+    },
 }
 
 /// 信任库文件位置参数。
@@ -197,6 +221,30 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Command::Verify { local: false, .. }));
+        let cli = Cli::try_parse_from([
+            "deskrawl-adapt",
+            "release-sign",
+            "--key",
+            "k.key",
+            "--in",
+            "SHA256SUMS",
+            "--out",
+            "SHA256SUMS.sig",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::ReleaseSign { .. }));
+        let cli = Cli::try_parse_from([
+            "deskrawl-adapt",
+            "release-verify",
+            "--public-key",
+            "AAAA",
+            "--in",
+            "SHA256SUMS",
+            "--sig",
+            "SHA256SUMS.sig",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::ReleaseVerify { .. }));
         assert!(
             Cli::try_parse_from([
                 "deskrawl-adapt",

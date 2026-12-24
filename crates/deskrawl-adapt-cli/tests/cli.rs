@@ -435,3 +435,71 @@ fn trust_commands_use_the_data_directory_by_default() {
         2
     );
 }
+
+#[test]
+fn release_sign_and_verify_round_trip_and_reject_tampering() {
+    let temp = TempDir::new("release");
+    let key = temp.join("release.key");
+    let keygen = cli!("keygen", "--out", key);
+    assert_eq!(code(&keygen), 0, "{}", stderr(&keygen));
+    let public = stdout(&keygen).trim().to_owned();
+    let sums = temp.join("SHA256SUMS");
+    let content = format!("{}  deskrawl_auto-0.1.0-windows-x64.zip\n", "ab".repeat(32));
+    std::fs::write(&sums, &content).unwrap();
+    let sig = temp.join("SHA256SUMS.sig");
+
+    let sign = cli!("release-sign", "--key", key, "--in", sums, "--out", sig);
+    assert_eq!(code(&sign), 0, "{}", stderr(&sign));
+    let sig_text = std::fs::read_to_string(&sig).unwrap();
+    assert_eq!(sig_text.lines().count(), 1);
+    assert_eq!(sig_text.trim_end().len(), 88);
+
+    let verify = |sums: &Path, sig: &Path, public: &str| {
+        cli!(
+            "release-verify",
+            "--public-key",
+            public,
+            "--in",
+            sums,
+            "--sig",
+            sig
+        )
+    };
+    let ok = verify(&sums, &sig, &public);
+    assert_eq!(code(&ok), 0, "{}", stderr(&ok));
+    assert!(stdout(&ok).contains("验证通过"));
+
+    let tampered = temp.join("SHA256SUMS.tampered");
+    std::fs::write(&tampered, content.replacen("ab", "ac", 1)).unwrap();
+    let bad = verify(&tampered, &sig, &public);
+    assert_eq!(code(&bad), 1);
+    assert!(stderr(&bad).contains("验证失败"), "{}", stderr(&bad));
+
+    let mut chars: Vec<char> = sig_text.trim_end().chars().collect();
+    chars[10] = if chars[10] == 'A' { 'B' } else { 'A' };
+    let bad_sig = temp.join("bad.sig");
+    std::fs::write(&bad_sig, chars.into_iter().collect::<String>()).unwrap();
+    assert_eq!(code(&verify(&sums, &bad_sig, &public)), 1);
+    let garbage = temp.join("garbage.sig");
+    std::fs::write(&garbage, "not a signature\n").unwrap();
+    assert_eq!(code(&verify(&sums, &garbage, &public)), 1);
+
+    let other_key = temp.join("other.key");
+    let other = cli!("keygen", "--out", other_key);
+    let other_public = stdout(&other).trim().to_owned();
+    assert_eq!(code(&verify(&sums, &sig, &other_public)), 1);
+
+    let secret = deskrawl_adapt::SecretKey::read_file(&key).unwrap();
+    let gap = secret.sign_manifest("release", content.as_bytes()).unwrap();
+    let gap_sig = temp.join("gap.sig");
+    std::fs::write(&gap_sig, format!("{}\n", gap.sig)).unwrap();
+    assert_eq!(
+        code(&verify(&sums, &gap_sig, &public)),
+        1,
+        "适配包签名不能冒充发布签名"
+    );
+
+    assert_eq!(code(&verify(&sums, &sig, "not-a-key")), 2);
+    let missing = verify(&temp.join("missing"), &sig, &public);
+    assert_eq!(code(&missing), 3);
+}

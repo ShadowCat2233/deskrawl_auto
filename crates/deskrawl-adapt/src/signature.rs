@@ -17,6 +17,9 @@ use crate::json::parse_strict;
 
 /// 被签名消息的域前缀。
 pub const SIGNING_DOMAIN: &[u8] = b"deskrawl-gap/v1\n";
+/// 发布签名（`docs/app-spec.md` 第 4 节）的域前缀。与 [`SIGNING_DOMAIN`] 不同，
+/// 因此适配包签名与发布签名不能互相冒充。
+pub const RELEASE_SIGNING_DOMAIN: &[u8] = b"deskrawl-release/v1\n";
 /// 签名算法名。
 pub const ALGORITHM: &str = "ed25519";
 
@@ -89,6 +92,29 @@ pub fn signing_message(canonical_manifest: &[u8]) -> Vec<u8> {
     message
 }
 
+/// 发布签名的消息：域前缀后接文件原始字节。
+pub fn release_message(file: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(RELEASE_SIGNING_DOMAIN.len() + file.len());
+    message.extend_from_slice(RELEASE_SIGNING_DOMAIN);
+    message.extend_from_slice(file);
+    message
+}
+
+/// 解析发布签名文件：64 字节签名的标准 base64，单行，可带一个行尾换行。
+pub fn parse_release_signature(text: &str) -> Result<Signature, String> {
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if line.contains(['\r', '\n']) {
+        return Err("必须只有一行".to_owned());
+    }
+    let raw = decode_base64(line, SIGNATURE_LEN)?;
+    let mut bytes = [0u8; SIGNATURE_LEN];
+    bytes.copy_from_slice(&raw);
+    Ok(Signature::from_bytes(&bytes))
+}
+
 /// 解码标准 base64（带填充），要求恰好 `len` 字节且编码是规范形式。
 pub fn decode_base64(text: &str, len: usize) -> Result<Vec<u8>, String> {
     let bytes = STANDARD
@@ -130,6 +156,13 @@ impl PublicKey {
     pub fn verify_manifest(&self, canonical_manifest: &[u8], signature: &Signature) -> bool {
         self.0
             .verify_strict(&signing_message(canonical_manifest), signature)
+            .is_ok()
+    }
+
+    /// 用严格验证检查对发布文件（如 `SHA256SUMS`）原始字节的发布签名。
+    pub fn verify_release(&self, file: &[u8], signature: &Signature) -> bool {
+        self.0
+            .verify_strict(&release_message(file), signature)
             .is_ok()
     }
 }
@@ -250,6 +283,12 @@ impl SecretKey {
             sig: STANDARD.encode(signature.to_bytes()),
         })
     }
+
+    /// 为发布文件的原始字节签名，返回签名文件内容（标准 base64 加换行）。
+    pub fn sign_release(&self, file: &[u8]) -> String {
+        let signature = self.0.sign(&release_message(file));
+        format!("{}\n", STANDARD.encode(signature.to_bytes()))
+    }
 }
 
 impl fmt::Debug for SecretKey {
@@ -308,6 +347,38 @@ mod tests {
             "缺少域前缀的签名必须失败"
         );
         assert!(key.sign_manifest("Alice", manifest).is_err());
+    }
+
+    #[test]
+    fn release_signatures_round_trip_and_are_domain_separated() {
+        let key = SecretKey::generate().unwrap();
+        let public = key.public_key();
+        let file = b"0123  deskrawl_auto-0.1.0-windows-x64.zip\n";
+        let text = key.sign_release(file);
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with('\n'));
+        let signature = parse_release_signature(&text).unwrap();
+        assert!(public.verify_release(file, &signature));
+        assert!(public.verify_release(file, &parse_release_signature(text.trim_end()).unwrap()));
+        assert!(!public.verify_release(b"tampered", &signature));
+        let other = SecretKey::generate().unwrap().public_key();
+        assert!(!other.verify_release(file, &signature));
+
+        assert!(
+            !public.verify_manifest(file, &signature),
+            "发布签名不能当作适配包签名"
+        );
+        let gap = key.sign_manifest("alice", file).unwrap();
+        let gap_signature = parse_release_signature(&gap.sig).unwrap();
+        assert!(
+            !public.verify_release(file, &gap_signature),
+            "适配包签名不能当作发布签名"
+        );
+        assert!(!public.verify_release(file, &key.0.sign(file)));
+
+        assert!(parse_release_signature(&format!("{text}\n")).is_err());
+        assert!(parse_release_signature("").is_err());
+        assert!(parse_release_signature(&STANDARD.encode([0u8; 63])).is_err());
     }
 
     #[test]
