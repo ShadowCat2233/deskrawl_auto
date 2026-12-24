@@ -1,23 +1,32 @@
 [package]
 name = "deskrawl-game"
-description = "deskrawl_auto 游戏读取：游戏安装定位、PE 与 IL2CPP metadata 解析、字段偏移与布局生成"
+description = "deskrawl_auto 游戏读取：游戏安装定位、PE 与 IL2CPP metadata 解析、字段偏移与布局生成、游戏进程只读快照"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+iced-x86.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { workspace = true, features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 serde_json.workspace = true
 
 # 工作区对 unsafe_code 使用 forbid，无法在源码中局部放开；本 crate 需要在 `sys` 模块调用
-# RegGetValueW 读取 Steam 安装路径，因此复制工作区 lint 并把 unsafe_code 降为 deny，
-# 仅在该模块内 allow。其余 lint 与工作区保持一致。
+# RegGetValueW 读取 Steam 安装路径，并以只读权限查询、读取游戏进程（OpenProcess、
+# ReadProcessMemory、NtQueryInformationProcess 等），因此复制工作区 lint 并把 unsafe_code
+# 降为 deny，仅在该模块内 allow。其余 lint 与工作区保持一致。
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
