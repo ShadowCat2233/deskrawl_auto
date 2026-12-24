@@ -1,5 +1,9 @@
 [graph]
 all-features = true
+# 本项目只构建 Windows x64，只检查该目标实际编译的依赖。tao 与 wry 仅在 Linux、macOS、
+# Android 上引入的依赖（其中有 MPL-2.0 的 kuchikiki、selectors、cssparser、option-ext）
+# 不进入 Windows 构建，因此不需要也不应当放行它们的许可证。
+targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
 
@@ -17,12 +21,6 @@ allow = [
 ]
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
-
-# rustls-platform-verifier 只在 wasm32 目标上依赖 webpki-root-certs（Mozilla 根证书数据，
-# CDLA-Permissive-2.0 为宽松的数据许可证）；Windows 构建不编译它。仅对该 crate 放行。
-[[licenses.exceptions]]
-crate = "webpki-root-certs"
-allow = ["CDLA-Permissive-2.0"]
 
 [licenses.private]
 ignore = true
