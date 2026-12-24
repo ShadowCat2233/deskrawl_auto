@@ -428,6 +428,22 @@ impl GameModel {
         Ok(underlying.kind)
     }
 
+    /// 字段类型的标量元素种类：基础数值类型（含 bool、char）返回自身种类，枚举返回其基础类型的
+    /// 种类，其他类型返回 `None`。
+    pub fn scalar_kind(&self, type_index: u32) -> Result<Option<u8>, GameError> {
+        let ty = self.registration.type_at(type_index)?;
+        if ty.byref {
+            return Ok(None);
+        }
+        match ty.kind {
+            element::BOOLEAN..=element::R8 => Ok(Some(ty.kind)),
+            element::VALUETYPE => Ok(self
+                .underlying_enum_type(index_u32(ty.data)?)?
+                .map(|underlying| underlying.kind)),
+            _ => Ok(None),
+        }
+    }
+
     fn underlying_enum_type(&self, index: u32) -> Result<Option<Il2CppType>, GameError> {
         let md = &self.metadata;
         if !md.type_definition(index)?.is_enum() {

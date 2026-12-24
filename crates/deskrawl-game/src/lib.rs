@@ -7,17 +7,24 @@
 //!   对游戏进程只申请 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`，从不写入。
 
 mod bytes;
+pub mod connection;
 mod error;
 pub mod identify;
+pub mod il2cpp;
 pub mod install;
 pub mod layouts;
 pub mod metadata;
 pub mod model;
+pub mod obscured;
 pub mod pe;
+pub mod plan;
 pub mod process;
 pub mod registration;
+pub mod runtime;
+pub mod snapshot;
 mod sys;
 
+pub use connection::GameConnection;
 pub use error::GameError;
 pub use identify::{LogicalKey, LogicalTypes, identify};
 pub use install::GameInstall;
@@ -27,3 +34,4 @@ pub use model::{EnumConstant, FieldInfo, GameModel, MethodInfo, ParameterInfo, T
 pub use pe::PeImage;
 pub use process::{GameProcess, MemoryReader};
 pub use registration::MetadataRegistration;
+pub use snapshot::{Snapshot, capture};
