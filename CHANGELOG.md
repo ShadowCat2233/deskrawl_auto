@@ -22,3 +22,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `deskrawl-game`：IL2CPP metadata v39 解析（变长索引宽度、各节记录长度校验、常量解码），在 `GameAssembly.dll` 中唯一定位 `Il2CppMetadataRegistration` 取得字段偏移与类型大小，并对全部类型做偏移自检。
 - `deskrawl-game`：按字段结构与引用关系识别 8 个逻辑类型（`docs/game-types.md`）；`generate_layouts` 输出 `layouts.json`/`enums.json` 所需数据，并对两个游戏文件流式计算 SHA-256（前后核对大小与修改时间）。
 - `deskrawl-game` 的 `dump` 示例，以及仅在设置 `DESKRAWL_GAME_DIR` 时运行的真实文件集成测试。
+- `deskrawl-game`（M3b，只读读取运行中的游戏）：按映像名查找游戏进程，只以 `PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION` 打开；经 PEB 加载器链表列出模块；核对进程与 `GameAssembly.dll` 位于安装目录内，且内存中的 PE 头与磁盘文件一致；`MemoryReader` trait 及 Win32 实现。
+- `deskrawl-game`：用 iced-x86 反汇编 IL2CPP 导出函数推导运行时结构偏移；由类型信息引用槽或对象类指针定位逻辑类型的运行时类，并与 M3a 逐项核对（类名、token、实例大小、字段名、所属类与偏移），不一致时中止。
+- `deskrawl-game`：`ObscuredFloat` 词条数值的解码与完整性校验（推导过程见 `docs/game-types.md`）。
+- `deskrawl-game`：第 3.3 节结构的背包与仓库快照：读后逐段比对原始字节，变化时最多重试 3 次，否则报 `SnapshotChanged`；单格失败只记入该格子。
+- `deskrawl-game` 的 `snapshot`、`compare_reference`、`obscured_analysis` 示例；模拟内存单元测试，以及仅在 `DESKRAWL_GAME_LIVE=1` 时运行的实机集成测试。
