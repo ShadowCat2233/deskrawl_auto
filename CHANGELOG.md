@@ -14,3 +14,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - GitHub Actions：格式、clippy、测试、release 构建、`cargo deny` 与 DCO 检查；`deny.toml`。
 - `deskrawl-http`：只绑定 `127.0.0.1` 的本机 HTTP 服务；按顺序执行的 Host、Origin、令牌、请求体大小与 JSON 校验；统一安全响应头与错误格式；内嵌首页与静态资源；`GET /api/v1/ping`、`POST /api/v1/shutdown`；单实例探测函数 `probe`。
 - 覆盖 `docs/api.md` 第 3–8 节每条规则的单元与集成测试；手动验收用的 `serve` 示例。
+- `deskrawl-store`（M2）：数据目录按命令行参数、`DESKRAWL_AUTO_DATA_DIR`、`FOLDERID_LocalAppData` 顺序解析并创建目录结构；以共享模式 0 持有 `.lock` 的单写者锁。
+- `deskrawl-store`：固定文档 `settings`/`rules`/`managed`（JSON）与 `trust`（TOML）的读取与原子写（同目录临时文件、`sync_all`、`MoveFileExW` 替换）；损坏文件原样保留并报告可用备份；`schema` 过新时拒绝写入。
+- `deskrawl-store`：替换前逐字节备份、与最新备份去重、从不自动删除；备份列表、占用统计与带 ID 校验的恢复；可注入的逐版本迁移表。
+- `deskrawl-store`：按 UTC 日期分文件的 JSONL 操作日志，敏感字段递归脱敏，支持按分类、文本、时间上界与条数查询并跳过损坏行。
