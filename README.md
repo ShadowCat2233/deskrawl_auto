@@ -12,7 +12,7 @@
 
 ### 状态
 
-当前处于 **M6（v0.1 预发布，只读）**：桌面窗口与原创前端已可用，能查看背包与仓库、编辑规则并预览判定结果。本版本只读取游戏数据，不会修改游戏；锁定、搬移等写操作在 M7 提供。
+当前处于 **M7（开发中）**：在 M6（v0.1 预发布，只读）的基础上增加锁定与解锁。每次写入都先预演、经你确认后才执行，执行前自动备份游戏存档并生成回执；默认只允许对本地（离线）角色写入。搬移暂不支持。
 
 ### 使用
 
@@ -20,7 +20,8 @@
 2. 运行 `deskrawl_auto.exe`，在窗口右上角点击“连接游戏”。
 3. **背包**页显示背包与仓库的每个格子（名称、品质、等级、锁定、规则判定）；点击格子查看词条与逐条规则的判定解释，可按判定结果、品质或名称筛选。
 4. **规则**页新建或编辑规则：按容器、品质、类型、部位、职业、等级筛选，设置词条条件与命中数量。保存时会校验规则能否达成；“预览”显示当前快照中会命中的格子。规则可导入、导出为 JSON。
-5. **日志**页查看保存、导入、设置等操作记录；**设置**页切换物品名称语言、开关自动刷新、打开数据目录或按区块重置。
+5. 锁定与解锁：在背包页的格子详情中点击“锁定”或“解锁”，或在规则页点击“执行锁定计划”按规则批量锁定（每批最多 50 格，第一次只允许一格）。助手先预演并列出将写入的格子，确认后备份存档再写入；不能写入时页面顶部会说明原因。**回执**页列出每一批的逐项结果。对在线角色写入需在设置中另行允许：在线存档由服务器保存，本地备份无法回滚。
+6. **日志**页查看保存、导入、设置等操作记录；**设置**页切换物品名称语言、开关自动刷新、打开数据目录或按区块重置。
 
 常用命令行参数：`--no-window`（不开窗口，只启动本机服务并打印地址，供浏览器打开）、`--port <端口>`、`--data-dir <目录>`、`--game-dir <目录>`、`--offline`。
 
@@ -36,7 +37,7 @@
 | M4 | 适配包工具链 |
 | M5 | 规则引擎与物品目录 |
 | M6 | 桌面窗口与原创前端，发布 v0.1（只读） |
-| M7 | 锁定、搬移等写操作 |
+| M7 | 锁定与解锁（搬移推迟） |
 | M8 | 托管自动化 |
 | M9 | Steam 行情、自动更新与发布流程 |
 
@@ -91,7 +92,7 @@ node --test "crates/deskrawl-http/web-tests/*.test.mjs"
 
 ### Status
 
-Currently at **M6 (v0.1 pre-release, read-only)**: the desktop window and original frontend let you view your inventory and stash, edit rules and preview their verdicts. This version only reads game data and never modifies the game; write actions such as locking and moving arrive in M7. The interface is in Simplified Chinese; item names can be shown in any language the game ships.
+Currently at **M7 (in development)**: on top of M6 (v0.1 pre-release, read-only), the assistant can lock and unlock items. Every write is previewed first and runs only after you confirm; the game save is backed up and a receipt is written for each batch. By default writes are only allowed for local (offline) characters. Moving items is not supported yet. The interface is in Simplified Chinese; item names can be shown in any language the game ships.
 
 ### Usage
 
@@ -99,7 +100,8 @@ Currently at **M6 (v0.1 pre-release, read-only)**: the desktop window and origin
 2. Run `deskrawl_auto.exe` and click the connect button in the top-right corner.
 3. The inventory tab shows every slot of the bag and stash (name, rarity, level, lock, rule verdict). Click a slot for its affixes and a per-rule explanation; filter by verdict, rarity or name.
 4. The rules tab creates and edits rules (container, rarity, type, slot, class and level filters, affix conditions, hit count). Saving checks that a rule can be satisfied; preview lists the slots it would match in the current snapshot. Rules import and export as JSON.
-5. The logs tab lists saved changes; the settings tab switches the item-name language, toggles auto refresh, opens the data folder and resets sections.
+5. Lock and unlock from a slot's details, or run the rules' lock plan from the rules tab (up to 50 slots per batch; the very first apply is limited to one slot). The assistant shows a dry run, asks for confirmation, backs up the save and then writes; the receipts tab lists every batch item by item. Writing to an online character must be allowed separately in settings: online saves live on the server and a local backup cannot roll them back.
+6. The logs tab lists saved changes; the settings tab switches the item-name language, toggles auto refresh, opens the data folder and resets sections.
 
 Useful flags: `--no-window` (no window; start the local service and print its address for a browser), `--port <port>`, `--data-dir <dir>`, `--game-dir <dir>`, `--offline`.
 
@@ -107,7 +109,7 @@ Rules, settings, backups and logs stay in the local data folder (default `%LOCAL
 
 ### Roadmap
 
-M1 repository skeleton and local HTTP service → M2 data directory and atomic storage → M3 read-only game access → M4 adaptation package tooling → M5 rule engine and catalog → M6 desktop window and original frontend, v0.1 (read-only) → M7 write actions (lock, move) → M8 managed automation → M9 Steam market data, updater and release process.
+M1 repository skeleton and local HTTP service → M2 data directory and atomic storage → M3 read-only game access → M4 adaptation package tooling → M5 rule engine and catalog → M6 desktop window and original frontend, v0.1 (read-only) → M7 lock and unlock (moving deferred) → M8 managed automation → M9 Steam market data, updater and release process.
 
 See [`docs/roadmap.md`](docs/roadmap.md) for details (the specification documents are written in Chinese).
 

@@ -58,3 +58,14 @@ All notable changes to this project are documented here. The format follows [Kee
 - 前端纯函数的 `node:test` 测试（虚构数据），CI 新增对应任务。
 - 发布脚本 `scripts/package-release.ps1`（PowerShell 5 兼容）：要求干净工作区，运行全部质量门槛后构建、组装 `dist/deskrawl_auto-<版本>-windows-x64/`，由 `cargo metadata` 生成 `THIRD_PARTY_LICENSES.md`（依赖列表与许可证全文），打成条目顺序与时间固定的 zip 并写出 `SHA256SUMS`；不签名。发布与校验流程见 `docs/release.md`。
 - M7 写操作预研（`docs/write-spike.md`）：`Missing` 格子的成因与快照规范修改建议、锁定字段与两种写入方案的比较、存档位置与保存时机、移动机制，以及 M7 设计建议；只读探针示例 `write_probe`（静态反汇编检索与实机只读观察）。
+- M7 锁定与解锁（`docs/write-spec.md`）：
+  - `deskrawl-store`：写入前的游戏存档备份（先复制到临时目录并逐文件计算 SHA-256，完成后改名；失败不留半成品），以及 `logs/receipts/<id>.json` 回执文件的写入、分页列表与读取（`store-spec.md` 第 9、10 节）。
+  - `deskrawl-game`：锁定写入的窄接口（`game-spec.md` 第 6 节）：存档系统状态（角色模式、是否在游戏中、是否正在保存、待保存标志）、格子锁定字节与身份、写前比对后写入单个字节并读回（不符时写回原值）、置待保存标志、推出存档目录。写入只临时打开写句柄，用完即关；常驻连接保持只读。
+  - `deskrawl-app`：`dry_run`、`test`、`apply` 三种模式；每批最多 50 项、第一次 `apply` 只允许一项、中途失败其余项跳过；逐项前置检查、写入前备份、回执与 `writes` 分类日志；最多 90 秒的持久化观察。新接口 `POST /api/v1/inventory/lock`、`/inventory/unlock`、`/rules/apply`，`GET /api/v1/receipts`、`/receipts/{id}`；新错误码 `online_character`、`stale_snapshot`、`write_failed`、`first_apply_single`；state 的 `write_allowed` 改为实际值并附 `write_blockers`；SSE `receipt` 事件；快照格子附 `uid_digest`（`api.md` 第 10 节）。
+  - 设置 `writes.allow_online`（默认关闭，开启需请求中确认并记日志）。
+  - 前端：背包页顶部的写入阻止原因与格子详情中的锁定/解锁按钮，规则页的“执行锁定计划”，新的回执页，设置页的在线写入开关（风险说明与二次确认）；均为先预演、确认后再应用。
+
+### Changed
+
+- 空字符串 uid 与没有 uid 等价（`InstanceState::None`）；`Missing` 只用于 uid 非空但注册表中查不到的格子（`core-spec.md` 按预研结论修正）。
+- 页面不再标注“只读预览”。

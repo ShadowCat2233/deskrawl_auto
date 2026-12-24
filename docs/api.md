@@ -62,23 +62,28 @@ X-Frame-Options: DENY
 | --- | --- | --- |
 | 400 | `invalid_request` | 请求格式无效。 |
 | 400 | `rule_invalid` | 规则校验失败。 |
+| 400 | `first_apply_single` | 第一次应用只允许一项，成功后才允许批量。 |
 | 403 | `forbidden_host` | 仅限本机访问。 |
 | 403 | `forbidden_origin` | 操作来源无效，请重新打开助手页面。 |
 | 403 | `invalid_token` | 会话已失效，请重新打开助手页面。 |
+| 403 | `online_character` | 当前是在线角色，设置中未允许对在线角色写入。 |
 | 404 | `not_found` | 资源不存在。 |
 | 405 | `method_not_allowed` | 不支持的请求方法。 |
 | 409 | `busy` | 当前操作尚未完成，请稍候。 |
 | 409 | `conflict` | 文档已被修改或无法写入，请刷新后重试。 |
 | 409 | `not_connected` | 尚未连接游戏，或还没有读取到快照。 |
+| 409 | `stale_snapshot` | 快照已更新，请先查看最新的预览。 |
 | 410 | `disabled` | 该功能已关闭。 |
 | 413 | `payload_too_large` | 请求过大。 |
 | 500 | `internal` | 内部错误。 |
+| 500 | `write_failed` | 写操作失败。 |
 
 后续接口可以新增 code，但不得改变上表已有 code 的含义。
 
 - `conflict`：`expected_revision` 与磁盘上的文档不符，或文档 `schema` 比本程序新、禁止覆盖。
 - `not_connected`：需要游戏数据的接口在未连接、或连接后尚未读到快照与枚举目录时调用。
 - 游戏读取失败（包括已连接的游戏进程退出）使用 `internal`，原因在 `detail` 中。
+- M7 写操作的错误码见第 10.4 节；`stale_snapshot`、`write_failed`、`first_apply_single` 带 `detail`。
 
 ## 6. 静态资源
 
@@ -123,7 +128,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | 方法 | 路径 | 里程碑 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/api/v1/state` | M6 | 连接状态、当前操作、监控与托管概况 |
-| GET | `/api/v1/events` | M6 | SSE：state、operation、log 三类事件 |
+| GET | `/api/v1/events` | M6 | SSE：state、operation、log 等事件；M7 增加 `receipt` |
 | POST | `/api/v1/game/connect`、`/game/disconnect` | M6 | `{pid?}` → 202 |
 | GET | `/api/v1/game/snapshot` | M6 | 背包、仓库、角色快照 |
 | POST | `/api/v1/game/launch`、`/game/close` | M7 | `{confirm:true}` → 202 |
@@ -135,8 +140,10 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | GET | `/api/v1/rules/export` | M5 | 规则文件 |
 | POST | `/api/v1/rules/copy` | M5 | `{source_key, target_key, rule_ids?, replace?, expected_target_ids?}` → `{copied, skipped, replaced}` |
 | POST | `/api/v1/rules/preview` | M5 | `{rule}` → 当前快照中命中的物品 |
-| POST | `/api/v1/inventory/lock`、`/unlock` | M7 | `{items:[{uid, instance_id}], scope}` → 202，含回执 |
-| POST | `/api/v1/inventory/move` | M7 | `{items, target}` → 202，含回执 |
+| POST | `/api/v1/inventory/lock`、`/unlock` | M7 | 已实现，见第 10 节 |
+| POST | `/api/v1/rules/apply` | M7 | 已实现，见第 10 节 |
+| GET | `/api/v1/receipts`、`/receipts/{id}` | M7 | 已实现，见第 10 节 |
+| POST | `/api/v1/inventory/move` | 待定 | `{items, target}` → 202，含回执；M7 不实现（`write-spec.md`） |
 | POST | `/api/v1/monitor` | M6 | `{enabled}` |
 | GET/POST | `/api/v1/adapt` | M4 | 来源、当前适配、核验结果；`{action: list\|load\|verify\|generate\|unload, source?}` |
 | GET/POST | `/api/v1/adapt/trust` | M4 | 信任库；`{action: add\|remove, key?}` |
@@ -153,3 +160,70 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | GET | `/api/v1/logs` | M6 | `?category&query&before&limit` 分页 |
 | GET/POST | `/api/v1/update`、`/update/check`、`/update/install` | M9 | `install` 需 `{saved:true}` |
 | POST | `/api/v1/window/draft`、`/window/activate`、`/window/hotkey-capture` | M6 | 仅窗口模式 |
+
+## 10. M7 写操作：锁定与解锁
+
+流程、模式与安全要求以 `write-spec.md` 为准，应用层约定见 `app-spec.md` 第 8 节。本节是接口契约。
+
+### 10.1 接口
+
+| 方法 | 路径 | 请求 | 响应 |
+| --- | --- | --- | --- |
+| POST | `/api/v1/inventory/lock`、`/inventory/unlock` | `{"mode": "dry_run"\|"test"\|"apply", "items": [{"container": "inventory"\|"storage", "index": <格子>, "uid_digest": "<16 位十六进制>"\|null}]}` | 202 `{"operation_id", "receipt_id"}` |
+| POST | `/api/v1/rules/apply` | `{"mode", "expected_snapshot": "<快照 captured_at>"}` | 202 `{"operation_id", "receipt_id"}` |
+| GET | `/api/v1/receipts` | `?limit=1–200（默认 50）&before=<回执 ID>` | `{"receipts": [回执…]}`，新到旧 |
+| GET | `/api/v1/receipts/{id}` | — | 回执；不存在为 404 `not_found` |
+
+- `items`：1–50 项，同一格子不得重复；`uid_digest` 取自快照中该格子的 `uid_digest`，没有 uid 的格子传 `null`。
+- `test` 只接受恰好一项：写入、读回、恢复原值，不置待保存标志、不备份。
+- `rules/apply` 按当前规则与快照计算锁定计划（只含命中、需要执行的锁定，`Unknown` 不执行），超过 50 项时只执行前 50 项并在回执 `truncated` 中给出余数。快照的 `captured_at` 与 `expected_snapshot` 不同时返回 `stale_snapshot`；已启用规则中有无效规则时返回 `conflict`；计划为空时返回 `invalid_request`。
+- 校验顺序：请求格式、已连接、`test` 的项数、没有进行中的操作、写入结构与游戏状态可读、在线角色是否允许、第一次 `apply` 是否只有一项。通过后才创建回执与操作；单项的前置检查结果记在回执中，不作为 HTTP 错误。
+- 写操作是种类为 `write` 的操作，`operation` 事件带 `receipt`（回执 ID）。操作结束时回执已写出；整批结果不是 `ok` 时操作状态为 `failed`。
+- 回执 ID 不合规、`receipts` 查询含未知参数或取值越界时返回 `invalid_request`。
+
+### 10.2 回执
+
+文件位于数据目录 `logs/receipts/<id>.json`（`store-spec.md` 第 10 节），不会自动删除。不含内存地址，uid 只保存摘要。
+
+```json
+{
+  "schema": 1, "id": "20261225T080000000Z-1a2b3c4d", "mode": "apply", "source": "manual", "action": "lock",
+  "game": {"pid": 1234, "game_build": "…", "adapter_id": "…", "character_mode": 0, "online": false},
+  "allow_online": false,
+  "backup": {"id": "…", "path": "…", "files": 2, "bytes": 4096},
+  "items": [{
+    "action": {"kind": "set_lock", "container": "inventory", "index": 0, "target": true},
+    "subject": {"asset": "…", "name": "…", "uid_digest": "…", "field": "instance"},
+    "preconditions": [{"check": "character_mode", "ok": true, "detail": null}],
+    "before": false, "written": true, "readback": true, "restored": null, "dirty_marked": true,
+    "persistence": "persisted", "outcome": "ok", "error": null,
+    "started_at": "…", "finished_at": "…"
+  }],
+  "truncated": 0, "summary": {"ok": 1},
+  "outcome": "ok", "persistence": "persisted", "persistence_checked_at": "…",
+  "error": null, "started_at": "…", "finished_at": "…"
+}
+```
+
+- `source`：`manual`（背包页）或 `rules`（锁定计划）；`subject.field`：`instance`（有 uid 的装备实例）或 `slot`（没有 uid 的格子）。
+- `preconditions[].check`：`character_mode`、`playing`、`not_saving`、`game_state`、`target`（格子内容与意图一致）。
+- 单项 `outcome`：`planned`（`dry_run` 通过）、`ok`、`no_op`（已是目标值）、`refused`（前置检查未通过或写入前的值已变化，未写入）、`failed`、`rolled_back`（读回不符，已写回原值）、`skipped`（前面的项失败，未执行）。
+- 整批 `outcome`：`ok`、`refused`、`failed`、`cancelled`（备份失败，整批未执行）；`summary` 为各单项结果的计数。
+- `persistence`：`not_applicable`、`pending`、`persisted`（观察到待保存标志变回 0）、`unknown`。批次结束时为 `pending` 的回执会在 90 秒内被改写为 `persisted` 或 `unknown`，并推送 `receipt` 事件。
+- `GET /api/v1/receipts` 中无法解析的回执文件显示为 `{"id", "corrupt": "<原因>"}`。
+
+### 10.3 状态、事件与设置
+
+- `GET /api/v1/state` 增加 `write_allowed`、`write_blockers`（中文原因列表，为空时 `write_allowed` 为真）与 `writes: {online, allow_online, applied_before}`。`online` 在未连接或无法读取时为 `null`；`applied_before` 在本次运行第一次发起 `apply` 之前为 `null`（尚未扫描回执），界面按“未应用过”处理。
+- `GET /api/v1/game/snapshot` 中有 uid 的格子附 `uid_digest`。
+- SSE 增加 `receipt` 事件：`{"id": "<回执 ID>", "persistence": "persisted"|"unknown"}`，回执的持久化状态被改写时推送。
+- settings 增加 `writes: {"allow_online": false}`，可用 `{"section": "writes"}` 重置。把 `allow_online` 从 `false` 改为 `true` 时，`POST /api/v1/settings` 的请求体必须同时带 `"confirm_allow_online": true`，否则返回 `invalid_request`；开启会记一条操作日志。
+
+### 10.4 错误码
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 403 | `online_character` | 当前是在线角色且 `writes.allow_online` 为 `false`（含 `dry_run`） |
+| 409 | `stale_snapshot` | `rules/apply` 的 `expected_snapshot` 不是当前快照 |
+| 500 | `write_failed` | 写入结构无法识别或游戏状态无法读取；单项写入失败记在回执中 |
+| 400 | `first_apply_single` | 本数据目录中还没有成功的 `apply`，而请求的项多于一项 |
