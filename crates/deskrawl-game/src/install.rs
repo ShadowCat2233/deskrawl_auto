@@ -148,9 +148,70 @@ enum Vdf {
     Object(Vec<(String, Vdf)>),
 }
 
-/// 解析 `libraryfolders.vdf`，返回其中的库路径。兼容新格式（`"0" { "path" "..." }`）
-/// 与旧格式（`"1" "D:\\SteamLibrary"`）。
-pub(crate) fn parse_library_folders(text: &str) -> Result<Vec<PathBuf>, String> {
+/// 从 Steam 应用清单读取游戏的 build ID。
+///
+/// 游戏目录必须形如 `<库>/steamapps/common/<目录名>`。在 `<库>/steamapps` 下的全部
+/// `appmanifest_*.acf` 中，取 `installdir` 与目录名相同（不区分大小写）的清单的 `buildid`。
+/// 没有或多于一个匹配的清单、`buildid` 不是 1–20 位十进制数字时返回 `None`。
+pub fn steam_build_id(game_dir: &Path) -> Option<String> {
+    let dir_name = game_dir.file_name()?.to_str()?;
+    let common = game_dir.parent()?;
+    if !common.file_name()?.to_str()?.eq_ignore_ascii_case("common") {
+        return None;
+    }
+    let steamapps = common.parent()?;
+    let mut found = Vec::new();
+    for entry in fs::read_dir(steamapps).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("appmanifest_") || !lower.ends_with(".acf") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_VDF_BYTES {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok((install_dir, build)) = parse_app_manifest(&text)
+            && install_dir.eq_ignore_ascii_case(dir_name)
+        {
+            found.push(build);
+        }
+    }
+    match found.as_slice() {
+        [build] if is_build_id(build) => Some(build.clone()),
+        _ => None,
+    }
+}
+
+fn is_build_id(text: &str) -> bool {
+    (1..=20).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 解析 `appmanifest_*.acf`，返回 `(installdir, buildid)`。
+pub(crate) fn parse_app_manifest(text: &str) -> Result<(String, String), String> {
+    let entries = parse_vdf_root(text, "AppState")?;
+    let field = |name: &str| {
+        entries.iter().find_map(|(k, v)| match v {
+            Vdf::Text(value) if k.eq_ignore_ascii_case(name) => Some(value.clone()),
+            _ => None,
+        })
+    };
+    let install_dir = field("installdir").ok_or("缺少 installdir")?;
+    let build = field("buildid").ok_or("缺少 buildid")?;
+    Ok((install_dir, build))
+}
+
+/// 解析根键为 `root`（不区分大小写）的 VDF 文本，返回根对象的条目。
+fn parse_vdf_root(text: &str, root: &str) -> Result<Vec<(String, Vdf)>, String> {
     let mut tokens = Tokenizer {
         chars: text.trim_start_matches('\u{feff}').chars().peekable(),
     };
@@ -158,8 +219,8 @@ pub(crate) fn parse_library_folders(text: &str) -> Result<Vec<PathBuf>, String> 
         Some(Token::Text(key)) => key,
         _ => return Err("缺少根键".to_owned()),
     };
-    if !key.eq_ignore_ascii_case("libraryfolders") {
-        return Err(format!("根键 {key} 不是 libraryfolders"));
+    if !key.eq_ignore_ascii_case(root) {
+        return Err(format!("根键 {key} 不是 {root}"));
     }
     let Some(Token::Open) = tokens.next()? else {
         return Err("根键后缺少 {".to_owned());
@@ -167,6 +228,13 @@ pub(crate) fn parse_library_folders(text: &str) -> Result<Vec<PathBuf>, String> 
     let Vdf::Object(entries) = parse_object(&mut tokens, 1)? else {
         return Err("根值不是对象".to_owned());
     };
+    Ok(entries)
+}
+
+/// 解析 `libraryfolders.vdf`，返回其中的库路径。兼容新格式（`"0" { "path" "..." }`）
+/// 与旧格式（`"1" "D:\\SteamLibrary"`）。
+pub(crate) fn parse_library_folders(text: &str) -> Result<Vec<PathBuf>, String> {
+    let entries = parse_vdf_root(text, "libraryfolders")?;
     let mut paths = Vec::new();
     for (key, value) in entries {
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
@@ -370,6 +438,51 @@ mod tests {
             find_game_dir(&[tmp.0.join("nowhere")]),
             Err(GameError::GameNotFound { .. })
         ));
+    }
+
+    #[test]
+    fn parses_app_manifest_fields() {
+        let text = "\"AppState\"\n{\n\t\"appid\"\t\t\"1\"\n\t\"installdir\"\t\t\"Deskrawl\"\n\t\"buildid\"\t\t\"123456\"\n\t\"UserConfig\" { \"language\" \"x\" }\n}\n";
+        assert_eq!(
+            parse_app_manifest(text).unwrap(),
+            ("Deskrawl".to_owned(), "123456".to_owned())
+        );
+        assert!(parse_app_manifest("\"AppState\" { \"installdir\" \"D\" }").is_err());
+        assert!(parse_app_manifest("\"Other\" { }").is_err());
+    }
+
+    #[test]
+    fn reads_build_id_from_matching_manifest_only() {
+        let tmp = TempDir::new();
+        let steamapps = tmp.0.join("steamapps");
+        let game = steamapps.join("common").join("Deskrawl");
+        make_game(&game);
+        let manifest = |dir: &str, build: &str| {
+            format!("\"AppState\" {{ \"installdir\" \"{dir}\" \"buildid\" \"{build}\" }}")
+        };
+        assert_eq!(steam_build_id(&game), None);
+        fs::write(steamapps.join("appmanifest_2.acf"), manifest("Other", "9")).unwrap();
+        assert_eq!(steam_build_id(&game), None);
+        fs::write(
+            steamapps.join("appmanifest_1.acf"),
+            manifest("deskrawl", "42"),
+        )
+        .unwrap();
+        assert_eq!(steam_build_id(&game).as_deref(), Some("42"));
+        fs::write(
+            steamapps.join("appmanifest_3.acf"),
+            manifest("Deskrawl", "43"),
+        )
+        .unwrap();
+        assert_eq!(steam_build_id(&game), None, "多个匹配时不猜测");
+        fs::remove_file(steamapps.join("appmanifest_3.acf")).unwrap();
+        fs::write(
+            steamapps.join("appmanifest_1.acf"),
+            manifest("Deskrawl", "4x"),
+        )
+        .unwrap();
+        assert_eq!(steam_build_id(&game), None);
+        assert_eq!(steam_build_id(&tmp.0), None);
     }
 
     #[test]
