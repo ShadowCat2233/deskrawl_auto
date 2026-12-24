@@ -15,6 +15,8 @@ publish = false
 
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 getrandom = { version = "0.4", features = ["std"] }
 http-body = "1"
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "intel"] }
@@ -29,6 +31,7 @@ tokio = { version = "1", default-features = false }
 toml = "1"
 tower = { version = "0.5", default-features = false }
 windows-sys = "0.61"
+zeroize = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]

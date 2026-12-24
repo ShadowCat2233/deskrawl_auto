@@ -143,6 +143,12 @@ pub enum AdaptError {
         /// 原因。
         reason: String,
     },
+    /// 系统随机数源不可用。
+    #[error("无法从系统获取随机数：{reason}")]
+    Random {
+        /// 原因。
+        reason: String,
+    },
     /// 生成 zip 失败。
     #[error("打包失败：{reason}")]
     Pack {
