@@ -113,6 +113,28 @@ pub enum GameError {
         /// 原因。
         reason: String,
     },
+    /// 没有找到承担某个逻辑职责的类型。
+    #[error("未能识别逻辑类型 {key}：{reason}")]
+    TypeNotFound {
+        /// 逻辑键。
+        key: &'static str,
+        /// 原因。
+        reason: String,
+    },
+    /// 多个类型都符合某个逻辑职责，无法唯一确认。
+    #[error("逻辑类型 {key} 有多个候选，无法唯一确认：{}", candidates.join("、"))]
+    TypeAmbiguous {
+        /// 逻辑键。
+        key: &'static str,
+        /// 候选类型全名。
+        candidates: Vec<String>,
+    },
+    /// 计算哈希期间文件发生了变化。
+    #[error("读取期间 {} 的大小或修改时间发生变化，请在游戏更新完成后重试", path.display())]
+    FileChanged {
+        /// 文件路径。
+        path: PathBuf,
+    },
     /// PE 文件格式不符合要求。
     #[error("GameAssembly.dll 不是有效的 x64 PE 文件：{reason}")]
     InvalidPe {

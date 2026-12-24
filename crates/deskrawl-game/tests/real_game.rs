@@ -4,8 +4,11 @@
 
 use std::path::PathBuf;
 
+use deskrawl_game::install::{GAME_ASSEMBLY, GLOBAL_METADATA};
 use deskrawl_game::pe::function_containing;
-use deskrawl_game::{GameInstall, GameModel, Metadata, PeImage};
+use deskrawl_game::{
+    GameInstall, GameModel, LogicalKey, Metadata, PeImage, generate_layouts, identify, sha256_file,
+};
 
 const GAME_DIR_ENV: &str = "DESKRAWL_GAME_DIR";
 
@@ -76,6 +79,99 @@ fn locates_registration_and_checks_all_offsets() {
     }
     assert!(checked > 1000);
     assert!(failures.is_empty());
+}
+
+#[test]
+fn identifies_every_logical_key_uniquely() {
+    let Some(dir) = game_dir("identifies_every_logical_key_uniquely") else {
+        return;
+    };
+    let model = GameModel::load(&GameInstall::from_dir(&dir).unwrap()).unwrap();
+    let logical = identify(&model).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for key in LogicalKey::ALL {
+        let index = logical.get(key).unwrap();
+        println!(
+            "{} = {}",
+            key.as_str(),
+            model.metadata().type_full_name(index).unwrap()
+        );
+        assert!(
+            seen.insert(index),
+            "{} 与其他逻辑键指向同一类型",
+            key.as_str()
+        );
+        if key != LogicalKey::StatType {
+            model.check_offsets(index).unwrap();
+        }
+    }
+    let stat_type = logical.get(LogicalKey::StatType).unwrap();
+    assert!(!model.enum_constants(stat_type).unwrap().is_empty());
+}
+
+#[test]
+fn generates_layouts_with_file_hashes() {
+    let Some(dir) = game_dir("generates_layouts_with_file_hashes") else {
+        return;
+    };
+    let layouts = generate_layouts(&dir).unwrap();
+    assert_eq!(
+        layouts.metadata_version,
+        deskrawl_game::metadata::SUPPORTED_METADATA_VERSION
+    );
+    let install = GameInstall::from_dir(&dir).unwrap();
+    for (name, path) in [
+        (GAME_ASSEMBLY, &install.game_assembly),
+        (GLOBAL_METADATA, &install.global_metadata),
+    ] {
+        let hash = &layouts.game_files[name];
+        assert_eq!(hash.len(), 64);
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(hash, &sha256_file(path).unwrap());
+    }
+    assert_eq!(layouts.game_files.len(), 2);
+
+    let model = GameModel::load(&install).unwrap();
+    let keys: Vec<&str> = layouts
+        .layouts
+        .types
+        .iter()
+        .map(|t| t.key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "inventory",
+            "storage",
+            "slot",
+            "item_definition",
+            "item_instance",
+            "affix",
+            "item_registry"
+        ]
+    );
+    for ty in &layouts.layouts.types {
+        assert!(!ty.fields.is_empty(), "{} 没有字段", ty.key);
+        let found = model
+            .metadata()
+            .find_types(&ty.namespace, &ty.name)
+            .unwrap();
+        assert_eq!(found.len(), 1, "{} 的类型名不唯一", ty.name);
+        model.check_offsets(found[0]).unwrap();
+        let fields = model.fields(found[0]).unwrap();
+        for field in &ty.fields {
+            let actual = fields.iter().find(|f| f.name == field.name).unwrap();
+            assert_eq!(actual.offset, Some(field.offset));
+            assert_eq!(actual.token, field.token);
+        }
+    }
+    assert_eq!(layouts.enums.enums.len(), 1);
+    assert_eq!(layouts.enums.enums[0].key, "stat_type");
+    assert!(!layouts.enums.enums[0].values.is_empty());
+    println!("stat_type 常量 {} 个", layouts.enums.enums[0].values.len());
 }
 
 #[test]
