@@ -81,7 +81,7 @@ data/actions.json              （可选；缺失时只能使用只读功能）
 
 ## 5. 信任库
 
-文件 `%APPDATA%\deskrawl_auto\trust.toml`（可用 `--trust <file>` 覆盖）：
+文件 `<数据目录>\config\trust.toml`（数据目录见 `store-spec.md`；CLI 可用 `--trust <file>` 覆盖）：
 
 ```toml
 [[keys]]
@@ -91,7 +91,7 @@ public_key = "<base64 32 字节>"
 added_at = "2026-12-24T00:00:00Z"
 ```
 
-- 默认信任库为空。新增公钥必须由用户在界面或 CLI 中显式确认。
+- 内置一把项目适配包公钥作为默认信任项（D-014），`id = "deskrawl-auto-project"`，用户可删除；删除后不会自动恢复。新增公钥必须由用户在界面或 CLI 中显式确认。
 - 加载策略：至少 1 个签名的 `key_id` 在信任库中且验签通过。验签失败的签名（即使另有通过的签名）也使整个包被拒绝。
 
 ## 6. 加载校验（任何一步失败即拒绝，没有降级路径）
