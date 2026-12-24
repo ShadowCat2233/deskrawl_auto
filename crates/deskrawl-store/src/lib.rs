@@ -1,0 +1,38 @@
+//! deskrawl_auto 的本机数据存储。
+//!
+//! 本 crate 实现 `docs/store-spec.md`：数据目录解析与单写者锁、固定文档的读取与原子写、
+//! 备份与恢复、schema 迁移，以及按天分文件的 JSONL 操作日志。其他 crate 不得直接写数据目录。
+//!
+//! ```no_run
+//! use deskrawl_store::{DataDir, DocumentKind, Loaded, Store};
+//!
+//! # fn run() -> Result<(), deskrawl_store::StoreError> {
+//! let dir = DataDir::resolve(None)?;
+//! let _lock = dir.lock()?;
+//! let store = Store::open(dir)?;
+//! match store.load(DocumentKind::Settings)? {
+//!     Loaded::Missing => println!("使用默认设置"),
+//!     Loaded::Present(doc) => println!("schema {}", doc.found_schema),
+//! }
+//! store.save_as(DocumentKind::Settings, &serde_json::json!({ "schema": 1 }))?;
+//! # Ok(())
+//! # }
+//! ```
+
+mod atomic;
+mod backup;
+mod data_dir;
+mod document;
+mod error;
+mod migration;
+mod store;
+mod sys;
+mod time;
+
+pub use backup::{BackupInfo, BackupUsage};
+pub use data_dir::{APP_DIR_NAME, DATA_DIR_ENV, DataDir, DataDirLocation, DataDirSource, DataLock};
+pub use document::{DocumentFormat, DocumentKind, DocumentValue};
+pub use error::StoreError;
+pub use migration::{MigrationError, MigrationFn, MigrationTable};
+pub use store::{Loaded, LoadedDocument, SaveOutcome, Store, StoreOptions};
+pub use time::{Clock, SystemClock, UtcTime};
