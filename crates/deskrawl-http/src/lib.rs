@@ -9,7 +9,7 @@
 //!
 //! # async fn run() -> Result<(), deskrawl_http::HttpError> {
 //! let bound = Server::bind(ServerConfig {
-//!     port: 18741,
+//!     port: 38417,
 //!     version: "0.1.0".to_owned(),
 //! })?;
 //! println!("端口 {}，令牌 {}", bound.local_port(), bound.token());
@@ -36,7 +36,7 @@ pub const APP_ID: &str = "deskrawl_auto";
 pub const API_VERSION: u32 = 1;
 
 /// 未指定端口时使用的默认端口。
-pub const DEFAULT_PORT: u16 = 18741;
+pub const DEFAULT_PORT: u16 = 38417;
 
 /// 请求体允许的最大字节数（1 MiB）。
 pub const MAX_BODY_BYTES: usize = 1_048_576;

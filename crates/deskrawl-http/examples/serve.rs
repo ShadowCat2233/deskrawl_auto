@@ -1,6 +1,6 @@
 //! 手动验收用：在 `127.0.0.1` 上启动本机服务并打印端口与令牌。
 //!
-//! 用法：`cargo run -p deskrawl-http --example serve -- --port 18741`
+//! 用法：`cargo run -p deskrawl-http --example serve -- --port 38417`
 
 use std::error::Error;
 

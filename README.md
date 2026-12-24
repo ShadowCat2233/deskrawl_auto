@@ -41,7 +41,7 @@ cargo build --release
 手动体验本机服务：
 
 ```
-cargo run -p deskrawl-http --example serve -- --port 18741
+cargo run -p deskrawl-http --example serve -- --port 38417
 ```
 
 ### 质量门槛
@@ -95,7 +95,7 @@ cargo build --release
 To try the local service:
 
 ```
-cargo run -p deskrawl-http --example serve -- --port 18741
+cargo run -p deskrawl-http --example serve -- --port 38417
 ```
 
 ### Quality gates

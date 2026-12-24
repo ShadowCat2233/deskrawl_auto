@@ -18,7 +18,7 @@
 ## M1 curl 验收
 
 ```
-curl -s -H "Host: 127.0.0.1:18741" http://127.0.0.1:18741/api/v1/ping            # 200，app=deskrawl_auto
-curl -s -o NUL -w "%{http_code}" -H "Host: localhost:18741" http://127.0.0.1:18741/api/v1/ping   # 403
-curl -s -o NUL -w "%{http_code}" -X POST -H "Host: 127.0.0.1:18741" http://127.0.0.1:18741/api/v1/shutdown   # 403（无令牌）
+curl -s -H "Host: 127.0.0.1:38417" http://127.0.0.1:38417/api/v1/ping            # 200，app=deskrawl_auto
+curl -s -o NUL -w "%{http_code}" -H "Host: localhost:38417" http://127.0.0.1:38417/api/v1/ping   # 403
+curl -s -o NUL -w "%{http_code}" -X POST -H "Host: 127.0.0.1:38417" http://127.0.0.1:38417/api/v1/shutdown   # 403（无令牌）
 ```
