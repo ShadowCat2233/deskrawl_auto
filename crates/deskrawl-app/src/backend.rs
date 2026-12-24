@@ -64,7 +64,7 @@ pub trait GameBackend: Send + Sync {
     fn save_directories(&self) -> Result<Vec<PathBuf>, AppError>;
 }
 
-/// 基于 `deskrawl-game` 只读连接的实现。
+/// 基于 `deskrawl-game` 连接的实现：常驻句柄只读，锁定写入经 game 的窄接口临时打开写句柄。
 pub struct GameReader {
     game_dir: Option<PathBuf>,
     catalog_cache: PathBuf,

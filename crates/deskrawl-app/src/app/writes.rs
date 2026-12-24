@@ -673,7 +673,7 @@ impl App {
             match &inner.save_state {
                 Some(Ok(state)) if state.online && !inner.settings.writes.allow_online => {
                     blockers.push(
-                        "当前是在线角色：设置中未允许对在线角色写入（写操作 → 允许在线角色）"
+                        "当前是在线角色：设置中未允许对在线角色写入（设置 → 写操作 → 允许对在线角色写入）"
                             .to_owned(),
                     );
                 }
