@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "affix_capacity": { "RarityLegend": 4 },
+  "rules": [
+    {
+      "id": "r-lock",
+      "name": "高属性传奇武器",
+      "enabled": true,
+      "action": "lock",
+      "filter": {
+        "containers": ["inventory", "storage"],
+        "item_types": ["TypeWeapon"],
+        "equip_slots": [],
+        "rarities": ["RarityLegend"],
+        "classes": ["ClassA"],
+        "level": { "min": 800, "max": null },
+        "locked": null,
+        "ancient": null
+      },
+      "stats": [
+        { "stat": "StatA", "kind": null, "op": "gte", "value": 10.0 },
+        { "stat": "StatB", "kind": "KindPercent", "op": "between", "value": 0.05, "value2": 0.2 }
+      ],
+      "min_hits": 2
+    },
+    {
+      "id": "r-off",
+      "name": "停用的规则",
+      "enabled": false,
+      "action": "move_to_inventory",
+      "filter": {
+        "containers": [], "item_types": [], "equip_slots": [], "rarities": [], "classes": [],
+        "level": { "min": null, "max": null }, "locked": null, "ancient": null
+      },
+      "stats": [],
+      "min_hits": 0
+    },
+    {
+      "id": "r-store",
+      "name": "史诗收进仓库",
+      "enabled": true,
+      "action": "move_to_storage",
+      "filter": {
+        "containers": [], "item_types": [], "equip_slots": [], "rarities": ["RarityEpic"], "classes": [],
+        "level": { "min": null, "max": null }, "locked": null, "ancient": null
+      },
+      "stats": [],
+      "min_hits": 0
+    },
+    {
+      "id": "r-gems",
+      "name": "标记宝石",
+      "enabled": true,
+      "action": "mark",
+      "filter": {
+        "containers": ["inventory"], "item_types": ["TypeGem"], "equip_slots": [], "rarities": [], "classes": [],
+        "level": { "min": null, "max": null }, "locked": null, "ancient": null
+      },
+      "stats": [],
+      "min_hits": 0
+    },
+    {
+      "id": "r-retired",
+      "name": "引用已改名的属性",
+      "enabled": true,
+      "action": "lock",
+      "filter": {
+        "containers": [], "item_types": [], "equip_slots": [], "rarities": [], "classes": [],
+        "level": { "min": null, "max": null }, "locked": null, "ancient": null
+      },
+      "stats": [ { "stat": "StatRetired", "kind": null, "op": "gte", "value": 1.0 } ],
+      "min_hits": 1
+    }
+  ]
+}

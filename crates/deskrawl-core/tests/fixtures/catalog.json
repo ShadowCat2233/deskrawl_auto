@@ -1,0 +1,10 @@
+{
+  "enums": {
+    "item_type": [["TypeWeapon", 0], ["TypeArmor", 1], ["TypeGem", 2]],
+    "equip_slot": [["SlotNone", 0], ["SlotHand", 1], ["SlotBody", 2]],
+    "rarity": [["RarityCommon", 0], ["RarityRare", 1], ["RarityEpic", 2], ["RarityLegend", 3]],
+    "hero_class": [["ClassNone", 0], ["ClassA", 1], ["ClassB", 2], ["ClassC", 4]],
+    "stat": [["StatA", 10], ["StatB", 11], ["StatC", 12]],
+    "modifier_kind": [["KindFlat", 0], ["KindPercent", 1], ["KindMult", 2]]
+  }
+}
