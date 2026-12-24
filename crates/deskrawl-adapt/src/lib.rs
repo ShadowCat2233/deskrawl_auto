@@ -2,7 +2,7 @@
 //!
 //! 本 crate 实现 `docs/gap-spec.md`：包容器与大小限制、严格 JSON、manifest 校验、
 //! RFC 8785 规范化、Ed25519 签名与信任库、第 6 节加载校验（第 7 步以
-//! [`runtime::check_runtime`] 提供给连接游戏的调用方）、本机生成。
+//! [`runtime::check_runtime`] 提供给连接游戏的调用方）、来源读取与本机生成。
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -31,6 +31,7 @@ pub mod json;
 pub mod manifest;
 pub mod runtime;
 pub mod signature;
+pub mod source;
 pub mod time;
 pub mod trust;
 pub mod verify;
@@ -45,6 +46,7 @@ pub use generate::{
 pub use manifest::{Manifest, ParsedManifest};
 pub use runtime::{RuntimeField, RuntimeType, check_runtime};
 pub use signature::{PublicKey, SecretKey, SignatureFile};
+pub use source::{PackageSource, fetch_https};
 pub use trust::{BUILTIN_TRUSTED_KEYS, TrustDocument, TrustStore, TrustedKey};
 pub use verify::{
     CheckedPackage, LoadedPackage, PackageInput, SignaturePolicy, SignatureState, StepRecord,

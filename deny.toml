@@ -18,6 +18,12 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
+# rustls-platform-verifier 只在 wasm32 目标上依赖 webpki-root-certs（Mozilla 根证书数据，
+# CDLA-Permissive-2.0 为宽松的数据许可证）；Windows 构建不编译它。仅对该 crate 放行。
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
 [licenses.private]
 ignore = true
 

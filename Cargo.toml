@@ -21,6 +21,10 @@ getrandom = { version = "0.4", features = ["std"] }
 http-body = "1"
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "intel"] }
 http-body-util = "0.1"
+# 只用 rustls + ring：默认特性会引入 aws-lc-rs（含 OpenSSL 许可证）与系统代理探测。
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 rust-embed = { version = "8", default-features = false, features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

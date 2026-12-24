@@ -11,6 +11,9 @@ base64.workspace = true
 deskrawl-game = { path = "../deskrawl-game" }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 serde.workspace = true
 # float_roundtrip 保证小数按 IEEE 754 正确舍入解析，JCS 规范化依赖精确的双精度值。
 serde_json = { workspace = true, features = ["float_roundtrip"] }
@@ -19,6 +22,9 @@ thiserror.workspace = true
 toml.workspace = true
 zeroize.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "net", "io-util"] }
 
 [lints]
 workspace = true
