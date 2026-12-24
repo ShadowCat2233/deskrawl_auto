@@ -5,6 +5,8 @@
 use std::path::PathBuf;
 
 use deskrawl_core::EnumKind;
+use deskrawl_game::auxiliary::{identify_localization_manager, identify_save_system};
+use deskrawl_game::il2cpp::type_info_slots_for;
 use deskrawl_game::install::{GAME_ASSEMBLY, GLOBAL_METADATA};
 use deskrawl_game::item_catalog::build_item_catalog;
 use deskrawl_game::pe::function_containing;
@@ -232,6 +234,34 @@ fn builds_item_catalog_from_asset_files() {
     assert!(catalog.stat_names.len() * 2 > enums.constants(EnumKind::Stat).len());
     assert!(stats.composed_unlock + stats.composed_ancient > 0);
     assert_eq!(stats.unresolved_links, 0);
+}
+
+#[test]
+fn identifies_auxiliary_types_uniquely() {
+    let Some(dir) = game_dir("identifies_auxiliary_types_uniquely") else {
+        return;
+    };
+    let install = GameInstall::from_dir(&dir).unwrap();
+    let model = GameModel::load(&install).unwrap();
+    let logical = identify(&model).unwrap();
+    let save = identify_save_system(&model, &logical).unwrap();
+    let localization = identify_localization_manager(&model).unwrap();
+    assert_ne!(save.index, localization.index);
+    assert!(save.instance_field.is_some() && save.language_field.is_none());
+    assert!(localization.instance_field.is_none());
+    assert!(
+        localization.language_field.is_some(),
+        "本地化管理器应有唯一的当前语言字段"
+    );
+    let slots = type_info_slots_for(model.pe(), &model, &[save.index, localization.index]).unwrap();
+    assert!(
+        slots.contains_key(&save.index),
+        "存档系统没有类型信息引用槽"
+    );
+    assert!(
+        slots.contains_key(&localization.index),
+        "本地化管理器没有类型信息引用槽"
+    );
 }
 
 #[test]

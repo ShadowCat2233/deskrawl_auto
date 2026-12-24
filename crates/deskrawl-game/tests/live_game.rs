@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use deskrawl_core::{EnumKind, RuleSet, observed_capacity, preview};
+use deskrawl_core::{EnumKind, RuleSet, label_preview, observed_capacity, preview};
 use deskrawl_game::runtime::REQUIRED_AT_CONNECT;
 use deskrawl_game::{GameConnection, LogicalKey};
 
@@ -108,4 +108,86 @@ fn previews_live_snapshot_with_empty_rules() {
     for (rarity, count) in observed_capacity(&core, catalog) {
         println!("{rarity}：最多 {count} 条词条");
     }
+}
+
+#[test]
+fn every_item_has_an_asset_found_in_the_catalog() {
+    let Some(dir) = live("every_item_has_an_asset_found_in_the_catalog") else {
+        return;
+    };
+    let mut connection = GameConnection::connect(dir.as_deref(), None).unwrap();
+    if let Err(reason) = connection.save_system() {
+        panic!("存档系统不可用：{reason}");
+    }
+    let snapshot = connection.snapshot().unwrap();
+    assert!(snapshot.complete, "{:?}", snapshot.issues);
+    assert!(snapshot.issues.is_empty(), "{:?}", snapshot.issues);
+    let load = connection.item_catalog(None).unwrap();
+    let catalog = &load.catalog;
+    let language = catalog.default_language().unwrap().to_owned();
+    let mut items = 0;
+    for container in [&snapshot.containers.inventory, &snapshot.containers.storage] {
+        for slot in &container.slots {
+            let Some(item) = &slot.item else { continue };
+            let asset = item
+                .asset
+                .as_deref()
+                .unwrap_or_else(|| panic!("格子 {} 没有资源名", slot.index));
+            assert!(
+                catalog.definitions.contains_key(asset),
+                "格子 {} 的资源名不在物品目录中",
+                slot.index
+            );
+            assert!(catalog.item_name(asset, &language).is_some());
+            items += 1;
+        }
+    }
+    assert!(items > 0, "背包与仓库中没有物品");
+    println!("有物品的格子 {items} 个，全部有资源名且在物品目录中");
+
+    let core = snapshot.to_core();
+    let compiled = RuleSet::default().compile(connection.catalog()).unwrap();
+    let labeled = label_preview(
+        preview(&core, &compiled, connection.catalog()),
+        catalog,
+        None,
+    );
+    assert!(labeled.slots.iter().all(|s| s.name.is_some()));
+}
+
+#[test]
+fn memory_localization_matches_asset_files() {
+    let Some(dir) = live("memory_localization_matches_asset_files") else {
+        return;
+    };
+    let connection = GameConnection::connect(dir.as_deref(), None).unwrap();
+    let (table, current) = connection.read_localization().unwrap();
+    let catalog = connection.item_catalog(None).unwrap().catalog;
+    println!(
+        "内存本地化表：{} 种语言，{} 个键，当前语言 {current:?}",
+        table.languages().len(),
+        table.keys().count()
+    );
+    for language in &catalog.languages {
+        assert!(
+            table.languages().contains(language),
+            "内存中缺少语言 {language}"
+        );
+    }
+    let (mut same, mut differ) = (0, 0);
+    for (asset, names) in &catalog.definitions {
+        if !table.contains(asset) {
+            continue;
+        }
+        for (language, name) in names {
+            if table.localize(asset, language) == *name {
+                same += 1;
+            } else {
+                differ += 1;
+            }
+        }
+    }
+    println!("物品名（以资源名为键）：与文件路线一致 {same}，不一致 {differ}");
+    assert!(same > 0);
+    assert_eq!(differ, 0);
 }

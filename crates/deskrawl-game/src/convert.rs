@@ -31,7 +31,7 @@ impl Narrow<'_> {
 
 fn item(n: &mut Narrow<'_>, item: &ItemSnapshot) -> engine::ItemDef {
     engine::ItemDef {
-        asset: None,
+        asset: item.asset.clone(),
         item_type: n.i32("item_type", item.item_type),
         equip_slot: n.i32("equip_slot", item.equip_slot),
         base_rarity: n.i32("base_rarity", item.base_rarity),
@@ -121,6 +121,7 @@ mod tests {
             uid: Some(format!("u{index}")),
             slot_locked: false,
             item: Some(ItemSnapshot {
+                asset: (index == 0).then(|| "FixtureBlade".to_owned()),
                 item_type: 1,
                 equip_slot: 2,
                 base_rarity: 3,
@@ -196,6 +197,14 @@ mod tests {
             inventory.slots[2].item.as_ref().map(|d| d.base_rarity),
             Some(3)
         );
+        let asset = |i: usize| {
+            inventory.slots[i]
+                .item
+                .as_ref()
+                .and_then(|d| d.asset.clone())
+        };
+        assert_eq!(asset(0).as_deref(), Some("FixtureBlade"));
+        assert_eq!(asset(2), None);
         assert_eq!(inventory.slots[3].issues.len(), 1);
         assert!(inventory.slots[3].issues[0].contains("count"));
         let storage = &converted.containers[1];

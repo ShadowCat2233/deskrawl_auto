@@ -637,13 +637,27 @@ pub fn type_info_slots(
     model: &GameModel,
     logical: &LogicalTypes,
 ) -> Result<BTreeMap<LogicalKey, Vec<u32>>, GameError> {
+    let indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
+    let mut by_index = type_info_slots_for(pe, model, &indices)?;
+    Ok(logical
+        .iter()
+        .filter_map(|(key, index)| by_index.remove(&index).map(|rvas| (key, rvas)))
+        .collect())
+}
+
+/// 在可写数据节中找出每个类型定义的类型信息引用槽（RVA），以类型定义索引为键。
+pub fn type_info_slots_for(
+    pe: &PeImage,
+    model: &GameModel,
+    indices: &[u32],
+) -> Result<BTreeMap<u32, Vec<u32>>, GameError> {
     let mut wanted = BTreeMap::new();
-    for (key, index) in logical.iter() {
+    for &index in indices {
         if let Some(byval) = model.metadata().type_definition(index)?.byval_type {
-            wanted.insert(type_info_usage(byval), key);
+            wanted.insert(type_info_usage(byval), index);
         }
     }
-    let mut out: BTreeMap<LogicalKey, Vec<u32>> = BTreeMap::new();
+    let mut out: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for section in pe
         .sections()
         .iter()
@@ -652,8 +666,8 @@ pub fn type_info_slots(
         let len = u64::from(section.raw_size.min(section.virtual_size));
         let data = pe.read_rva(section.virtual_address, len, "数据节")?;
         for (i, chunk) in data.as_chunks::<8>().0.iter().enumerate() {
-            if let Some(&key) = wanted.get(&u64::from_le_bytes(*chunk)) {
-                out.entry(key)
+            if let Some(&index) = wanted.get(&u64::from_le_bytes(*chunk)) {
+                out.entry(index)
                     .or_default()
                     .push(section.virtual_address + 8 * i as u32);
             }

@@ -9,10 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::auxiliary::AuxiliaryRuntime;
 use crate::error::GameError;
 use crate::identify::LogicalKey;
 use crate::obscured;
-use crate::process::{MemoryReader, read_bytes, read_u32, read_u64};
+use crate::process::{MemoryReader, read_bytes, read_u64};
 use crate::runtime::RuntimeTypes;
 
 /// 快照结构版本。
@@ -35,7 +36,7 @@ pub struct Snapshot {
     pub captured_at: String,
     /// 是否所有容器与格子都读取成功。
     pub complete: bool,
-    /// 快照级问题（容器不可用、注册表不可读等）。
+    /// 快照级问题（容器不可用、注册表不可读、资源名不可用等）。资源名问题不影响 `complete`。
     pub issues: Vec<String>,
     /// 容器。
     pub containers: Containers,
@@ -91,9 +92,13 @@ pub struct SlotSnapshot {
     pub issues: Vec<String>,
 }
 
-/// 物品定义。资源名不是物品定义的托管字段，当前版本省略（见 `docs/game-types.md`）。
+/// 物品定义。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ItemSnapshot {
+    /// 资源名：不是物品定义的托管字段，取自存档系统的“资源名 → 物品定义”字典
+    /// （见 `docs/game-types.md`）；字典不可用或找不到时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
     /// 物品类型。
     pub item_type: i64,
     /// 装备部位。
@@ -207,6 +212,8 @@ fn issue(text: impl Into<String>) -> Problem {
 struct Reader<'a, M: MemoryReader + ?Sized> {
     mem: &'a M,
     rt: &'a RuntimeTypes,
+    /// 物品定义对象地址 → 资源名。
+    assets: Option<HashMap<u64, String>>,
 }
 
 impl<M: MemoryReader + ?Sized> Reader<'_, M> {
@@ -249,20 +256,7 @@ impl<M: MemoryReader + ?Sized> Reader<'_, M> {
     }
 
     fn string(&self, object: u64) -> Result<String, Problem> {
-        let offsets = self.rt.offsets();
-        let len = read_u32(self.mem, object + offsets.string_length)?;
-        if u64::from(len) > MAX_STRING_CHARS {
-            return Err(issue(format!("字符串 0x{object:X} 长度 {len} 不合理")));
-        }
-        let raw = read_bytes(self.mem, object + offsets.string_chars, u64::from(len) * 2)?;
-        let wide: Vec<u16> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        String::from_utf16(&wide)
-            .map_err(|_| issue(format!("字符串 0x{object:X} 不是有效的 UTF-16")))
+        Ok(self.rt.string(self.mem, object, MAX_STRING_CHARS)?)
     }
 
     fn registry(&self) -> Result<HashMap<String, u64>, Problem> {
@@ -271,33 +265,11 @@ impl<M: MemoryReader + ?Sized> Reader<'_, M> {
         if dictionary == 0 {
             return Err(issue("物品注册表尚未创建"));
         }
-        let layout = self.rt.dictionary_layout(self.mem, dictionary)?;
-        let count = read_u32(self.mem, dictionary + layout.count)?;
-        let entries = read_u64(self.mem, dictionary + layout.entries)?;
         let mut map = HashMap::new();
-        if count == 0 {
-            return Ok(map);
-        }
-        let (class, len) = self.array_header(entries, MAX_REGISTRY_ENTRIES)?;
-        if class != layout.entries_class || u64::from(count) > len {
-            return Err(issue("物品注册表的条目数组与字典状态不一致"));
-        }
-        let data = read_bytes(
-            self.mem,
-            entries + self.rt.offsets().array_data,
-            u64::from(count) * layout.stride,
-        )?;
-        for entry in data.chunks_exact(layout.stride as usize) {
-            let word = |at: u64| {
-                let at = at as usize;
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&entry[at..at + 8]);
-                u64::from_le_bytes(b)
-            };
-            let (key, value) = (word(layout.key), word(layout.value));
-            if key == 0 || value == 0 {
-                continue;
-            }
+        for (key, value) in
+            self.rt
+                .dictionary_entries(self.mem, dictionary, MAX_REGISTRY_ENTRIES)?
+        {
             map.insert(self.string(key)?, value);
         }
         Ok(map)
@@ -432,6 +404,7 @@ impl<M: MemoryReader + ?Sized> Reader<'_, M> {
         let bytes = read_bytes(self.mem, object, plan.size)?;
         let scalar = |s: crate::plan::Scalar| s.read(&bytes).ok_or_else(|| issue("对象字节不足"));
         Ok(ItemSnapshot {
+            asset: self.assets.as_ref().and_then(|a| a.get(&object)).cloned(),
             item_type: scalar(plan.item_type)?,
             equip_slot: scalar(plan.equip_slot)?,
             base_rarity: scalar(plan.base_rarity)?,
@@ -507,8 +480,45 @@ impl<M: MemoryReader + ?Sized> Reader<'_, M> {
     }
 }
 
-fn read_once(mem: &(impl MemoryReader + ?Sized), rt: &RuntimeTypes) -> Result<Body, GameError> {
-    let reader = Reader { mem, rt };
+/// 快照中物品定义资源名的来源。
+#[derive(Debug, Clone, Copy)]
+pub enum AssetSource<'a> {
+    /// 不读取资源名，也不记问题。
+    Skip,
+    /// 存档系统不可用（原因记为一条快照级问题）。
+    Unavailable(&'a str),
+    /// 从存档系统的物品字典读取（纳入一致性比对）。
+    SaveSystem(&'a AuxiliaryRuntime),
+}
+
+/// 资源名表；不可用时返回快照级问题文本。资源名问题不影响 `complete`。
+fn asset_names(
+    mem: &(impl MemoryReader + ?Sized),
+    rt: &RuntimeTypes,
+    source: AssetSource<'_>,
+) -> Result<HashMap<u64, String>, Option<String>> {
+    let omitted = |reason: &str| Some(format!("资源名：{reason}；本次快照省略资源名"));
+    match source {
+        AssetSource::Skip => Err(None),
+        AssetSource::Unavailable(reason) => Err(omitted(reason)),
+        AssetSource::SaveSystem(save) => match save.read_item_assets(mem, rt) {
+            Ok(map) if map.is_empty() => Err(omitted("存档系统的物品字典为空")),
+            Ok(map) => Ok(map),
+            Err(err) => Err(omitted(&err.to_string())),
+        },
+    }
+}
+
+fn read_once(
+    mem: &(impl MemoryReader + ?Sized),
+    rt: &RuntimeTypes,
+    source: AssetSource<'_>,
+) -> Result<Body, GameError> {
+    let (assets, asset_issue) = match asset_names(mem, rt, source) {
+        Ok(map) => (Some(map), None),
+        Err(issue) => (None, issue),
+    };
+    let reader = Reader { mem, rt, assets };
     let mut issues = Vec::new();
     let registry = match reader.registry() {
         Ok(map) => Some(map),
@@ -534,24 +544,37 @@ fn read_once(mem: &(impl MemoryReader + ?Sized), rt: &RuntimeTypes) -> Result<Bo
         .iter()
         .flat_map(|c| &c.slots)
         .any(|s| !s.issues.is_empty());
+    let complete = issues.is_empty() && !slot_issues;
+    issues.extend(asset_issue);
     Ok(Body {
-        complete: issues.is_empty() && !slot_issues,
+        complete,
         issues,
         containers: Containers { inventory, storage },
     })
 }
 
-/// 读取快照：读完后重新比对读到的全部原始字节，变化时整体重试，最多重试 [`MAX_RETRIES`] 次。
+/// 读取快照（不读资源名）：读完后重新比对读到的全部原始字节，变化时整体重试，
+/// 最多重试 [`MAX_RETRIES`] 次。
 pub fn capture(
     mem: &(impl MemoryReader + ?Sized),
     rt: &RuntimeTypes,
+    pid: u32,
+) -> Result<Snapshot, GameError> {
+    capture_with_assets(mem, rt, AssetSource::Skip, pid)
+}
+
+/// 读取快照，并按 `assets` 填写物品定义的资源名；存档系统字典与其余数据一起参与一致性比对。
+pub fn capture_with_assets(
+    mem: &(impl MemoryReader + ?Sized),
+    rt: &RuntimeTypes,
+    assets: AssetSource<'_>,
     pid: u32,
 ) -> Result<Snapshot, GameError> {
     let attempts = MAX_RETRIES + 1;
     for _ in 0..attempts {
         let captured_at = format_utc(SystemTime::now());
         let recorder = Recorder::new(mem);
-        let body = read_once(&recorder, rt)?;
+        let body = read_once(&recorder, rt, assets)?;
         if recorder.unchanged() {
             return Ok(Snapshot {
                 schema: SNAPSHOT_SCHEMA,
@@ -592,4 +615,4 @@ pub fn format_utc(time: SystemTime) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

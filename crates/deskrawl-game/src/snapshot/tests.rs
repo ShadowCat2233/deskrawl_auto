@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::auxiliary::{AuxiliaryType, NamedField};
 use crate::il2cpp::tests::{ClassSpec, build_class, offsets};
 use crate::il2cpp::{ExpectedClass, ExpectedField};
 use crate::obscured::{ObscuredFloatLayout, encrypt_bits, integrity_hash};
@@ -12,6 +13,7 @@ use crate::plan::{
     AffixPlan, ContainerPlan, DefinitionPlan, InstancePlan, ReadPlan, RegistryPlan, Scalar,
     SlotPlan,
 };
+use crate::process::read_u32;
 use crate::process::tests::FakeMemory;
 use crate::runtime::LocateSource;
 
@@ -212,20 +214,29 @@ struct Equipment {
 }
 
 /// 模拟的游戏进程内存与其中各对象的地址。
-struct World {
-    mem: FakeMemory,
+pub(crate) struct World {
+    pub(crate) mem: FakeMemory,
     next: Cell<u64>,
     classes: BTreeMap<LogicalKey, u64>,
     usage_slots: BTreeMap<LogicalKey, Vec<u64>>,
     storage_slots: Vec<u64>,
     affix_arrays: Vec<u64>,
     inventory_static: u64,
+    dict_class: u64,
+    entry_array_class: u64,
+    /// 存档系统：类地址、单例对象、物品字典与类型信息引用槽。
+    save_class: u64,
+    save_object: u64,
+    save_dictionary: u64,
+    save_slots: Vec<u64>,
 }
 
 const DICT_NS: &str = "System.Collections.Generic";
+const SAVE_TOKEN: u32 = 0x0200_0200;
+const SAVE_ITEMS: u64 = 16;
 
 impl World {
-    fn alloc(&self, bytes: Vec<u8>) -> u64 {
+    pub(crate) fn alloc(&self, bytes: Vec<u8>) -> u64 {
         let at = self.next.get();
         let size = (bytes.len() as u64 + 0xFFF) & !0xFFF;
         self.next.set(at + size.max(0x1000) + 0x1000);
@@ -233,14 +244,35 @@ impl World {
         at
     }
 
-    fn class(&self, spec: &ClassSpec<'_>) -> u64 {
+    pub(crate) fn class(&self, spec: &ClassSpec<'_>) -> u64 {
         let at = self.next.get();
         self.next.set(at + 0x4000);
         build_class(&self.mem, at, spec);
         at
     }
 
-    fn object(&self, class: u64, size: usize, fields: &[(usize, &[u8])]) -> u64 {
+    /// 键、值均为引用的字典（含一个已删除的条目）。
+    pub(crate) fn dictionary(&self, entries: &[(u64, u64)]) -> u64 {
+        let mut bytes = Vec::new();
+        for (key, value) in entries {
+            bytes.extend_from_slice(&1i32.to_le_bytes());
+            bytes.extend_from_slice(&(-1i32).to_le_bytes());
+            bytes.extend_from_slice(&key.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0u8; 24]);
+        let array = self.array(self.entry_array_class, entries.len() + 1, &bytes);
+        self.object(
+            self.dict_class,
+            40,
+            &[
+                (24, &array.to_le_bytes()),
+                (32, &(entries.len() as u32 + 1).to_le_bytes()),
+            ],
+        )
+    }
+
+    pub(crate) fn object(&self, class: u64, size: usize, fields: &[(usize, &[u8])]) -> u64 {
         let mut bytes = vec![0u8; size];
         bytes[..8].copy_from_slice(&class.to_le_bytes());
         for (at, value) in fields {
@@ -249,7 +281,7 @@ impl World {
         self.alloc(bytes)
     }
 
-    fn string(&self, text: &str) -> u64 {
+    pub(crate) fn string(&self, text: &str) -> u64 {
         let units: Vec<u16> = text.encode_utf16().collect();
         let mut bytes = vec![0u8; 0x14 + units.len() * 2 + 2];
         bytes[0x10..0x14].copy_from_slice(&(units.len() as u32).to_le_bytes());
@@ -280,6 +312,12 @@ impl World {
             storage_slots: Vec::new(),
             affix_arrays: Vec::new(),
             inventory_static: 0,
+            dict_class: 0,
+            entry_array_class: 0,
+            save_class: 0,
+            save_object: 0,
+            save_dictionary: 0,
+            save_slots: Vec::new(),
         };
         let statics: BTreeMap<LogicalKey, u64> = [
             LogicalKey::Inventory,
@@ -338,6 +376,8 @@ impl World {
             element_size: 24,
             ..ClassSpec::default()
         });
+        world.dict_class = dict_class;
+        world.entry_array_class = entry_array_class;
 
         let definition = world.object(
             class(LogicalKey::ItemDefinition),
@@ -407,24 +447,34 @@ impl World {
         ));
         let empty_slot = world.object(class(LogicalKey::Slot), 48, &[]);
 
-        let mut entry_bytes = Vec::new();
-        for (uid, instance) in &entries {
-            entry_bytes.extend_from_slice(&1i32.to_le_bytes());
-            entry_bytes.extend_from_slice(&(-1i32).to_le_bytes());
-            entry_bytes.extend_from_slice(&uid.to_le_bytes());
-            entry_bytes.extend_from_slice(&instance.to_le_bytes());
-        }
-        // 一个已删除的条目（键与值已清空）。
-        entry_bytes.extend_from_slice(&[0u8; 24]);
-        let entries_array = world.array(entry_array_class, entries.len() + 1, &entry_bytes);
-        let dictionary = world.object(
-            dict_class,
-            40,
-            &[
-                (24, &entries_array.to_le_bytes()),
-                (32, &(entries.len() as u32 + 1).to_le_bytes()),
-            ],
+        let dictionary = world.dictionary(&entries);
+
+        // 存档系统：资源名 → 物品定义（另有一个不在格子中的定义）。
+        let save_statics = world.alloc(vec![0u8; 16]);
+        let save_class = world.class(&ClassSpec {
+            name: "SaveManager",
+            token: SAVE_TOKEN,
+            instance_size: 24,
+            static_fields: save_statics,
+            fields: &[("Instance", 0), ("Items", SAVE_ITEMS as i32)],
+            ..ClassSpec::default()
+        });
+        let unused = world.object(class(LogicalKey::ItemDefinition), 40, &[]);
+        let save_dictionary = world.dictionary(&[
+            (world.string("FixtureBlade"), definition),
+            (world.string("FixtureGem"), gem),
+            (world.string("FixtureUnused"), unused),
+        ]);
+        let save_object = world.object(
+            save_class,
+            24,
+            &[(SAVE_ITEMS as usize, &save_dictionary.to_le_bytes())],
         );
+        world.mem.write(save_statics, &save_object.to_le_bytes());
+        let save_slots = vec![
+            world.alloc(save_class.to_le_bytes().to_vec()),
+            world.alloc(save_class.to_le_bytes().to_vec()),
+        ];
 
         let mut storage_pointers = vec![0u64, empty_slot];
         storage_pointers.extend(&storage_slots);
@@ -468,6 +518,10 @@ impl World {
             world.usage_slots.insert(key, vec![slot]);
         }
         world.storage_slots = storage_slots;
+        world.save_class = save_class;
+        world.save_object = save_object;
+        world.save_dictionary = save_dictionary;
+        world.save_slots = save_slots;
         world
     }
 
@@ -479,10 +533,37 @@ impl World {
         RuntimeTypes::new(offsets(), plan(), expected)
     }
 
-    fn connected(&self) -> RuntimeTypes {
+    pub(crate) fn connected(&self) -> RuntimeTypes {
         let rt = self.runtime();
         rt.locate(&self.mem, &self.usage_slots).unwrap();
         rt
+    }
+
+    pub(crate) fn sample() -> World {
+        World::build(&sample_equipment(), 8)
+    }
+
+    fn save_type(&self) -> AuxiliaryType {
+        AuxiliaryType {
+            what: crate::auxiliary::SAVE_SYSTEM,
+            index: 0,
+            namespace: String::new(),
+            name: "SaveManager".to_owned(),
+            token: SAVE_TOKEN,
+            static_field: NamedField {
+                name: "Instance".to_owned(),
+                offset: 0,
+            },
+            instance_field: Some(NamedField {
+                name: "Items".to_owned(),
+                offset: SAVE_ITEMS,
+            }),
+            language_field: None,
+        }
+    }
+
+    fn save_system(&self) -> AuxiliaryRuntime {
+        AuxiliaryRuntime::new(self.save_type(), self.save_slots.clone())
     }
 }
 
@@ -779,4 +860,152 @@ fn empty_singleton_marks_container_unavailable() {
     assert!(snapshot.containers.storage.available);
     assert_eq!(snapshot.issues.len(), 1);
     assert!(snapshot.issues[0].starts_with("inventory："));
+}
+
+fn assets_of(snapshot: &Snapshot) -> Vec<Option<&str>> {
+    snapshot
+        .containers
+        .storage
+        .slots
+        .iter()
+        .map(|s| s.item.as_ref().and_then(|i| i.asset.as_deref()))
+        .collect()
+}
+
+#[test]
+fn reads_asset_names_from_save_system() {
+    let world = World::sample();
+    let rt = world.connected();
+    let save = world.save_system();
+    let snapshot = capture_with_assets(&world.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+    assert!(snapshot.complete, "{:?}", snapshot.issues);
+    assert!(snapshot.issues.is_empty());
+    assert_eq!(
+        assets_of(&snapshot),
+        [
+            Some("FixtureBlade"),
+            Some("FixtureBlade"),
+            Some("FixtureGem")
+        ]
+    );
+    let json = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(
+        json["containers"]["storage"]["slots"][2]["item"]["asset"],
+        "FixtureGem"
+    );
+
+    // 不读资源名时输出与 M3b 相同：没有 asset 字段，也没有问题。
+    let plain = capture(&world.mem, &rt, 1).unwrap();
+    assert!(plain.complete && plain.issues.is_empty());
+    assert_eq!(assets_of(&plain), [None, None, None]);
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(
+        json["containers"]["storage"]["slots"][2]["item"]
+            .get("asset")
+            .is_none()
+    );
+}
+
+/// 资源名不可用：记一条快照级问题、省略全部 asset，`complete` 不受影响。
+fn assert_assets_omitted(snapshot: &Snapshot, reason: &str) {
+    assert!(snapshot.complete);
+    assert_eq!(snapshot.issues.len(), 1, "{:?}", snapshot.issues);
+    assert!(
+        snapshot.issues[0].starts_with("资源名：") && snapshot.issues[0].contains(reason),
+        "{:?}",
+        snapshot.issues
+    );
+    assert_eq!(assets_of(snapshot), [None, None, None]);
+}
+
+#[test]
+fn empty_save_dictionary_omits_assets() {
+    let world = World::sample();
+    let rt = world.connected();
+    let save = world.save_system();
+    world
+        .mem
+        .write(world.save_dictionary + 32, &0u32.to_le_bytes());
+    let snapshot = capture_with_assets(&world.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+    assert_assets_omitted(&snapshot, "物品字典为空");
+
+    // 字典引用为空同样视为空字典。
+    world
+        .mem
+        .write(world.save_object + SAVE_ITEMS, &0u64.to_le_bytes());
+    let snapshot = capture_with_assets(&world.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+    assert_assets_omitted(&snapshot, "物品字典为空");
+}
+
+#[test]
+fn unavailable_save_system_omits_assets() {
+    let world = World::sample();
+    let rt = world.connected();
+    let snapshot = capture_with_assets(
+        &world.mem,
+        &rt,
+        AssetSource::Unavailable("metadata 中没有符合结构的类型"),
+        1,
+    )
+    .unwrap();
+    assert_assets_omitted(&snapshot, "没有符合结构的类型");
+
+    // 单例为空。
+    let save = world.save_system();
+    let statics = read_u64(&world.mem, world.save_class + offsets().class_static_fields).unwrap();
+    world.mem.write(statics, &0u64.to_le_bytes());
+    let snapshot = capture_with_assets(&world.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+    assert_assets_omitted(&snapshot, "单例为空");
+}
+
+#[test]
+fn save_system_class_is_verified() {
+    let world = World::sample();
+    let rt = world.connected();
+    let check = |ty: AuxiliaryType, slots: Vec<u64>, reason: &str| {
+        let save = AuxiliaryRuntime::new(ty, slots);
+        let snapshot =
+            capture_with_assets(&world.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+        assert_assets_omitted(&snapshot, reason);
+    };
+    let mut ty = world.save_type();
+    ty.token += 1;
+    check(ty, world.save_slots.clone(), "不一致");
+    let mut ty = world.save_type();
+    ty.instance_field = Some(NamedField {
+        name: "Items".to_owned(),
+        offset: 24,
+    });
+    check(ty, world.save_slots.clone(), "Items");
+    let encoded = world.alloc(crate::il2cpp::type_info_usage(3).to_le_bytes().to_vec());
+    check(world.save_type(), vec![encoded], "尚未被游戏初始化");
+    let other = world.alloc(world.dict_class.to_le_bytes().to_vec());
+    let mut slots = world.save_slots.clone();
+    slots.push(other);
+    check(world.save_type(), slots, "2 个不同的类指针");
+}
+
+#[test]
+fn save_dictionary_is_part_of_consistency_check() {
+    let probe = World::sample();
+    let rt = probe.connected();
+    let save = probe.save_system();
+    capture_with_assets(&probe.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+    let before = *probe.mem.reads.borrow();
+    capture_with_assets(&probe.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+    let pass = (*probe.mem.reads.borrow() - before) / 2;
+
+    let world = World::sample();
+    let rt = world.connected();
+    let save = world.save_system();
+    // 先读一遍（缓存类与字典布局），使下一次读取的次数与探测时相同。
+    capture_with_assets(&world.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+    let start = *world.mem.reads.borrow();
+    let dictionary = world.save_dictionary;
+    // 第一遍读完后的比对期间清空存档字典：只有重试才能看到变化。
+    world.mem.after_read(start + pass + 1, move |mem| {
+        mem.write(dictionary + 32, &0u32.to_le_bytes());
+    });
+    let snapshot = capture_with_assets(&world.mem, &rt, AssetSource::SaveSystem(&save), 1).unwrap();
+    assert_assets_omitted(&snapshot, "物品字典为空");
 }

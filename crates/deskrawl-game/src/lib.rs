@@ -10,6 +10,7 @@
 //!   并在快照中附上物品定义的资源名（`docs/catalog-spec.md`）。
 
 pub mod assets;
+pub mod auxiliary;
 mod bytes;
 pub mod catalog;
 pub mod connection;
@@ -43,4 +44,4 @@ pub use model::{EnumConstant, FieldInfo, GameModel, MethodInfo, ParameterInfo, T
 pub use pe::PeImage;
 pub use process::{GameProcess, MemoryReader};
 pub use registration::MetadataRegistration;
-pub use snapshot::{Snapshot, capture};
+pub use snapshot::{AssetSource, Snapshot, capture, capture_with_assets};

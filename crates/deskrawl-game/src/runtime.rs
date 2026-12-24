@@ -12,10 +12,11 @@ use crate::identify::LogicalKey;
 use crate::il2cpp::{ExpectedClass, RuntimeClass, RuntimeOffsets, find_in_hierarchy, read_class};
 use crate::model::OBJECT_HEADER_SIZE;
 use crate::plan::ReadPlan;
-use crate::process::{MemoryReader, read_u64};
+use crate::process::{MemoryReader, read_bytes, read_u32, read_u64};
 
 const DICTIONARY_NAMESPACE: &str = "System.Collections.Generic";
 const DICTIONARY_NAME: &str = "Dictionary`2";
+const MAX_CACHED_DICTIONARIES: usize = 16;
 
 /// 必须在连接时定位的逻辑类型。
 pub const REQUIRED_AT_CONNECT: [LogicalKey; 3] = [
@@ -44,7 +45,7 @@ pub struct LocatedType {
     pub source: LocateSource,
 }
 
-/// 运行时 `Dictionary<string, 装备实例>` 的布局（由运行时字段表取得）。
+/// 运行时 `Dictionary<K, V>`（K、V 为引用类型）的布局（由运行时字段表取得）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DictionaryLayout {
     /// 字典类地址。
@@ -66,7 +67,7 @@ pub struct DictionaryLayout {
 #[derive(Debug, Default)]
 struct LazyState {
     located: BTreeMap<LogicalKey, LocatedType>,
-    dictionary: Option<DictionaryLayout>,
+    dictionaries: Vec<DictionaryLayout>,
 }
 
 /// 运行时类型表与读取计划。
@@ -251,21 +252,88 @@ impl RuntimeTypes {
         }
     }
 
-    /// 取得字典的运行时布局；字典类或条目数组类与缓存不同时重新推导。
+    /// 取得字典的运行时布局；按字典类缓存（物品注册表、存档系统字典等各自一项）。
     pub fn dictionary_layout(
         &self,
         mem: &(impl MemoryReader + ?Sized),
         dictionary: u64,
     ) -> Result<DictionaryLayout, GameError> {
         let class = read_u64(mem, dictionary + self.offsets.object_class)?;
-        if let Some(layout) = self.state().dictionary
-            && layout.class == class
-        {
-            return Ok(layout);
+        if let Some(layout) = self.state().dictionaries.iter().find(|l| l.class == class) {
+            return Ok(*layout);
         }
         let layout = derive_dictionary_layout(mem, &self.offsets, dictionary, class)?;
-        self.state().dictionary = Some(layout);
+        let mut state = self.state();
+        if state.dictionaries.len() >= MAX_CACHED_DICTIONARIES {
+            state.dictionaries.clear();
+        }
+        state.dictionaries.push(layout);
         Ok(layout)
+    }
+
+    /// 读取托管字符串（UTF-16），长度超过 `max_chars` 个码元视为无效。
+    pub fn string(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        object: u64,
+        max_chars: u64,
+    ) -> Result<String, GameError> {
+        let len = read_u32(mem, object + self.offsets.string_length)?;
+        if u64::from(len) > max_chars {
+            return Err(invalid(format!("字符串 0x{object:X} 长度 {len} 不合理")));
+        }
+        let raw = read_bytes(mem, object + self.offsets.string_chars, u64::from(len) * 2)?;
+        let wide: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16(&wide)
+            .map_err(|_| invalid(format!("字符串 0x{object:X} 不是有效的 UTF-16")))
+    }
+
+    /// 读取键、值都是引用类型的字典的全部有效条目 `(键对象, 值对象)`，按条目数组顺序。
+    pub fn dictionary_entries(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        dictionary: u64,
+        max: u64,
+    ) -> Result<Vec<(u64, u64)>, GameError> {
+        let layout = self.dictionary_layout(mem, dictionary)?;
+        let count = u64::from(read_u32(mem, dictionary + layout.count)?);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let entries = read_u64(mem, dictionary + layout.entries)?;
+        let class = read_u64(mem, entries + self.offsets.object_class)?;
+        let len = read_u64(mem, entries + self.offsets.array_length)?;
+        if len > max || count > max {
+            return Err(invalid(format!(
+                "字典 0x{dictionary:X} 的条目数超过上限 {max}"
+            )));
+        }
+        if class != layout.entries_class || count > len {
+            return Err(invalid(format!(
+                "字典 0x{dictionary:X} 的条目数组与字典状态不一致"
+            )));
+        }
+        let data = read_bytes(
+            mem,
+            entries + self.offsets.array_data,
+            count * layout.stride,
+        )?;
+        let word = |entry: &[u8], at: u64| {
+            let at = at as usize;
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&entry[at..at + 8]);
+            u64::from_le_bytes(b)
+        };
+        Ok(data
+            .chunks_exact(layout.stride as usize)
+            .map(|entry| (word(entry, layout.key), word(entry, layout.value)))
+            .filter(|&(key, value)| key != 0 && value != 0)
+            .collect())
     }
 }
 
@@ -293,7 +361,7 @@ fn derive_dictionary_layout(
     let dict = read_class(mem, offsets, class)?;
     if dict.namespace != DICTIONARY_NAMESPACE || dict.name != DICTIONARY_NAME {
         return Err(invalid(format!(
-            "物品注册表对象的类型为 {}.{}，不是字典",
+            "对象 0x{dictionary:X} 的类型为 {}.{}，不是字典",
             dict.namespace, dict.name
         )));
     }
@@ -301,7 +369,7 @@ fn derive_dictionary_layout(
     let count = instance_field(&dict, &["_count", "count"])?;
     let entries_array = read_u64(mem, dictionary + entries)?;
     if entries_array == 0 {
-        return Err(invalid("物品注册表的条目数组为空".to_owned()));
+        return Err(invalid(format!("字典 0x{dictionary:X} 的条目数组为空")));
     }
     let entries_class = read_u64(mem, entries_array + offsets.object_class)?;
     let array_class = read_class(mem, offsets, entries_class)?;
