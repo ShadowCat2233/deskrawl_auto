@@ -145,6 +145,8 @@ EnumKind = ItemType | EquipSlot | Rarity | HeroClass | Stat | ModifierKind
    - 记 `hits` 为真的条数，`unknown` 为未知的条数：`hits >= min_hits` 为 `Match`；`hits + unknown >= min_hits` 为 `Unknown`；否则为 `NoMatch`。
    - `stats` 为空时，过滤满足即 `Match`。
 
+关于 `Missing`：M5a 实测中曾出现 30 个有 uid 却查不到实例的格子，稍后重新快照时全部消失，说明注册表在游戏中可能延迟填充。这些格子的物品定义 `max_stack` 为 1，无法据此判定为非装备，所以 `Missing` 保持为 `Unknown`，不做推断。规则若只按品质筛选，会因这类格子得到 `Unknown`，并按 4.1 阻断其后的规则。界面应提示用户为规则加上 `item_types` 过滤，或稍后刷新快照。
+
 每次判定同时返回解释：每条过滤与条件的结果和对应词条下标，供界面展示命中原因。
 
 ### 4.1 规则组合
