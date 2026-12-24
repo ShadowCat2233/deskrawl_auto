@@ -50,6 +50,8 @@
 cargo build --release
 ```
 
+发布包由 `scripts/package-release.ps1` 生成，下载后的签名与 SHA-256 校验方法见 [`docs/release.md`](docs/release.md)。
+
 手动体验本机服务：
 
 ```
@@ -116,6 +118,8 @@ Requires the stable Rust toolchain (selected automatically via `rust-toolchain.t
 ```
 cargo build --release
 ```
+
+Release bundles are built by `scripts/package-release.ps1`; see [`docs/release.md`](docs/release.md) (Chinese) for verifying the signature and SHA-256 of a download.
 
 To try the local service:
 

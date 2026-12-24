@@ -56,3 +56,4 @@ All notable changes to this project are documented here. The format follows [Kee
 - `POST /api/v1/rules/capacity`：整体替换词条容量并对现有规则重新校验可达性，操作日志记为“修改词条容量”。
 - 原创前端（M6b，原生 JS 与 CSS，无构建链与 npm 依赖，内嵌进二进制）：背包与仓库网格（品质颜色与文字、等级、锁定、判定徽标、方向键导航、按判定/品质/名称筛选）与物品详情（词条与逐条规则解释）；规则列表（排序、启用开关、有效性）与编辑器（枚举选项来自物品目录、`≥`/`≤`/区间条件、命中数量步进器、逐条显示带路径的校验错误、草稿预览、导入导出）与词条容量编辑；适配来源、校验步骤与信任库管理（添加需二次确认）；日志分类、搜索与分页；设置、打开数据目录与按区块重置。事件经带令牌的 `fetch` 流读取，断线后指数退避重连（最长 30 秒）；会话失效时整页提示；浅色与深色主题；严格 CSP 下不使用内联脚本、内联样式或 `innerHTML`。
 - 前端纯函数的 `node:test` 测试（虚构数据），CI 新增对应任务。
+- 发布脚本 `scripts/package-release.ps1`（PowerShell 5 兼容）：要求干净工作区，运行全部质量门槛后构建、组装 `dist/deskrawl_auto-<版本>-windows-x64/`，由 `cargo metadata` 生成 `THIRD_PARTY_LICENSES.md`（依赖列表与许可证全文），打成条目顺序与时间固定的 zip 并写出 `SHA256SUMS`；不签名。发布与校验流程见 `docs/release.md`。
