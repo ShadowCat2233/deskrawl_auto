@@ -3,24 +3,27 @@
 //!
 //! ```text
 //! cargo run -p deskrawl-game --example snapshot -- [--game <游戏目录>] [--pid <PID>] [--out <文件>]
-//!     [--diagnostics] [--rules <rules.json> [--preview-out <文件>]]
+//!     [--diagnostics] [--rules <rules.json> [--preview-out <文件>] [--catalog-cache <文件>]]
 //! ```
 //!
 //! 不指定 `--game` 时经 Steam 库查找游戏目录；不指定 `--pid` 时要求恰好一个游戏进程。
 //! `--diagnostics` 在标准错误输出运行时类型的定位来源。
 //! 给出 `--rules` 时在标准输出打印预览摘要（不再打印快照 JSON，`--out` 仍会写出快照），
-//! `--preview-out` 把完整预览 JSON 写入文件。
+//! 摘要中的物品名与词条名取自物品目录的默认语言；`--preview-out` 把完整预览 JSON 写入文件。
+//! `--catalog-cache` 指定物品目录缓存文件（应位于本地数据目录，内容来自游戏文件，
+//! 不要放进仓库）；不指定时每次从游戏资源文件重建。
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use deskrawl_core::{
-    EnumCatalog, Outcome, Preview, RuleSet, SlotPreview, observed_capacity, preview,
+    EnumCatalog, ItemCatalog, Outcome, Preview, RuleSet, SlotPreview, label_preview,
+    observed_capacity, preview,
 };
 use deskrawl_game::GameConnection;
 use deskrawl_game::runtime::LocateSource;
 
-const USAGE: &str = "用法：snapshot [--game <游戏目录>] [--pid <PID>] [--out <文件>] [--diagnostics] [--rules <rules.json> [--preview-out <文件>]]";
+const USAGE: &str = "用法：snapshot [--game <游戏目录>] [--pid <PID>] [--out <文件>] [--diagnostics] [--rules <rules.json> [--preview-out <文件>] [--catalog-cache <文件>]]";
 const MAX_LISTED_SLOTS: usize = 40;
 
 struct Args {
@@ -30,6 +33,7 @@ struct Args {
     diagnostics: bool,
     rules: Option<PathBuf>,
     preview_out: Option<PathBuf>,
+    catalog_cache: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -40,6 +44,7 @@ fn parse_args() -> Result<Args, String> {
         diagnostics: false,
         rules: None,
         preview_out: None,
+        catalog_cache: None,
     };
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -65,11 +70,19 @@ fn parse_args() -> Result<Args, String> {
                 parsed.preview_out =
                     Some(PathBuf::from(args.next().ok_or("--preview-out 缺少参数")?));
             }
+            Some("--catalog-cache") => {
+                parsed.catalog_cache = Some(PathBuf::from(
+                    args.next().ok_or("--catalog-cache 缺少参数")?,
+                ));
+            }
             _ => return Err(format!("无法识别的参数：{}", arg.to_string_lossy())),
         }
     }
     if parsed.preview_out.is_some() && parsed.rules.is_none() {
         return Err("--preview-out 需要同时给出 --rules".to_owned());
+    }
+    if parsed.catalog_cache.is_some() && parsed.rules.is_none() {
+        return Err("--catalog-cache 需要同时给出 --rules".to_owned());
     }
     Ok(parsed)
 }
@@ -90,17 +103,27 @@ fn describe_item(slot: &SlotPreview) -> String {
     let Some(definition) = &slot.item.definition else {
         return "物品定义缺失".to_owned();
     };
+    let title = slot
+        .name
+        .clone()
+        .unwrap_or_else(|| name(&definition.item_type));
     match &slot.item.instance {
-        Some(instance) => format!(
-            "{} {} {} 级，{} 条词条",
-            name(&definition.item_type),
-            name(&instance.rarity),
-            instance.item_level,
-            instance.affixes.len()
-        ),
+        Some(instance) => {
+            let labels: Vec<String> = instance
+                .affixes
+                .iter()
+                .map(|a| a.stat_label.clone().unwrap_or_else(|| name(&a.stat)))
+                .collect();
+            format!(
+                "{title} {} {} 级，{} 条词条（{}）",
+                name(&instance.rarity),
+                instance.item_level,
+                instance.affixes.len(),
+                labels.join("、")
+            )
+        }
         None => format!(
-            "{} {} ×{}",
-            name(&definition.item_type),
+            "{title} {} ×{}",
             name(&definition.base_rarity),
             slot.item.count
         ),
@@ -179,11 +202,28 @@ fn print_summary(result: &Preview, rules: &RuleSet, capacity: &[(String, u32)]) 
     println!("各品质观察到的最多词条数：{}", capacity.join("，"));
 }
 
+/// 加载物品目录用于显示名；失败时只提示，预览按 M5a 输出。
+fn load_items(connection: &GameConnection, cache: Option<&Path>) -> Option<ItemCatalog> {
+    match connection.item_catalog(cache) {
+        Ok(load) => {
+            if let Some(err) = &load.cache_error {
+                eprintln!("物品目录缓存未写入：{err}");
+            }
+            Some(load.catalog)
+        }
+        Err(err) => {
+            eprintln!("物品目录不可用，预览不含显示名：{err}");
+            None
+        }
+    }
+}
+
 fn run_rules(
     path: &Path,
     preview_out: Option<&Path>,
     core: &deskrawl_core::Snapshot,
     catalog: &EnumCatalog,
+    items: Option<&ItemCatalog>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(path)?;
     let rules = match RuleSet::from_json_str(&text).and_then(|r| r.compile(catalog).map(|c| (r, c)))
@@ -198,7 +238,10 @@ fn run_rules(
         }
     };
     let (rules, compiled) = rules;
-    let result = preview(core, &compiled, catalog);
+    let mut result = preview(core, &compiled, catalog);
+    if let Some(items) = items {
+        result = label_preview(result, items, None);
+    }
     let capacity: Vec<(String, u32)> = observed_capacity(core, catalog).into_iter().collect();
     print_summary(&result, &rules, &capacity);
     if let Some(out) = preview_out {
@@ -235,12 +278,16 @@ fn run(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
         (None, Some(_)) => {}
     }
     match &args.rules {
-        Some(rules) => run_rules(
-            rules,
-            args.preview_out.as_deref(),
-            &snapshot.to_core(),
-            connection.catalog(),
-        ),
+        Some(rules) => {
+            let items = load_items(&connection, args.catalog_cache.as_deref());
+            run_rules(
+                rules,
+                args.preview_out.as_deref(),
+                &snapshot.to_core(),
+                connection.catalog(),
+                items.as_ref(),
+            )
+        }
         None => Ok(true),
     }
 }
