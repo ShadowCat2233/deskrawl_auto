@@ -46,3 +46,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - `deskrawl-game`：物品目录缓存（JSON，`"schema": 1`，调用方给出路径，同目录临时文件后替换）；来源指纹为参与文件的相对路径、大小与修改时间，`global-metadata.dat` 的 SHA-256 与 Steam build ID；缓存损坏、版本不符或指纹不符时静默重建。
 - `deskrawl-game`：按结构识别辅助类型存档系统与本地化管理器（不属于 GAP 逻辑键，失败不影响连接）；快照的物品定义新增 `asset`，由存档系统字典在一致性比对的同一遍中反查，字典为空时记一条快照级问题并省略全部 `asset`；`GameConnection::item_catalog`（资源文件缺少本地化表时回退到内存中的本地化管理器）与 `read_localization`。
 - `snapshot` 示例的 `--rules` 摘要显示默认语言的物品名与词条名，新增 `--catalog-cache`；`display_name_analysis` 示例；`catalog_probe` 的内存路线改用 `GameConnection`。实机测试核对每个有物品的格子都有目录中的资源名，并与内存本地化表逐语言比对。
+- `deskrawl-adapt-cli`（M6a）：`release-sign` 与 `release-verify`，为发布包的 `SHA256SUMS` 生成与校验 Ed25519 签名。
+- `deskrawl-http`：`BoundServer::with_api` 挂载业务路由，复用同一套安全检查；`error_response` 与 `json_value_response` 供业务端点构造统一格式的响应。
+- `deskrawl-game`：`GameConnection::layouts`，供适配包第 7 步核对运行时布局。
+- `deskrawl-app`（M6a）：应用状态与 `app-spec.md` 第 3 节全部接口：状态与 SSE 事件、连接/断开/刷新/快照、枚举与物品目录、规则的保存/删除/排序/导入/导出/预览（`expected_revision` 防覆盖）、适配包校验与加载、信任库、定时刷新、settings、操作日志查询、窗口激活。游戏访问经 `GameBackend` trait，测试使用虚构数据的替身。
+- `deskrawl_auto` 可执行文件：`--port`、`--data-dir`、`--game-dir`、`--no-window`、`--offline`；以数据目录锁与命名事件实现单实例（第二个实例激活窗口后以 0 退出）；端口被占用时给出中文说明；tao + wry（WebView2）窗口只允许导航到本机服务，记住位置与大小，缺少 WebView2 运行时时提示官方下载页；原创窗口图标。
+- 错误码 `rule_invalid`、`conflict`、`not_connected`，以及错误响应的 `detail`、`errors` 字段（`docs/api.md` 第 5 节）。

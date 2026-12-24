@@ -49,20 +49,36 @@ X-Frame-Options: DENY
 
 `session_expired` 只在 `invalid_token` 时出现。`Content-Type: application/json; charset=utf-8`。
 
+`message` 只取决于 code。具体原因放在顶层附加字段中，界面可以选择显示：
+
+- `detail`（字符串）：`invalid_request`、`not_found`、`conflict`、`disabled`、`internal` 的具体原因，例如缺少哪个字段、哪个规则 id 不存在、游戏读取失败的原因。
+- `errors`（数组）：只在 `rule_invalid` 时出现，每项为 `{"path": "<JSON 路径>", "message": "<中文说明>"}`，一次列出全部错误。路径相对于请求中的规则（`rule.` 开头）、规则文档（`document.` 开头，用于导入）或保存后的文档（`rules[<下标>].` 开头）。
+
+```json
+{"error": {"code": "rule_invalid", "message": "规则校验失败。"}, "errors": [{"path": "rule.min_hits", "message": "……"}]}
+```
+
 | HTTP | code | message（固定中文） |
 | --- | --- | --- |
 | 400 | `invalid_request` | 请求格式无效。 |
+| 400 | `rule_invalid` | 规则校验失败。 |
 | 403 | `forbidden_host` | 仅限本机访问。 |
 | 403 | `forbidden_origin` | 操作来源无效，请重新打开助手页面。 |
 | 403 | `invalid_token` | 会话已失效，请重新打开助手页面。 |
 | 404 | `not_found` | 资源不存在。 |
 | 405 | `method_not_allowed` | 不支持的请求方法。 |
 | 409 | `busy` | 当前操作尚未完成，请稍候。 |
+| 409 | `conflict` | 文档已被修改或无法写入，请刷新后重试。 |
+| 409 | `not_connected` | 尚未连接游戏，或还没有读取到快照。 |
 | 410 | `disabled` | 该功能已关闭。 |
 | 413 | `payload_too_large` | 请求过大。 |
 | 500 | `internal` | 内部错误。 |
 
 后续接口可以新增 code，但不得改变上表已有 code 的含义。
+
+- `conflict`：`expected_revision` 与磁盘上的文档不符，或文档 `schema` 比本程序新、禁止覆盖。
+- `not_connected`：需要游戏数据的接口在未连接、或连接后尚未读到快照与枚举目录时调用。
+- 游戏读取失败（包括已连接的游戏进程退出）使用 `internal`，原因在 `detail` 中。
 
 ## 6. 静态资源
 
@@ -86,6 +102,8 @@ X-Frame-Options: DENY
 启动时先探测 `http://127.0.0.1:{port}/api/v1/ping`（不走系统代理，超时 1 秒）。响应 JSON 中 `app == "deskrawl_auto"` 时认为已有实例在运行：新进程请求旧实例激活窗口（`POST /api/v1/window/activate`，需令牌，因此改用 Windows 命名事件，见 M6）后退出。
 
 M1 只需提供探测函数：返回 `Some(PingInfo)` 或 `None`，任何网络错误、超时、非 200、JSON 不符都返回 `None`。
+
+M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据目录的单写者锁为准，通过命名事件激活旧实例，启动时不再探测端口。同一端口上已有其他实例（数据目录不同）时，绑定失败并报端口被占用。`probe` 仍保留为库函数。
 
 ## 8. M1 实现范围
 

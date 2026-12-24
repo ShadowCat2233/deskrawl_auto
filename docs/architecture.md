@@ -17,11 +17,23 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | `deskrawl-managed` | lib | 托管自动化状态机。 | core, game, store |
 | `deskrawl-steam` | lib | Steam 公开行情、会话类操作。 | core, store |
 | `deskrawl-updater` | lib | GitHub Releases 更新检查、发布包验签与替换。 | store |
-| `deskrawl-app` | bin `deskrawl_auto` | 窗口、托盘、热键、生命周期、命令行参数、组装上述 crate。 | 全部 |
+| `deskrawl-app` | lib + bin `deskrawl_auto` | lib：应用状态与第 3 节接口（`app-spec.md`），游戏访问经 `GameBackend` trait 以便测试替身；bin：窗口、托盘、热键、生命周期、命令行参数、单实例、组装上述 crate。 | 全部 |
 
 依赖方向只允许自上而下（表中“允许依赖”列），禁止循环。`deskrawl-core` 不得依赖任何异步运行时或平台 API。
 
 `deskrawl-adapt-cli` 依赖 `deskrawl-store` 只为确定默认信任库位置 `<数据目录>\config\trust.toml`，并在写入时持有数据目录锁、经 `Store` 备份与原子替换；`deskrawl-adapt` 本身不依赖 store，信任库路径由调用方传入。
+
+### `deskrawl-app` 的外部依赖
+
+| 依赖 | 用途 | 许可证 |
+| --- | --- | --- |
+| `tao` 0.34 | 原生窗口与事件循环 | Apache-2.0 |
+| `wry` 0.53（关闭默认特性，只启用 `os-webview`） | WebView2 视图、WebView2 运行时检测 | Apache-2.0 OR MIT |
+| `clap` 4 | 命令行参数 | MIT OR Apache-2.0 |
+| `windows-sys` 0.61 | 附着父进程控制台、命名事件（单实例）、`MessageBoxW` | MIT OR Apache-2.0 |
+| `tokio`、`axum`、`serde`、`serde_json`、`sha2`、`getrandom`、`anyhow`（仅 bin） | 与其他 crate 相同 | 见 `deny.toml` |
+
+Win32 调用集中在 bin 的 `sys` 模块，是该 crate 唯一允许 `unsafe` 的位置。`tao`、`wry` 在 Linux、macOS、Android 上才引入的依赖不进入 Windows 构建，`deny.toml` 的 `[graph] targets` 因此只检查 `x86_64-pc-windows-msvc`。
 
 ## 质量门槛
 
