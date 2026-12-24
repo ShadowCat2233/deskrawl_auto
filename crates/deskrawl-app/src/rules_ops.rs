@@ -1,4 +1,4 @@
-//! 规则文档的修改：新增或替换、删除、排序、导入、草稿预览。纯函数，不读写磁盘。
+//! 规则文档的修改：新增或替换、删除、排序、导入、词条容量、草稿预览。纯函数，不读写磁盘。
 //!
 //! 每次修改都把结果当作整份文档重新校验（结构、字段约束与可达性），错误路径中
 //! 被提交规则对应的 `rules[i]` 改写为 `rule`，被导入文档的路径加上 `document.` 前缀。
@@ -222,6 +222,13 @@ pub fn import(rules: &RuleSet, document: &Value, mode: ImportMode) -> Result<Imp
     })
 }
 
+/// 整体替换词条容量；现有规则随之重新校验可达性，错误路径相对整份文档。
+pub fn set_capacity(rules: &RuleSet, capacity: &Value) -> Result<RuleSet, AppError> {
+    let mut document = to_value(rules)?;
+    document.insert("affix_capacity".to_owned(), capacity.clone());
+    RuleSet::from_value(&Value::Object(document)).map_err(AppError::RuleInvalid)
+}
+
 /// 草稿预览用的文档：现有的词条容量加上这一条规则。
 pub fn draft(rules: &RuleSet, rule: &Value) -> Result<RuleSet, AppError> {
     let document = json!({
@@ -363,6 +370,31 @@ mod tests {
         let id = unique_id(&base, &taken).unwrap();
         assert_eq!(id.len(), MAX_ID_LEN);
         assert!(id.ends_with("-2"));
+    }
+
+    #[test]
+    fn set_capacity_revalidates_rules() {
+        let mut two = rule("two");
+        two["stats"] = json!([
+            {"stat": "StatA", "kind": null, "op": "gte", "value": 1},
+            {"stat": "StatB", "kind": null, "op": "gte", "value": 1}
+        ]);
+        two["min_hits"] = json!(2);
+        two["filter"]["rarities"] = json!(["RarityEpic"]);
+        let base = RuleSet::from_value(&json!({"schema": 1, "affix_capacity": {}, "rules": [two]}))
+            .unwrap();
+        let next = set_capacity(&base, &json!({"RarityEpic": 3})).unwrap();
+        assert_eq!(next.affix_capacity.get("RarityEpic"), Some(&3));
+        assert_eq!(ids(&next), vec!["two"]);
+
+        let Err(AppError::RuleInvalid(errors)) = set_capacity(&base, &json!({"RarityEpic": 1}))
+        else {
+            panic!("应当校验失败");
+        };
+        assert!(
+            errors.iter().any(|e| e.path == "rules[0].min_hits"),
+            "{errors:?}"
+        );
     }
 
     #[test]

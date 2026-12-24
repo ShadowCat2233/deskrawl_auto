@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 25] = [
+const ENDPOINTS: [(&str, &str); 26] = [
     ("GET", "/api/v1/state"),
     ("GET", "/api/v1/events"),
     ("POST", "/api/v1/game/connect"),
@@ -23,6 +23,7 @@ const ENDPOINTS: [(&str, &str); 25] = [
     ("POST", "/api/v1/rules/delete"),
     ("POST", "/api/v1/rules/reorder"),
     ("POST", "/api/v1/rules/import"),
+    ("POST", "/api/v1/rules/capacity"),
     ("GET", "/api/v1/rules/export"),
     ("POST", "/api/v1/rules/preview"),
     ("GET", "/api/v1/adapt"),
@@ -337,6 +338,47 @@ fn reachability_and_unresolved_names_are_rejected_with_paths() {
     let preview = h.post("/api/v1/rules/preview", &json!({ "rule": unreachable }));
     let error = preview.assert_error(400, "rule_invalid");
     assert_eq!(error["errors"][0]["path"], "rule.min_hits");
+}
+
+#[test]
+fn capacity_is_saved_and_checked_against_existing_rules() {
+    let h = Harness::start("rules-capacity");
+    let mut two = rule("two-stats");
+    two["stats"] = json!([
+        {"stat": "StatMight", "kind": null, "op": "gte", "value": 1},
+        {"stat": "StatGuard", "kind": null, "op": "gte", "value": 1}
+    ]);
+    two["min_hits"] = json!(2);
+    assert_eq!(save_rule(&h, &two).status, 200);
+
+    let revision = rules_revision(&h);
+    let error = h
+        .post(
+            "/api/v1/rules/capacity",
+            &json!({ "affix_capacity": {"TierGrand": 1}, "expected_revision": revision }),
+        )
+        .assert_error(400, "rule_invalid");
+    assert_eq!(error["errors"][0]["path"], "rules[0].min_hits", "{error}");
+    h.post(
+        "/api/v1/rules/capacity",
+        &json!({ "affix_capacity": [], "expected_revision": revision }),
+    )
+    .assert_error(400, "invalid_request");
+
+    let response = h.post(
+        "/api/v1/rules/capacity",
+        &json!({ "affix_capacity": {"TierGrand": 2}, "expected_revision": revision }),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["affix_capacity"], json!({"TierGrand": 2}));
+    let rules = h.get("/api/v1/rules").json();
+    assert_eq!(rules["revision"], body["revision"]);
+    assert_eq!(rules["document"]["affix_capacity"], json!({"TierGrand": 2}));
+    assert_eq!(rules["document"]["rules"][0]["id"], "two-stats");
+
+    let logs = h.get("/api/v1/logs?category=rules").json();
+    assert_eq!(logs["entries"][0]["event"], "capacity_saved", "{logs}");
 }
 
 #[test]

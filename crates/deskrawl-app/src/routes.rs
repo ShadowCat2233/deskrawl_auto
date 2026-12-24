@@ -41,6 +41,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/rules/delete", post(rules_delete))
         .route("/rules/reorder", post(rules_reorder))
         .route("/rules/import", post(rules_import))
+        .route("/rules/capacity", post(rules_capacity))
         .route("/rules/export", get(rules_export))
         .route("/rules/preview", post(rules_preview))
         .route("/adapt", get(adapt_get).post(adapt_post))
@@ -287,6 +288,24 @@ async fn rules_import(State(app): AppState, body: Bytes) -> ApiResult {
         json!({ "imported": imported, "renamed": renamed, "revision": revision }),
     );
     ok(&json!({ "imported": imported, "renamed": renamed, "revision": revision }))
+}
+
+async fn rules_capacity(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let capacity = require_object(&map, "affix_capacity")?;
+    let expected = string(&map, "expected_revision")?;
+    let (revision, saved) = app.update_rules(expected, |current, _| {
+        let next = rules_ops::set_capacity(current, capacity)?;
+        let saved = next.affix_capacity.clone();
+        Ok((next, saved))
+    })?;
+    app.log(
+        "rules",
+        "capacity_saved",
+        "修改词条容量".to_owned(),
+        json!({ "affix_capacity": saved, "revision": revision }),
+    );
+    ok(&json!({ "affix_capacity": saved, "revision": revision }))
 }
 
 async fn rules_export(State(app): AppState) -> ApiResult {
