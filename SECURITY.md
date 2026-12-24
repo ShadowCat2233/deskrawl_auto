@@ -30,3 +30,14 @@ The local HTTP service (see [`docs/api.md`](docs/api.md)) has these boundaries:
 - It listens on `127.0.0.1` only and is never exposed to the local network.
 - A random 32-byte session token is generated on every start and delivered only through the index page HTML. Together with `Host` and `Origin` checks, it defends against cross-site requests and DNS rebinding initiated by **web pages**.
 - The token does **not** defend against other local processes: any program running as the same user can fetch the index page and read the token. Malicious local software is outside this project's threat model.
+
+## 项目公钥 / Project public keys
+
+两把 Ed25519 公钥（标准 base64），私钥由维护者离线保管。适配包公钥已作为默认信任项内置，用户可以用 `deskrawl-adapt trust remove deskrawl-auto-project --yes` 删除。
+
+Two Ed25519 public keys (standard base64); the private keys are kept offline by the maintainer. The adaptation key ships as the default trust entry and can be removed with `deskrawl-adapt trust remove deskrawl-auto-project --yes`.
+
+| 用途 / Purpose | ID | 公钥 / Public key |
+| --- | --- | --- |
+| 适配包签名 / Adaptation packages | `deskrawl-auto-project` | `Nl4UUPZySbRWgmnlytQ2Gl7DwhiXrvgLccrg5klBYmg=` |
+| 发布包签名 / Release bundles | `deskrawl-auto-release` | `0r6NZ9uK6IQGj7HeiMgK9XdNe6LUEUNACBNueBrUkkM=` |

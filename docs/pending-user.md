@@ -6,7 +6,7 @@
 
 | 编号 | 里程碑 | 事项 | 原因 |
 | --- | --- | --- | --- |
-| P-001 | M4 | 离线备份 `C:\Users\Administrator\Desktop\pro\deskrawl_auto-keys\` 中的两把私钥（适配包签名、发布签名），备份后可从该目录删除私钥文件 | D-014、D-017：私钥由维护者保管 |
+| P-001 | M4 | 离线备份 `C:\Users\Administrator\Desktop\pro\deskrawl_auto-keys\` 中的两把私钥 `adapt-project.key`（适配包签名）与 `release.key`（发布签名），备份后可从该目录删除私钥文件；之后签名时需临时放回。公钥见 `SECURITY.md` | D-014、D-017：私钥由维护者保管 |
 | P-002 | M9 | 本人登录 Steam，完成登录、上架、出售的真实验收 | D-018：涉及账号与资金 |
 | P-003 | M6 后 | 创建公开 GitHub 仓库并推送，检查 CI 首次运行结果 | D-019：公开发布由维护者操作 |
 
