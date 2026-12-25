@@ -1,0 +1,27 @@
+[package]
+name = "deskrawl-steam"
+description = "deskrawl_auto Steam 会话功能：会话文件、库存、行情、上架与撤单的 HTTPS 客户端"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+deskrawl-core = { path = "../deskrawl-core" }
+deskrawl-store = { path = "../deskrawl-store" }
+reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

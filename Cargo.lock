@@ -677,6 +677,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskrawl-steam"
+version = "0.1.0"
+dependencies = [
+ "deskrawl-core",
+ "deskrawl-store",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "deskrawl-store"
 version = "0.1.0"
 dependencies = [
