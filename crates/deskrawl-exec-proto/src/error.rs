@@ -29,6 +29,14 @@ pub enum ProtoError {
         /// 参数原始值。
         arg: u32,
     },
+    /// 搬运命令的字段值不合法（数量为 0）。
+    #[error("搬运命令字段 {field} 的值 {value} 不合法")]
+    InvalidMoveValue {
+        /// 字段名。
+        field: &'static str,
+        /// 原始值。
+        value: u32,
+    },
     /// 状态与命令种类的组合不合法（例如空闲时有命令，或非空闲时没有命令）。
     #[error("状态 {state} 与命令种类 {kind} 的组合不合法")]
     InvalidState {

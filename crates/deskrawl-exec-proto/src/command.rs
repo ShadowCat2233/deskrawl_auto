@@ -37,6 +37,41 @@ impl Rarity {
     }
 }
 
+/// 搬运方向（`MoveSlot` 命令的 `arg` 编码，`docs/m11b-spec.md` 第 4.3 节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoveDirection {
+    /// 1：背包格 → 仓库格（`Storage.gku`）。
+    InventoryToStorage = 1,
+    /// 2：仓库格 → 背包格（`Storage.gkv`）。
+    StorageToInventory = 2,
+    /// 3：仓库格 → 仓库格（`Storage.gkm`）。
+    StorageToStorage = 3,
+}
+
+impl MoveDirection {
+    /// 全部方向，按编码升序。
+    pub const ALL: [MoveDirection; 3] = [
+        Self::InventoryToStorage,
+        Self::StorageToInventory,
+        Self::StorageToStorage,
+    ];
+
+    /// 编码值。
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// 从编码值解析；0 与未知值返回 `None`。
+    pub fn from_code(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::InventoryToStorage),
+            2 => Some(Self::StorageToInventory),
+            3 => Some(Self::StorageToStorage),
+            _ => None,
+        }
+    }
+}
+
 /// 命令种类在共享内存中的编码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandKind {
@@ -52,6 +87,8 @@ pub enum CommandKind {
     DepositAll = 5,
     /// 6：卸载，不调用游戏方法。
     Unload = 6,
+    /// 7：单件搬运（按数量，源格与目标格由参数区给出）。
+    MoveSlot = 7,
 }
 
 impl CommandKind {
@@ -69,6 +106,7 @@ impl CommandKind {
             4 => Some(Self::SellAll),
             5 => Some(Self::DepositAll),
             6 => Some(Self::Unload),
+            7 => Some(Self::MoveSlot),
             _ => None,
         }
     }
@@ -95,6 +133,17 @@ pub enum Command {
     DepositAll,
     /// 释放映射、清空缓存。
     Unload,
+    /// 从源格搬运 `count` 件到目标格（不重试；方向决定调用的搬运方法）。
+    MoveSlot {
+        /// 搬运方向。
+        direction: MoveDirection,
+        /// 源格子下标。
+        from: u32,
+        /// 目标格子下标。
+        to: u32,
+        /// 搬运数量（必须大于 0）。
+        count: u32,
+    },
 }
 
 impl Command {
@@ -107,6 +156,7 @@ impl Command {
             Self::SellAll => CommandKind::SellAll,
             Self::DepositAll => CommandKind::DepositAll,
             Self::Unload => CommandKind::Unload,
+            Self::MoveSlot { .. } => CommandKind::MoveSlot,
         }
     }
 
@@ -114,6 +164,7 @@ impl Command {
     pub fn arg(&self) -> u32 {
         match self {
             Self::SalvageAll { rarity } => rarity.value(),
+            Self::MoveSlot { direction, .. } => direction.code(),
             _ => 0,
         }
     }

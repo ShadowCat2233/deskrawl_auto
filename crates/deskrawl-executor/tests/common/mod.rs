@@ -14,9 +14,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use deskrawl_exec_proto::{
-    ActionsFile, ArmPayload, CODE_DIGEST_LEN, ClassRef, Command, ExecutorEntry, MethodSig, Reads,
-    ReceiverRef, Request, Response, SHM_SIZE, SaveBusyRead, ShmBuf, TYPE_INT32, TYPE_VOID,
-    adapter_digest, code_digest_hex, host_begin, host_init,
+    ActionsFile, ArmPayload, CODE_DIGEST_LEN, ClassRef, Command, ExecutorEntry, MethodSig, MoveKey,
+    Reads, ReceiverRef, Request, Response, SHM_SIZE, SaveBusyRead, ShmBuf, TYPE_BOOLEAN,
+    TYPE_INT32, TYPE_VOID, adapter_digest, code_digest_hex, host_begin, host_init,
 };
 use deskrawl_executor::{
     Arg, ClassHandle, ExecutorState, FieldHandle, HandleReport, Il2cppRuntime, InvokeResult,
@@ -44,6 +44,15 @@ pub const DEPOSIT_TOKEN: u32 = 0x0600_0003;
 pub const SALVAGE_RVA: u32 = 0x1000;
 pub const SELL_RVA: u32 = 0x2000;
 pub const DEPOSIT_RVA: u32 = 0x3000;
+pub const MOVE_IN_TOKEN: u32 = 0x0600_0004;
+pub const MOVE_OUT_TOKEN: u32 = 0x0600_0005;
+pub const MOVE_RE_TOKEN: u32 = 0x0600_0006;
+pub const MOVE_IN_RVA: u32 = 0x4000;
+pub const MOVE_OUT_RVA: u32 = 0x4100;
+pub const MOVE_RE_RVA: u32 = 0x4200;
+pub const MOVE_IN_HANDLE: usize = 0x410;
+pub const MOVE_OUT_HANDLE: usize = 0x420;
+pub const MOVE_RE_HANDLE: usize = 0x430;
 pub const TRADER_OBJ: ObjectHandle = ObjectHandle(0xA000);
 pub const VAULT_OBJ: ObjectHandle = ObjectHandle(0xB000);
 pub const PAIR_TYPE: &str = "System.ValueTuple<System.Int32,System.Int32>";
@@ -140,6 +149,65 @@ pub fn arm_payload() -> ArmPayload {
     ArmPayload::from_actions(ADAPTER_ID, ASSEMBLY_SIZE, ASSEMBLY_MTIME, &actions()).unwrap()
 }
 
+/// 带可选 `moves` 的 `actions.json`（三条搬运目标准备在 `Vault` 上）。
+pub fn actions_with_moves() -> ActionsFile {
+    let digest = |rva| code_digest_hex(&fake_code(rva)).unwrap();
+    let move_entry = |key: MoveKey, token: u32, rva: u32, returns: &str| ExecutorEntry {
+        key: key.as_str().to_owned(),
+        class: class_ref("Fixture", "Vault"),
+        method: MethodSig {
+            token,
+            is_static: false,
+            params: vec![
+                TYPE_INT32.to_owned(),
+                TYPE_INT32.to_owned(),
+                TYPE_INT32.to_owned(),
+            ],
+            returns: returns.to_owned(),
+        },
+        rva,
+        code_sha256_16: digest(rva),
+        receiver: Some(ReceiverRef {
+            class: class_ref("Fixture", "Vault"),
+            static_field: "Shared".to_owned(),
+        }),
+        args: vec![],
+    };
+    let mut file = actions();
+    file.moves = Some(vec![
+        move_entry(
+            MoveKey::InventoryToStorage,
+            MOVE_IN_TOKEN,
+            MOVE_IN_RVA,
+            TYPE_BOOLEAN,
+        ),
+        move_entry(
+            MoveKey::StorageToInventory,
+            MOVE_OUT_TOKEN,
+            MOVE_OUT_RVA,
+            TYPE_BOOLEAN,
+        ),
+        move_entry(
+            MoveKey::StorageToStorage,
+            MOVE_RE_TOKEN,
+            MOVE_RE_RVA,
+            TYPE_VOID,
+        ),
+    ]);
+    file.validate().unwrap();
+    file
+}
+
+pub fn arm_payload_with_moves() -> ArmPayload {
+    ArmPayload::from_actions(
+        ADAPTER_ID,
+        ASSEMBLY_SIZE,
+        ASSEMBLY_MTIME,
+        &actions_with_moves(),
+    )
+    .unwrap()
+}
+
 fn method(
     handle: usize,
     token: u32,
@@ -211,8 +279,32 @@ impl FakeRuntime {
             (VAULT_CLASS, DEPOSIT_TOKEN),
             method(0x300, DEPOSIT_TOKEN, false, &[], PAIR_TYPE, DEPOSIT_RVA),
         );
+        for (token, rva, returns, handle) in [
+            (MOVE_IN_TOKEN, MOVE_IN_RVA, TYPE_BOOLEAN, MOVE_IN_HANDLE),
+            (MOVE_OUT_TOKEN, MOVE_OUT_RVA, TYPE_BOOLEAN, MOVE_OUT_HANDLE),
+            (MOVE_RE_TOKEN, MOVE_RE_RVA, TYPE_VOID, MOVE_RE_HANDLE),
+        ] {
+            methods.insert(
+                (VAULT_CLASS, token),
+                method(
+                    handle,
+                    token,
+                    false,
+                    &[TYPE_INT32, TYPE_INT32, TYPE_INT32],
+                    returns,
+                    rva,
+                ),
+            );
+        }
         let mut code = HashMap::new();
-        for rva in [SALVAGE_RVA, SELL_RVA, DEPOSIT_RVA] {
+        for rva in [
+            SALVAGE_RVA,
+            SELL_RVA,
+            DEPOSIT_RVA,
+            MOVE_IN_RVA,
+            MOVE_OUT_RVA,
+            MOVE_RE_RVA,
+        ] {
             code.insert(BASE + rva as usize, fake_code(rva));
         }
         let mut statics = HashMap::new();
@@ -466,6 +558,18 @@ impl World {
     /// 成功启用。
     pub fn arm(&mut self) {
         let (_, r) = self.run(Command::Arm(arm_payload()));
+        assert_eq!(
+            r.outcome,
+            deskrawl_exec_proto::Outcome::Ok,
+            "{:?}",
+            r.exception
+        );
+        assert!(self.state.is_armed());
+    }
+
+    /// 带搬运条目成功启用。
+    pub fn arm_with_moves(&mut self) {
+        let (_, r) = self.run(Command::Arm(arm_payload_with_moves()));
         assert_eq!(
             r.outcome,
             deskrawl_exec_proto::Outcome::Ok,

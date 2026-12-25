@@ -3,13 +3,14 @@
 use sha2::{Digest, Sha256};
 
 use crate::layout::{
-    LEN_RESERVED_96, MAGIC, OFF_ADAPTER_DIGEST, OFF_ARG, OFF_DEADLINE_MS, OFF_DONE_SEQ,
-    OFF_EXPECTED_SIGNATURE, OFF_HOST_PID, OFF_KIND, OFF_MAGIC, OFF_PAYLOAD, OFF_REQUEST_SEQ,
-    OFF_RESERVED_44, OFF_RESERVED_96, OFF_RESPONSE, OFF_STATE, OFF_VERSION, PAYLOAD_CAPACITY,
-    PAYLOAD_MAX_JSON, PROTOCOL_VERSION, RESPONSE_END, SHM_SIZE, ShmBuf, first_nonzero, read_u32,
-    read_u64, write_u32, write_u64, zero,
+    LEN_MOVE_FIELDS, LEN_RESERVED_112, MAGIC, OFF_ADAPTER_DIGEST, OFF_ARG, OFF_DEADLINE_MS,
+    OFF_DONE_SEQ, OFF_EXPECTED_SIGNATURE, OFF_HOST_PID, OFF_KIND, OFF_MAGIC, OFF_MOVE_COUNT,
+    OFF_MOVE_DIR, OFF_MOVE_FROM, OFF_MOVE_TO, OFF_PAYLOAD, OFF_REQUEST_SEQ, OFF_RESERVED_44,
+    OFF_RESERVED_112, OFF_RESPONSE, OFF_STATE, OFF_VERSION, PAYLOAD_CAPACITY, PAYLOAD_MAX_JSON,
+    PROTOCOL_VERSION, RESPONSE_END, SHM_SIZE, ShmBuf, first_nonzero, read_u32, read_u64, write_u32,
+    write_u64, zero,
 };
-use crate::{ArmPayload, Command, CommandKind, ProtoError, Rarity, Response};
+use crate::{ArmPayload, Command, CommandKind, MoveDirection, ProtoError, Rarity, Response};
 
 /// 共享内存中的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,7 +86,22 @@ impl Request {
         buf[OFF_ADAPTER_DIGEST..OFF_ADAPTER_DIGEST + 32].copy_from_slice(&self.adapter_digest);
         write_u64(buf, OFF_EXPECTED_SIGNATURE, self.expected_signature);
         write_u64(buf, OFF_DEADLINE_MS, self.deadline_ms);
-        zero(buf, OFF_RESERVED_96, OFF_RESERVED_96 + LEN_RESERVED_96);
+        // 搬运参数区：仅 MoveSlot 写入，其余命令清 0，保证“解码后再编码”逐字节一致。
+        match &self.command {
+            Command::MoveSlot {
+                direction,
+                from,
+                to,
+                count,
+            } => {
+                write_u32(buf, OFF_MOVE_DIR, direction.code());
+                write_u32(buf, OFF_MOVE_FROM, *from);
+                write_u32(buf, OFF_MOVE_TO, *to);
+                write_u32(buf, OFF_MOVE_COUNT, *count);
+            }
+            _ => zero(buf, OFF_MOVE_DIR, OFF_MOVE_DIR + LEN_MOVE_FIELDS),
+        }
+        zero(buf, OFF_RESERVED_112, OFF_RESERVED_112 + LEN_RESERVED_112);
         zero(buf, OFF_PAYLOAD, SHM_SIZE);
         if let Some(json) = payload {
             // encode 已保证长度不超过 3068，转换为 u32 不会丢位。
@@ -119,6 +135,26 @@ impl Request {
             CommandKind::SalvageAll => Command::SalvageAll {
                 rarity: Rarity::from_value(arg).ok_or(bad_arg)?,
             },
+            // 搬运命令的 arg 是方向编码，不能落入“其余命令 arg 必须为 0”的检查。
+            CommandKind::MoveSlot => {
+                let direction = MoveDirection::from_code(arg).ok_or(bad_arg)?;
+                let from = read_u32(buf, OFF_MOVE_FROM);
+                let to = read_u32(buf, OFF_MOVE_TO);
+                let count = read_u32(buf, OFF_MOVE_COUNT);
+                // 数量 0 没有意义：不做隐式归一化，直接拒绝，避免“请求数量”与“执行数量”不一致。
+                if count == 0 {
+                    return Err(ProtoError::InvalidMoveValue {
+                        field: "count",
+                        value: count,
+                    });
+                }
+                Command::MoveSlot {
+                    direction,
+                    from,
+                    to,
+                    count,
+                }
+            }
             _ if arg != 0 => return Err(bad_arg),
             CommandKind::Arm => {
                 let payload = decode_payload(buf)?;
@@ -133,6 +169,12 @@ impl Request {
             CommandKind::DepositAll => Command::DepositAll,
             CommandKind::Unload => Command::Unload,
         };
+        // 非搬运命令的搬运参数区必须为 0（搬运命令的字段已整体解码）。
+        if kind != CommandKind::MoveSlot
+            && let Some(offset) = first_nonzero(buf, OFF_MOVE_DIR, LEN_MOVE_FIELDS)
+        {
+            return Err(ProtoError::NonZeroReserved { offset });
+        }
         if kind != CommandKind::Arm
             && let Some(offset) = first_nonzero(buf, OFF_PAYLOAD, PAYLOAD_CAPACITY)
         {
@@ -192,7 +234,7 @@ impl Block {
             return Err(ProtoError::UnsupportedVersion(version));
         }
         if let Some(offset) = first_nonzero(buf, OFF_RESERVED_44, 4)
-            .or_else(|| first_nonzero(buf, OFF_RESERVED_96, LEN_RESERVED_96))
+            .or_else(|| first_nonzero(buf, OFF_RESERVED_112, LEN_RESERVED_112))
         {
             return Err(ProtoError::NonZeroReserved { offset });
         }
@@ -229,7 +271,8 @@ impl Block {
         }
         let request = if state == State::Idle {
             // 空闲状态的请求区与载荷区必须全 0，保证解码结果能原样编码回去。
-            if let Some(offset) = first_nonzero(buf, OFF_ARG, OFF_RESERVED_96 - OFF_ARG)
+            // 空闲时请求参数区、搬运参数区、保留区与载荷区都必须为 0。
+            if let Some(offset) = first_nonzero(buf, OFF_ARG, OFF_PAYLOAD - OFF_ARG)
                 .or_else(|| first_nonzero(buf, OFF_PAYLOAD, PAYLOAD_CAPACITY))
             {
                 return Err(ProtoError::IdleNotEmpty { offset });

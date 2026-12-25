@@ -867,6 +867,19 @@ impl Il2cppRuntime for ProcessRuntime {
                     Value::Int32(unsafe { ptr::read_unaligned(p.cast::<i32>()) })
                 }
             }
+            ReturnKind::Bool => {
+                if !is_boxed_valuetype(get_class, is_valuetype, result) {
+                    return InvokeResult::ManagedException("返回值不是值类型，拒绝拆箱".to_owned());
+                }
+                // SAFETY: 返回值是装箱的 System.Boolean（签名与运行时类均已核对），拆箱得到 1 字节布尔值。
+                let p = unsafe { unbox(result) };
+                if p.is_null() {
+                    Value::Void
+                } else {
+                    // SAFETY: p 指向装箱对象中的布尔字节。
+                    Value::Bool(unsafe { ptr::read_unaligned(p.cast::<u8>()) } != 0)
+                }
+            }
             ReturnKind::Int32Pair => {
                 if !is_boxed_valuetype(get_class, is_valuetype, result) {
                     return InvokeResult::ManagedException("返回值不是值类型，拒绝拆箱".to_owned());

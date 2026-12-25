@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | M11b-1 | 仓库页与容量只读（`deskrawl-game`）、格到格搬运计划（`deskrawl-core`） | 已实现（本文第 2、3 节） |
 | M11b-2a | `actions.json` 可选搬运条目（`deskrawl-exec-proto`）与三个搬运入口的结构识别（`deskrawl-game`） | 已实现（本文第 4.1、4.2 节） |
-| M11b-2b | 执行器单件搬运命令（共享内存协议、`deskrawl-executor` 调用与保存忙检查）、模拟与实机单件验收 | 待做（第 4.3 节） |
+| M11b-2b | 执行器单件搬运命令（共享内存协议 v2、`deskrawl-executor` 调用与保存忙检查） | 已实现（第 4.3 节；离线测试通过，实机单件验收随 M11b-3 宿主接入完成） |
 | M11b-3 | 应用层编排（预演 → 确认 → 备份 → 执行 → 读回核验 → 回执）、分区配置、接口与前端 | 待做（第 5 节） |
 
 ## 2. `deskrawl-game`：仓库页与容量只读（M11b-1）
@@ -101,11 +101,13 @@ StoragePage { index: u32, unlocked: bool, used: u32, free: u32 }
 - 三条规则各自候选必须恰好一个，否则 `EntriesError::Move(MoveEntriesError::NotFound / NotUnique / …)`；条目记录类、方法签名、RVA、入口代码摘要与接收对象（`Storage` 的单例字段）。`ExecutorEntries::to_actions_file()` 输出带 `moves` 的 `actions.json`，并按 `validate_moves` 校验。
 - 真实游戏文件复核：`write_probe entries` 在真实 `GameAssembly.dll` 上识别出三条搬运入口，`actions.json` 通过 `validate_moves`。
 
-### 4.3 执行器搬运命令（M11b-2b，待做）
+### 4.3 执行器搬运命令（M11b-2b）
 
-- 共享内存协议升级为版本 2：新增命令种类 `MoveSlot`，参数区（原保留区）携带方向（`inventory_to_storage` / `storage_to_inventory` / `storage_to_storage`）、源格子下标、目标格子下标、数量（均 32 位，数量为 0 视为 1）。
-- 组件在 `Arm` 时按 4.1 核对 `moves` 条目，在游戏主线程调用对应方法（`il2cpp_runtime_invoke`，3 个整数参数）；调用前读存档系统“忙”标志；返回成功但宿主读回不一致时宿主中止后续步骤并按既有流程处理。
-- 先实现模拟后端与离线测试，再按 D-016 在单人角色上从单件、单页、单类别开始实机验收，并核对 `docs/m11b-spike.md` 第 4 节的开放问题（`count` 语义、`fts` 合并规则、`gks` 的界面刷新）。
+- 共享内存协议版本升级为 2（`HOOK_MESSAGE_NAME` 随之为 `deskrawl_auto.executor.v2`，新旧组件不响应对方消息）。新增命令种类 `MoveSlot`（编码 7）：`arg` 为方向编码（1 背包 → 仓库、2 仓库 → 背包、3 仓库 → 仓库），原保留区划出搬运参数区依次存放源格子下标、目标格子下标与数量（均为 32 位）；数量为 0 在解码时拒绝（`InvalidMoveValue`），方向编码不在 1–3 时拒绝（`InvalidArg`）；非搬运命令的搬运参数区必须为 0（否则 `NonZeroReserved`）。
+- `Arm` 载荷的可选 `moves` 由组件逐条核对（列/非静态/参数个数与类型/返回类型/RVA 与代码摘要/接收对象单例字段），错误为 `ArmCheckError::Move(MoveCheckError)`（文本带搬运逻辑名）；`actions.json` 不含 `moves` 时启用仍成功，只让搬运命令返回 `NotArmed`；`Probe` 也重新核对搬运条目，失败即清除启用状态。
+- `MoveSlot` 执行（`deskrawl-executor` 的 `move_slot`）：沿用批量的前置检查（截止时间、线程一致与 VM 线程、适配包摘要一致、保存忙标志、游戏状态、备份前后背包摘要（`expected_signature`）；接收对象每次重读、不缓存）。按方向选择搬运条目与返回形状：背包 ↔ 仓库为装箱 `Boolean`（新增 `ReturnKind::Bool` / `Value::Bool`，拆箱检查值类型后读 1 字节），仓库内搬运为 `Void`。调用参数为 3 个 `Int32`（源、目标、数量）；结果映射：`Boolean true → Ok`、`false → NoOp`（游戏拒绝搬运）；`Void → Ok`（是否生效由宿主读回仓库核对）；托管异常 → `Failed(ManagedException)` 并附异常文本；返回值形状不符 → `Unknown`。
+- 离线测试：`deskrawl-exec-proto` 编解码测试覆盖协议版本、布局、搬运参数往返、数量 0 与方向非法、非搬运命令参数区非零；`deskrawl-executor` 新增 `tests/move_slot.rs`（7 项：未启用/缺少 `moves`、三个方向的调用参数与返回形状、`Boolean false → NoOp`、保存忙/摘要不符/游戏状态拒绝且不调用、托管异常、参数越界、`Arm` 核对失败与 `Probe` 重新核对）。
+- 实机单件验收（真实游戏 `Arm` 携带生成的 `moves`、调用 `gku`/`gkv`/`gkm` 并读回核验）随 M11b-3 的宿主接入一起完成。
 
 ## 5. `deskrawl-app` 与前端（M11b-3，待做）
 
@@ -114,4 +116,5 @@ StoragePage { index: u32, unlocked: bool, used: u32, free: u32 }
 - `PUT /api/v1/storage/zones`：更新分区配置（校验、日志）。
 - `POST /api/v1/storage/transfer/preview`：按方向与选择生成计划（不写游戏）；`POST /api/v1/storage/transfer/execute`：预演 → 确认 → 完整备份存档目录 → 逐件执行（每次调用前后只读核对）→ 落 `TransferReceipt` 回执（`<数据目录>\receipts\`）与日志。目标页满导致剩余时在回执中如实列出并提示“暂停等待”；执行中任一步读回不一致立即停止。
 - 在线角色遵循 `writes.allow_online`；首次使用只允许单件搬运；搬运前要求存档系统不忙且角色处于城镇。
+- 宿主经执行器客户端投递 `MoveSlot`（`ExecuteCommand` 映射：方向 + 源 + 目标 + 数量），每次投递前后各读一次只读快照核对源/目标格子的变化，与计划一致才继续下一步。
 - 前端新增“仓库”页：页卡片（解锁、占用/空闲）、分区下拉、背包/仓库选择与预演对比（合并、占位、剩余）、确认与回执列表；模拟后端测试覆盖分区、满页剩余、锁定跳过与读回失败中止。

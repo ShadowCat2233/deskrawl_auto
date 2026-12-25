@@ -7,9 +7,9 @@ mod common;
 use common::{HOST_PID, all_commands, arm_payload, put_u32, put_u64, request, requested};
 use deskrawl_exec_proto::layout::*;
 use deskrawl_exec_proto::{
-    ActionsError, Block, Command, ComponentVersion, FailureReason, Outcome, ProtoError, Rarity,
-    RefusedReason, Request, Response, SHM_SIZE, State, adapter_digest, component_claim,
-    component_respond, host_init,
+    ActionsError, Block, Command, ComponentVersion, FailureReason, MoveDirection, Outcome,
+    ProtoError, Rarity, RefusedReason, Request, Response, SHM_SIZE, State, adapter_digest,
+    component_claim, component_respond, host_init,
 };
 
 fn done_with(response: &Response) -> Box<ShmBuf> {
@@ -56,7 +56,11 @@ fn layout_offsets_match_spec_table() {
         (OFF_ADAPTER_DIGEST, 48),
         (OFF_EXPECTED_SIGNATURE, 80),
         (OFF_DEADLINE_MS, 88),
-        (OFF_RESERVED_96, 96),
+        (OFF_MOVE_DIR, 96),
+        (OFF_MOVE_FROM, 100),
+        (OFF_MOVE_TO, 104),
+        (OFF_MOVE_COUNT, 108),
+        (OFF_RESERVED_112, 112),
         (OFF_OUTCOME, 256),
         (OFF_REASON, 260),
         (OFF_RETURNED_A, 264),
@@ -77,13 +81,14 @@ fn layout_offsets_match_spec_table() {
         assert_eq!(actual, expected);
     }
     assert_eq!(SHM_SIZE, 4096);
-    assert_eq!(LEN_RESERVED_96, 160);
+    assert_eq!(LEN_RESERVED_112, 144);
+    assert_eq!(LEN_MOVE_FIELDS, 16);
     assert_eq!(LEN_RESERVED_568, 456);
     assert_eq!(PAYLOAD_CAPACITY, 3072);
     assert_eq!(PAYLOAD_MAX_JSON, 3068);
     assert_eq!(EXCEPTION_MAX_UNITS, 128);
     assert_eq!(&MAGIC, b"DKEXEC01");
-    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(PROTOCOL_VERSION, 2);
 }
 
 #[test]
@@ -243,15 +248,26 @@ fn bad_magic_is_rejected() {
 #[test]
 fn unsupported_version_is_rejected() {
     let mut buf = requested(Command::Probe);
-    put_u32(&mut buf, OFF_VERSION, 2);
-    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(2)));
+    put_u32(&mut buf, OFF_VERSION, 1);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(1)));
+    put_u32(&mut buf, OFF_VERSION, 3);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(3)));
 }
 
 #[test]
 fn every_reserved_byte_must_be_zero() {
     let header = (OFF_RESERVED_44..OFF_RESERVED_44 + 4)
-        .chain(OFF_RESERVED_96..OFF_RESERVED_96 + LEN_RESERVED_96);
+        .chain(OFF_RESERVED_112..OFF_RESERVED_112 + LEN_RESERVED_112);
     for off in header {
+        let mut buf = requested(Command::Probe);
+        buf[off] = 1;
+        assert_eq!(
+            Block::decode(&buf),
+            Err(ProtoError::NonZeroReserved { offset: off })
+        );
+    }
+    // 非搬运命令的搬运参数区也必须为 0（逐字段报告第一个非零字节）。
+    for off in OFF_MOVE_DIR..OFF_MOVE_DIR + LEN_MOVE_FIELDS {
         let mut buf = requested(Command::Probe);
         buf[off] = 1;
         assert_eq!(
@@ -271,7 +287,7 @@ fn every_reserved_byte_must_be_zero() {
 
 #[test]
 fn unknown_kind_is_rejected() {
-    for kind in [7u32, 255, u32::MAX] {
+    for kind in [8u32, 255, u32::MAX] {
         let mut buf = requested(Command::Probe);
         put_u32(&mut buf, OFF_KIND, kind);
         assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownKind(kind)));
@@ -301,6 +317,68 @@ fn invalid_arg_is_rejected() {
             Err(ProtoError::InvalidArg { kind, arg: 1 })
         );
     }
+    // 搬运命令的方向编码只接受 1–3。
+    for arg in [0u32, 4, u32::MAX] {
+        let mut buf = requested(Command::MoveSlot {
+            direction: MoveDirection::InventoryToStorage,
+            from: 1,
+            to: 2,
+            count: 3,
+        });
+        put_u32(&mut buf, OFF_ARG, arg);
+        assert_eq!(
+            Block::decode(&buf),
+            Err(ProtoError::InvalidArg { kind: 7, arg })
+        );
+    }
+}
+
+#[test]
+fn move_slot_fields_round_trip_and_zero_count_is_rejected() {
+    for direction in MoveDirection::ALL {
+        let command = Command::MoveSlot {
+            direction,
+            from: 0x1234_5678,
+            to: 0x9ABC_DEF0,
+            count: 0x00FF_00FF,
+        };
+        let buf = requested(command.clone());
+        assert_eq!(
+            u32::from_le_bytes(buf[OFF_KIND..OFF_KIND + 4].try_into().unwrap()),
+            7
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[OFF_ARG..OFF_ARG + 4].try_into().unwrap()),
+            direction.code()
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[OFF_MOVE_FROM..OFF_MOVE_FROM + 4].try_into().unwrap()),
+            0x1234_5678
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[OFF_MOVE_TO..OFF_MOVE_TO + 4].try_into().unwrap()),
+            0x9ABC_DEF0
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[OFF_MOVE_COUNT..OFF_MOVE_COUNT + 4].try_into().unwrap()),
+            0x00FF_00FF
+        );
+        let block = Block::decode(&buf).unwrap();
+        assert_eq!(block.request.unwrap().command, command);
+    }
+    let buf = requested(Command::MoveSlot {
+        direction: MoveDirection::StorageToInventory,
+        from: 1,
+        to: 2,
+        count: 0,
+    });
+    assert_eq!(
+        Block::decode(&buf),
+        Err(ProtoError::InvalidMoveValue {
+            field: "count",
+            value: 0
+        })
+    );
 }
 
 #[test]

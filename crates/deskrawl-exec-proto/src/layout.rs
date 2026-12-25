@@ -10,8 +10,8 @@ pub const SHM_SIZE: usize = 4096;
 /// 魔数，位于偏移 0。
 pub const MAGIC: [u8; 8] = *b"DKEXEC01";
 
-/// 协议版本。
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 协议版本（2：搬运命令参数）。
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 偏移 0，长 8：魔数 [`MAGIC`]。
 pub const OFF_MAGIC: usize = 0;
@@ -37,10 +37,20 @@ pub const OFF_ADAPTER_DIGEST: usize = 48;
 pub const OFF_EXPECTED_SIGNATURE: usize = 80;
 /// 偏移 88，长 8：截止时间（毫秒，单调时钟，宿主写，仅供组件拒绝过期请求）。
 pub const OFF_DEADLINE_MS: usize = 88;
-/// 偏移 96，长 160：保留，必须为 0。
-pub const OFF_RESERVED_96: usize = 96;
-/// 保留区 `OFF_RESERVED_96` 的长度。
-pub const LEN_RESERVED_96: usize = 160;
+/// 偏移 96，长 4：搬运方向（[`crate::MoveDirection`] 的编码；仅 `MoveSlot` 使用，其余为 0）。
+pub const OFF_MOVE_DIR: usize = 96;
+/// 偏移 100，长 4：搬运源格子下标（仅 `MoveSlot`）。
+pub const OFF_MOVE_FROM: usize = 100;
+/// 偏移 104，长 4：搬运目标格子下标（仅 `MoveSlot`）。
+pub const OFF_MOVE_TO: usize = 104;
+/// 偏移 108，长 4：搬运数量（仅 `MoveSlot`，必须大于 0）。
+pub const OFF_MOVE_COUNT: usize = 108;
+/// 偏移 112，长 144：保留，必须为 0。
+pub const OFF_RESERVED_112: usize = 112;
+/// 保留区 `OFF_RESERVED_112` 的长度。
+pub const LEN_RESERVED_112: usize = 144;
+/// 搬运参数区长度（方向、源、目标、数量）。
+pub const LEN_MOVE_FIELDS: usize = 16;
 
 /// 偏移 256：响应区起点。
 pub const OFF_RESPONSE: usize = 256;
@@ -108,8 +118,13 @@ const _: () = {
     assert!(OFF_ADAPTER_DIGEST == OFF_RESERVED_44 + 4);
     assert!(OFF_EXPECTED_SIGNATURE == OFF_ADAPTER_DIGEST + 32);
     assert!(OFF_DEADLINE_MS == OFF_EXPECTED_SIGNATURE + 8);
-    assert!(OFF_RESERVED_96 == OFF_DEADLINE_MS + 8);
-    assert!(OFF_RESPONSE == OFF_RESERVED_96 + LEN_RESERVED_96);
+    assert!(OFF_MOVE_DIR == OFF_DEADLINE_MS + 8);
+    assert!(OFF_MOVE_FROM == OFF_MOVE_DIR + 4);
+    assert!(OFF_MOVE_TO == OFF_MOVE_FROM + 4);
+    assert!(OFF_MOVE_COUNT == OFF_MOVE_TO + 4);
+    assert!(OFF_MOVE_COUNT + 4 == OFF_MOVE_DIR + LEN_MOVE_FIELDS);
+    assert!(OFF_RESERVED_112 == OFF_MOVE_COUNT + 4);
+    assert!(OFF_RESPONSE == OFF_RESERVED_112 + LEN_RESERVED_112);
     assert!(OFF_OUTCOME == OFF_RESPONSE);
     assert!(OFF_REASON == OFF_OUTCOME + 4);
     assert!(OFF_RETURNED_A == OFF_REASON + 4);

@@ -4,11 +4,12 @@ use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use deskrawl_exec_proto::{
-    ActionKey, Block, Claimed, Command, ComponentVersion, FailureReason, Outcome, ProtoError,
-    RefusedReason, Response, ShmBuf, State, component_claim, component_respond,
+    ActionKey, Block, Claimed, Command, ComponentVersion, FailureReason, MoveDirection, MoveKey,
+    Outcome, ProtoError, RefusedReason, Response, ShmBuf, State, component_claim,
+    component_respond,
 };
 
-use crate::arm::{ArmCheckError, check_entries, check_payload, check_reads};
+use crate::arm::{ArmCheckError, check_entries, check_move_entries, check_payload, check_reads};
 use crate::runtime::{Arg, Il2cppRuntime, InvokeResult, Platform, ReturnKind, Value};
 use crate::state::{ExecutorState, ThreadRecord};
 
@@ -296,6 +297,20 @@ fn execute(
             ),
             // 卸载不调用游戏方法；状态由调用方在写响应前清除，映射在返回后释放。
             Command::Unload => Outcome::Ok,
+            Command::MoveSlot {
+                direction,
+                from,
+                to,
+                count,
+            } => move_slot(
+                *direction,
+                (*from, *to, *count),
+                claimed,
+                rt,
+                state,
+                threads,
+                &mut response,
+            ),
         }
     };
     response.outcome = outcome;
@@ -324,12 +339,21 @@ fn probe(
         Some(m) if m.size != armed.assembly.0 => Err(ArmCheckError::AssemblySize),
         Some(m) if m.mtime_unix != armed.assembly.1 => Err(ArmCheckError::AssemblyMtime),
         Some(m) => check_entries(&armed.entries, m.base, rt)
-            .and_then(|resolved| check_reads(&reads, rt).map(|busy| (resolved, busy))),
+            .and_then(|resolved| check_reads(&reads, rt).map(|busy| (resolved, busy)))
+            .and_then(|(resolved, busy)| {
+                let moves = if armed.move_entries.is_empty() {
+                    Vec::new()
+                } else {
+                    check_move_entries(&armed.move_entries, m.base, rt)?
+                };
+                Ok((resolved, moves, busy))
+            }),
     };
     match recheck {
-        Ok((resolved, save_busy)) => {
+        Ok((resolved, moves, save_busy)) => {
             if let Some(a) = state.armed.as_mut() {
                 a.resolved = resolved;
+                a.resolved_moves = moves;
                 a.save_busy = save_busy;
             }
             Outcome::Ok
@@ -440,6 +464,85 @@ fn bulk(
                 _ => Outcome::Ok,
             },
             // 方法已被调用但返回值形状不符：不能断定发生了什么，交给宿主读回核对。
+            _ => Outcome::Unknown,
+        },
+    }
+}
+
+/// 单件搬运（`docs/m11b-spec.md` 第 4.3 节）：与批量相同的前置检查与只读摘要，
+/// 调用 `actions.json` 的搬运条目一次，不重试。
+#[allow(clippy::too_many_arguments)]
+fn move_slot(
+    direction: MoveDirection,
+    slots: (u32, u32, u32),
+    claimed: &Claimed,
+    rt: &mut dyn Il2cppRuntime,
+    state: &mut ExecutorState,
+    threads: ThreadCheck,
+    response: &mut Response,
+) -> Outcome {
+    let (from, to, count) = slots;
+    let (key, ret) = match direction {
+        MoveDirection::InventoryToStorage => (MoveKey::InventoryToStorage, ReturnKind::Bool),
+        MoveDirection::StorageToInventory => (MoveKey::StorageToInventory, ReturnKind::Bool),
+        MoveDirection::StorageToStorage => (MoveKey::StorageToStorage, ReturnKind::Void),
+    };
+    let request = &claimed.request;
+    let Some((entry, save_busy)) = state
+        .armed
+        .as_ref()
+        .filter(|a| a.adapter_digest == request.adapter_digest)
+        .and_then(|a| a.get_move(key).map(|e| (e.clone(), a.save_busy.clone())))
+    else {
+        return Outcome::Refused(RefusedReason::NotArmed);
+    };
+    if !threads.ok {
+        return Outcome::Refused(RefusedReason::ThreadMismatch);
+    }
+    // 搬运方法内部虽也检查忙标志，但读不到时不能确认不忙，组件先在主线程拒绝。
+    if rt.save_system_busy(&save_busy) != Some(false) {
+        return Outcome::Refused(RefusedReason::SaveBusy);
+    }
+    if rt.game_state_allows() == Some(false) {
+        return Outcome::Refused(RefusedReason::SaveBusy);
+    }
+    let receiver = match &entry.receiver {
+        None => None,
+        Some(r) => match rt.static_field_object(r.class, &r.field) {
+            Some(read) if read.self_typed => match read.object {
+                Some(obj) if obj.alive => Some(obj.handle),
+                _ => return Outcome::Refused(RefusedReason::ReceiverMissing),
+            },
+            _ => return Outcome::Refused(RefusedReason::ReceiverMissing),
+        },
+    };
+    let before = if request.expected_signature == 0 {
+        rt.inventory_digest().unwrap_or(0)
+    } else {
+        match rt.inventory_digest() {
+            Some(sig) if sig == request.expected_signature => sig,
+            _ => return Outcome::Refused(RefusedReason::SignatureMismatch),
+        }
+    };
+    response.before_signature = before;
+    let args = match (i32::try_from(from), i32::try_from(to), i32::try_from(count)) {
+        (Ok(f), Ok(t), Ok(c)) => vec![Arg::Int32(f), Arg::Int32(t), Arg::Int32(c)],
+        _ => return Outcome::Refused(RefusedReason::UnknownCommand),
+    };
+    let result = rt.invoke(&entry.method, receiver, &args, ret);
+    let after = rt.inventory_digest();
+    response.after_signature = after.unwrap_or(0);
+    match result {
+        InvokeResult::ManagedException(text) => {
+            response.exception = Some(text);
+            Outcome::Failed(FailureReason::ManagedException)
+        }
+        InvokeResult::Ok(value) => match (ret, value) {
+            // 背包 ↔ 仓库搬运：返回假表示游戏拒绝（未搬运），不能当作成功。
+            (ReturnKind::Bool, Value::Bool(true)) => Outcome::Ok,
+            (ReturnKind::Bool, Value::Bool(false)) => Outcome::NoOp,
+            // 仓库内搬运无返回值，调用正常返回即视为已执行；是否生效由宿主读回仓库核对。
+            (ReturnKind::Void, Value::Void) => Outcome::Ok,
             _ => Outcome::Unknown,
         },
     }

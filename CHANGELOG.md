@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M11b-2b（执行器单件搬运命令）**：
+  - `deskrawl-exec-proto`：协议版本 2；新增 `MoveSlot` 命令（方向编码 1–3 与源格/目标格/数量参数，数量 0 与非法方向拒绝，非搬运命令的参数区必须为 0）；导出 `MoveDirection` 与搬运参数区布局常量；编解码测试补齐。
+  - `deskrawl-executor`：`Arm` 逐条核对可选 `moves`（`MoveCheckError` / `ArmCheckError::Move`），`Probe` 重新核对；新增 `ReturnKind::Bool` / `Value::Bool`（`sys` 拆箱 1 字节布尔）；`MoveSlot` 处理沿用保存忙、游戏状态、线程与摘要检查，按方向调用 `gku`/`gkv`/`gkm` 并映射结果（`Boolean` true→Ok、false→NoOp，`Void`→Ok，托管异常→Failed）；钩子消息名升至 `deskrawl_auto.executor.v2`；新增 `tests/move_slot.rs`（7 项）。
+  - 真实游戏 `write_probe entries` 识别出的 `actions.json`（含 `moves`）通过协议校验；实机单件搬运验收随 M11b-3 宿主接入完成。
 - **M11b-2a（搬运条目模型与识别）**：
   - `deskrawl-exec-proto`：`actions.json`（`schema` 仍为 1）新增可选 `moves` 数组（`MoveKey`：`move_inventory_to_storage` / `move_storage_to_inventory` / `move_storage_to_storage`，前两个返回 `System.Boolean`、仓库内搬运返回 `System.Void`），`validate_moves` 校验条目（3 个 `System.Int32` 参数、实例方法、接收对象必填），`ActionsFile::move_entry` 查询，`ArmPayload` 原样携带可选 `moves`；旧文件不含 `moves` 仍合法；6 项集成测试。
   - `deskrawl-game`：执行器条目生成新增三条搬运入口的结构识别（`Storage` 上三参数实例方法且调用 `InventorySlot.fts` 与仓库变化通知；按通知是否转调同类方法区分仓库内搬运，按是否调用页解锁判定区分背包↔仓库方向），输出到 `actions.json` 的 `moves`；真实游戏文件复核 `write_probe entries` 识别出三条入口。

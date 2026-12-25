@@ -6,8 +6,8 @@ use deskrawl_exec_proto::layout::{
     OFF_DONE_SEQ, OFF_HOST_PID, OFF_MAGIC, OFF_REQUEST_SEQ, OFF_STATE, OFF_VERSION,
 };
 use deskrawl_exec_proto::{
-    ActionsFile, ArmPayload, Block, Command, MAGIC, PROTOCOL_VERSION, Rarity, Request, SHM_SIZE,
-    ShmBuf, adapter_digest, host_begin, host_init,
+    ActionsFile, ArmPayload, Block, Command, MAGIC, MoveDirection, PROTOCOL_VERSION, Rarity,
+    Request, SHM_SIZE, ShmBuf, adapter_digest, host_begin, host_init,
 };
 
 pub const ADAPTER_ID: &str = "fixture-0.0.1-b1";
@@ -91,6 +91,12 @@ pub fn all_commands() -> Vec<Command> {
     let mut out = vec![Command::Arm(arm_payload()), Command::Probe];
     out.extend(Rarity::ALL.map(|rarity| Command::SalvageAll { rarity }));
     out.extend([Command::SellAll, Command::DepositAll, Command::Unload]);
+    out.extend(MoveDirection::ALL.map(|direction| Command::MoveSlot {
+        direction,
+        from: 3,
+        to: 12,
+        count: 5,
+    }));
     out
 }
 

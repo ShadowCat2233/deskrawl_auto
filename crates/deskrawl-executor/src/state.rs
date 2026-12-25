@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deskrawl_exec_proto::ActionKey;
+use deskrawl_exec_proto::{ActionKey, MoveKey};
 
 use crate::runtime::{ClassHandle, MethodInfo, SaveBusyRule};
 
@@ -28,6 +28,17 @@ pub struct ResolvedEntry {
     pub args: Vec<u32>,
 }
 
+/// `Arm` 时核对通过的一个搬运条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMove {
+    /// 逻辑名。
+    pub key: MoveKey,
+    /// 解析出的方法。
+    pub method: MethodInfo,
+    /// 接收对象（搬运方法都是实例方法，必有）。
+    pub receiver: Option<ResolvedReceiver>,
+}
+
 /// 已启用的三个条目，以及启用时的适配包标识摘要与原始条目（供 `Probe` 重新核对）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArmedSet {
@@ -39,6 +50,10 @@ pub struct ArmedSet {
     pub entries: Vec<deskrawl_exec_proto::ExecutorEntry>,
     /// 核对通过的三个条目，顺序与 `entries` 无关，按逻辑名查找。
     pub resolved: Vec<ResolvedEntry>,
+    /// 原始搬运条目（`actions.json` 未提供 `moves` 时为空）。
+    pub move_entries: Vec<deskrawl_exec_proto::ExecutorEntry>,
+    /// 核对通过的搬运条目（可为空）。
+    pub resolved_moves: Vec<ResolvedMove>,
     /// 原始读取规则，`Probe` 用它重新核对。
     pub reads: deskrawl_exec_proto::Reads,
     /// 核对通过的存档系统“忙”标志读取规则。
@@ -49,6 +64,11 @@ impl ArmedSet {
     /// 按逻辑名取已核对的条目。
     pub fn get(&self, key: ActionKey) -> Option<&ResolvedEntry> {
         self.resolved.iter().find(|e| e.key == key)
+    }
+
+    /// 按搬运逻辑名取已核对的条目；未提供 `moves` 或未启用时为 `None`。
+    pub fn get_move(&self, key: MoveKey) -> Option<&ResolvedMove> {
+        self.resolved_moves.iter().find(|e| e.key == key)
     }
 }
 

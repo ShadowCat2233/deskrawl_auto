@@ -74,6 +74,8 @@ pub enum ReturnKind {
     Int32,
     /// 装箱的 `ValueTuple<Int32, Int32>`（存入格数、未放入格数）。
     Int32Pair,
+    /// 装箱的 `Boolean`（搬运是否成功）。
+    Bool,
 }
 
 /// 调用返回的值。
@@ -85,6 +87,8 @@ pub enum Value {
     Int32(i32),
     /// 两个整数。
     Int32Pair(i32, i32),
+    /// 布尔值。
+    Bool(bool),
 }
 
 /// 一次调用的结果。原生错误无法捕获，不在此列。

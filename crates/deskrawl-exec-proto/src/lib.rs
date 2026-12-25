@@ -54,10 +54,13 @@ pub use block::{
     Block, Claimed, Request, State, adapter_digest, component_claim, component_respond, host_begin,
     host_begin_at, host_cancel, host_init,
 };
-pub use command::{Command, CommandKind, Rarity};
+pub use command::{Command, CommandKind, MoveDirection, Rarity};
 pub use digest::{CODE_DIGEST_HEX_LEN, CODE_DIGEST_LEN, code_digest_hex};
 pub use error::{ActionsError, ProtoError};
-pub use layout::{MAGIC, PROTOCOL_VERSION, SHM_SIZE, ShmBuf};
+pub use layout::{
+    LEN_MOVE_FIELDS, LEN_RESERVED_112, MAGIC, OFF_MOVE_COUNT, OFF_MOVE_DIR, OFF_MOVE_FROM,
+    OFF_MOVE_TO, OFF_RESERVED_112, PROTOCOL_VERSION, SHM_SIZE, ShmBuf,
+};
 pub use response::{
     ComponentVersion, FailureReason, Outcome, RefusedReason, Response, truncate_utf16,
 };

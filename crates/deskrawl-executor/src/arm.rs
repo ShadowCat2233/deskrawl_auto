@@ -6,11 +6,100 @@
 use std::fmt;
 
 use deskrawl_exec_proto::{
-    ActionKey, ArmPayload, CODE_DIGEST_LEN, ExecutorEntry, Reads, code_digest_hex,
+    ActionKey, ArmPayload, CODE_DIGEST_LEN, ExecutorEntry, MoveKey, Reads, code_digest_hex,
 };
 
 use crate::runtime::{Il2cppRuntime, Platform, SaveBusyRule};
-use crate::state::{ArmedSet, ResolvedEntry, ResolvedReceiver};
+use crate::state::{ArmedSet, ResolvedEntry, ResolvedMove, ResolvedReceiver};
+
+/// 搬运条目（`actions.json` 的可选 `moves`）核对失败的具体检查项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveCheckError {
+    /// 搬运条目的逻辑名未知（载荷已校验过，正常不会出现）。
+    UnknownKey,
+    /// 声明类型找不到。
+    ClassNotFound(MoveKey),
+    /// 类上没有该 token 的方法。
+    MethodNotFound(MoveKey),
+    /// 运行时报告的 token 与请求的不同。
+    TokenMismatch(MoveKey),
+    /// 静态/实例属性不符。
+    StaticMismatch(MoveKey),
+    /// 参数个数不符。
+    ParamCount(MoveKey),
+    /// 参数类型名不符。
+    ParamTypes(MoveKey),
+    /// 返回类型名不符。
+    ReturnType(MoveKey),
+    /// 基址加 RVA 溢出。
+    AddressOverflow(MoveKey),
+    /// 方法代码地址不等于基址加 RVA。
+    CodeAddress(MoveKey),
+    /// 入口代码读取失败。
+    CodeUnreadable(MoveKey),
+    /// 入口代码摘要不符。
+    CodeDigest(MoveKey),
+    /// 接收对象的类找不到。
+    ReceiverClassNotFound(MoveKey),
+    /// 接收对象的静态字段不存在。
+    ReceiverFieldMissing(MoveKey),
+    /// 接收对象的静态字段类型不是声明类型自身。
+    ReceiverFieldType(MoveKey),
+}
+
+impl MoveCheckError {
+    /// 出错的条目逻辑名。
+    pub fn key(self) -> Option<MoveKey> {
+        match self {
+            Self::UnknownKey => None,
+            Self::ClassNotFound(k)
+            | Self::MethodNotFound(k)
+            | Self::TokenMismatch(k)
+            | Self::StaticMismatch(k)
+            | Self::ParamCount(k)
+            | Self::ParamTypes(k)
+            | Self::ReturnType(k)
+            | Self::AddressOverflow(k)
+            | Self::CodeAddress(k)
+            | Self::CodeUnreadable(k)
+            | Self::CodeDigest(k)
+            | Self::ReceiverClassNotFound(k)
+            | Self::ReceiverFieldMissing(k)
+            | Self::ReceiverFieldType(k) => Some(k),
+        }
+    }
+
+    fn check(self) -> &'static str {
+        match self {
+            Self::UnknownKey => "搬运条目逻辑名未知",
+            Self::ClassNotFound(_) => "声明类型找不到",
+            Self::MethodNotFound(_) => "按 token 找不到方法",
+            Self::TokenMismatch(_) => "方法 token 不符",
+            Self::StaticMismatch(_) => "静态性不符",
+            Self::ParamCount(_) => "参数个数不符",
+            Self::ParamTypes(_) => "参数类型不符",
+            Self::ReturnType(_) => "返回类型不符",
+            Self::AddressOverflow(_) => "基址加 RVA 溢出",
+            Self::CodeAddress(_) => "代码地址与 RVA 不符",
+            Self::CodeUnreadable(_) => "入口代码不可读",
+            Self::CodeDigest(_) => "入口代码摘要不符",
+            Self::ReceiverClassNotFound(_) => "接收对象类型找不到",
+            Self::ReceiverFieldMissing(_) => "接收对象静态字段不存在",
+            Self::ReceiverFieldType(_) => "接收对象静态字段类型不是声明类型自身",
+        }
+    }
+}
+
+impl fmt::Display for MoveCheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.key() {
+            Some(k) => write!(f, "{}：{}", k.as_str(), self.check()),
+            None => f.write_str(self.check()),
+        }
+    }
+}
+
+impl std::error::Error for MoveCheckError {}
 
 /// 核对失败的具体检查项；带逻辑名的变体指出是哪个条目。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +152,14 @@ pub enum ArmCheckError {
     SaveBusyFlagMissing,
     /// 单例非空，但“忙”标志读不出合法的布尔值。
     SaveBusyUnreadable,
+    /// 搬运条目核对失败。
+    Move(MoveCheckError),
+}
+
+impl From<MoveCheckError> for ArmCheckError {
+    fn from(value: MoveCheckError) -> Self {
+        Self::Move(value)
+    }
 }
 
 impl ArmCheckError {
@@ -78,7 +175,8 @@ impl ArmCheckError {
             | Self::SaveBusyFieldMissing
             | Self::SaveBusyFieldType
             | Self::SaveBusyFlagMissing
-            | Self::SaveBusyUnreadable => None,
+            | Self::SaveBusyUnreadable
+            | Self::Move(_) => None,
             Self::ClassNotFound(k)
             | Self::MethodNotFound(k)
             | Self::TokenMismatch(k)
@@ -122,15 +220,19 @@ impl ArmCheckError {
             Self::SaveBusyFieldType => "保存忙读取：单例静态字段类型不是声明类型自身",
             Self::SaveBusyFlagMissing => "保存忙读取：偏移处没有布尔实例字段",
             Self::SaveBusyUnreadable => "保存忙读取：单例非空但忙标志不可读",
+            Self::Move(_) => "搬运条目核对失败",
         }
     }
 }
 
 impl fmt::Display for ArmCheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.key() {
-            Some(k) => write!(f, "{}：{}", k.as_str(), self.check()),
-            None => f.write_str(self.check()),
+        match self {
+            Self::Move(e) => e.fmt(f),
+            _ => match self.key() {
+                Some(k) => write!(f, "{}：{}", k.as_str(), self.check()),
+                None => f.write_str(self.check()),
+            },
         }
     }
 }
@@ -155,6 +257,11 @@ pub fn check_payload(
         return Err(ArmCheckError::AssemblyMtime);
     }
     let resolved = check_entries(&payload.entries, module.base, rt)?;
+    // 搬运条目是可选的：提供时必须三条都通过核对，缺失时只禁用搬运命令。
+    let (move_entries, resolved_moves) = match &payload.moves {
+        Some(moves) => (moves.clone(), check_move_entries(moves, module.base, rt)?),
+        None => (Vec::new(), Vec::new()),
+    };
     // 分解与存入自己不检查“忙”标志（D-023/D-024），没有读取规则就不能启用。
     let reads = payload.reads.clone().ok_or(ArmCheckError::ReadsMissing)?;
     let save_busy = check_reads(&reads, rt)?;
@@ -163,6 +270,8 @@ pub fn check_payload(
         assembly: (payload.assembly_size, payload.assembly_mtime_unix),
         entries: payload.entries.clone(),
         resolved,
+        move_entries,
+        resolved_moves,
         reads,
         save_busy,
     })
@@ -178,6 +287,86 @@ pub fn check_entries(
         .iter()
         .map(|entry| check_entry(entry, base, rt))
         .collect()
+}
+
+/// 逐条核对搬运条目；`Probe` 也用它确认已启用的搬运方法仍可解析且未变化。
+pub fn check_move_entries(
+    entries: &[ExecutorEntry],
+    base: usize,
+    rt: &mut dyn Il2cppRuntime,
+) -> Result<Vec<ResolvedMove>, MoveCheckError> {
+    entries
+        .iter()
+        .map(|entry| check_move_entry(entry, base, rt))
+        .collect()
+}
+
+fn check_move_entry(
+    entry: &ExecutorEntry,
+    base: usize,
+    rt: &mut dyn Il2cppRuntime,
+) -> Result<ResolvedMove, MoveCheckError> {
+    let key = entry.move_action().ok_or(MoveCheckError::UnknownKey)?;
+    let class = rt
+        .resolve_class(
+            &entry.class.image,
+            &entry.class.namespace,
+            &entry.class.name,
+        )
+        .ok_or(MoveCheckError::ClassNotFound(key))?;
+    let method = rt
+        .find_method_by_token(class, entry.method.token)
+        .ok_or(MoveCheckError::MethodNotFound(key))?;
+    if method.token != entry.method.token {
+        return Err(MoveCheckError::TokenMismatch(key));
+    }
+    if method.is_static != entry.method.is_static {
+        return Err(MoveCheckError::StaticMismatch(key));
+    }
+    let expected_count = entry.method.params.len();
+    if method.param_count as usize != expected_count || method.param_types.len() != expected_count {
+        return Err(MoveCheckError::ParamCount(key));
+    }
+    if method.param_types != entry.method.params {
+        return Err(MoveCheckError::ParamTypes(key));
+    }
+    if method.return_type != entry.method.returns {
+        return Err(MoveCheckError::ReturnType(key));
+    }
+    let expected_address = base
+        .checked_add(entry.rva as usize)
+        .ok_or(MoveCheckError::AddressOverflow(key))?;
+    if method.code_address != expected_address {
+        return Err(MoveCheckError::CodeAddress(key));
+    }
+    let code = rt
+        .read_code_bytes(expected_address, CODE_DIGEST_LEN)
+        .ok_or(MoveCheckError::CodeUnreadable(key))?;
+    let digest = code_digest_hex(&code).ok_or(MoveCheckError::CodeUnreadable(key))?;
+    if digest != entry.code_sha256_16 {
+        return Err(MoveCheckError::CodeDigest(key));
+    }
+    let r = entry
+        .receiver
+        .as_ref()
+        .ok_or(MoveCheckError::ReceiverFieldMissing(key))?;
+    let rclass = rt
+        .resolve_class(&r.class.image, &r.class.namespace, &r.class.name)
+        .ok_or(MoveCheckError::ReceiverClassNotFound(key))?;
+    let read = rt
+        .static_field_object(rclass, &r.static_field)
+        .ok_or(MoveCheckError::ReceiverFieldMissing(key))?;
+    if !read.self_typed {
+        return Err(MoveCheckError::ReceiverFieldType(key));
+    }
+    Ok(ResolvedMove {
+        key,
+        method,
+        receiver: Some(ResolvedReceiver {
+            class: rclass,
+            field: r.static_field.clone(),
+        }),
+    })
 }
 
 /// 核对存档系统“忙”标志的读取规则：类存在、单例静态字段存在且类型为自身、偏移处是该类自身
