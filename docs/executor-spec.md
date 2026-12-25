@@ -145,7 +145,7 @@ M8c-2 与 M8c-3 可并行，M8c-4 与 M8c-5 可并行。本文第 3 节为 M8c-1
 - `Il2cppRuntime` trait（生产实现在 `sys.rs`，测试用假实现）：
   - `resolve_class(image, namespace, name) -> Option<ClassHandle>`；
   - `find_method_by_token(class, token) -> Option<MethodInfo>`，`MethodInfo` 含参数个数、参数类型全名、返回类型全名、是否静态、代码地址；
-  - `read_code_digest(address) -> [u8; 16]`（对入口代码计算 SHA-256 前 16 字节，算法与规格 `executor-spike.md` 第 4.3 节一致：取入口处固定 64 字节参与摘要，具体长度作为常量并在测试中固定，同一常量供 M8c-3 生成时使用，放在 `deskrawl-exec-proto` 中导出，若 M8c-1 未提供则在本轮于 proto 中新增 `CODE_DIGEST_LEN` 常量并补测试）；
+  - `read_code_bytes(address, len) -> Option<Vec<u8>>`（读取入口处 `CODE_DIGEST_LEN` 字节，由 `deskrawl_exec_proto::code_digest_hex` 计算摘要；该函数与常量已在 proto 中提供，生成器与组件共用，不得另写算法；`write_probe entries` 原来的 `.pdata` 范围算法作废）；
   - `static_field_object(class, field) -> Option<ObjectHandle>`（读单例，并核对原生对象存活标志由游戏方法 `UnityEngine.Object` 的原生指针字段表示，通过运行时抽象返回 `alive: bool`）；
   - `invoke(method, receiver: Option<ObjectHandle>, args: &[Arg]) -> InvokeResult { Ok(Value) | ManagedException(String) }`；
   - `is_vm_thread() -> bool`、`save_system_busy() -> Option<bool>`、`game_state_allows() -> Option<bool>`（游戏状态为游玩中、城镇、不在一局中，具体字段由 `Arm` 条目之外的固定只读规则读取；本轮若无法从 IL2CPP 导出可靠取得，则 `game_state_allows` 返回 `None` 并让宿主在外部只读检查，组件侧对 `None` 视为“不额外拒绝”，在文档中说明）。
@@ -179,7 +179,7 @@ cargo run -p deskrawl-executor --example hook_probe -- --pid <游戏进程编号
 
 ## 5. M8c-3：生成 `actions.json`
 
-- `deskrawl-game`：把 `crates/deskrawl-game/examples/write_probe.rs` 中 `entries` 子命令的识别规则移入库，新增模块 `executor_entries`，对外 `pub fn discover_executor_entries(game: &GameFiles) -> Result<ExecutorEntries, EntriesError>`；`ExecutorEntries` 能转换为 `deskrawl_exec_proto::ActionsFile`。识别规则保持原样：每条规则的候选必须恰好一个，否则返回带规则名的 `EntriesError::NotUnique/NotFound`，不生成。代码摘要用 `deskrawl-exec-proto` 的 `CODE_DIGEST_LEN` 与同一算法（若 M8c-2 尚未提供该常量，本轮在 proto 中新增并补测试，并与 M8c-2 的负责人协调：谁先提交谁新增，另一方复用；提交前先 `git pull` 不适用，直接读工作区即可）。`write_probe entries` 改为调用库函数，保持输出不变。
+- `deskrawl-game`：把 `crates/deskrawl-game/examples/write_probe.rs` 中 `entries` 子命令的识别规则移入库，新增模块 `executor_entries`，对外 `pub fn discover_executor_entries(game: &GameFiles) -> Result<ExecutorEntries, EntriesError>`；`ExecutorEntries` 能转换为 `deskrawl_exec_proto::ActionsFile`。识别规则保持原样：每条规则的候选必须恰好一个，否则返回带规则名的 `EntriesError::NotUnique/NotFound`，不生成。代码摘要从磁盘上的 `GameAssembly.dll` 读取方法入口处 `CODE_DIGEST_LEN` 字节，用 `deskrawl_exec_proto::code_digest_hex` 计算（不用 `.pdata`）。`write_probe entries` 改为调用库函数，保持输出不变。
 - `deskrawl-adapt`：`generate` 额外输出 `data/actions.json`（规格 `gap-spec.md` 第 8 节与本文 3.5），识别失败时不输出该文件并在 `generate` 的人类可读输出里说明原因，退出码仍为 0（只读与锁定功能不受影响）；`pack/verify/inspect/diff` 把 `actions.json` 当作可选数据文件，按 `gap-spec.md` 的哈希清单规则处理；`verify` 对存在的 `actions.json` 调用 `ActionsFile::validate`。
 - 测试：识别规则用虚构的反汇编片段与虚构元数据（沿用 `deskrawl-game` 现有测试夹具的方式）；候选 0 个、2 个、签名不符各自报错；`actions.json` 往返；`generate` 在没有游戏文件时的行为不变。至少 20 个新测试。
 - 实机（只读）：在本机游戏上运行 `deskrawl-adapt generate --game <游戏目录> --out <临时目录>`，确认生成了通过 `validate` 的 `actions.json`；临时目录结束后用单条 `Remove-Item -LiteralPath` 删除；报告中不得贴出 token、RVA 或摘要的值。
