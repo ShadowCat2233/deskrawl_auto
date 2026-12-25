@@ -665,6 +665,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskrawl-managed"
+version = "0.1.0"
+dependencies = [
+ "deskrawl-core",
+ "deskrawl-game",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "deskrawl-store"
 version = "0.1.0"
 dependencies = [

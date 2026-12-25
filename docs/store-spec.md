@@ -163,3 +163,27 @@ JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶�
   - 按 3.2 原子写，但跳过第 3 步的备份；
   - 其余规则不变：schema 必须为当前版本，版本过新的文件拒绝覆盖，内容相同返回 `Unchanged`。
 - 文档损坏或版本过新时，读取规则同 3.1；应用层以默认值运行，不覆盖文件。
+
+字段（缺省字段取默认值；`settings` 拒绝未知字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `schema` | 整数 | 固定为 1 |
+| `settings.action` | `salvage` \| `sell` \| `deposit` | 请用户执行的批量操作；默认 `deposit`（唯一不消耗物品的操作） |
+| `settings.salvage_rarity` | 字符串或 `null` | 分解的品质常量名；`action` 为 `salvage` 时必填 |
+| `settings.await_timeout_minutes` | 1–60 | 等待用户的超时，默认 10 |
+| `settings.max_cycles` | 0–10000 | 完成多少轮后停止；0 不限（默认） |
+| `settings.time_budget_minutes` | 0–10080 | 运行多少分钟后停止；0 不限（默认） |
+| `state.status` | 字符串 | `idle`、`checking`、`observing`、`planning`、`executing`、`awaiting_user`、`verifying`、`paused`、`rolling_back`、`stopped` |
+| `state.reason` | 字符串或 `null` | 暂停或停止的原因 |
+| `state.stop` | 字符串或 `null` | 停止的结果：`cycle_limit`、`time_budget`、`user_stopped`、`rolled_back`、`rollback_incomplete`、`critical`、`failed` |
+| `state.step` | 整数或 `null` | `executing` 中的步骤序号 |
+| `state.cycles`、`state.rounds` | 整数 | 本次运行完成的轮数；累计开始的轮数（轮次序号） |
+| `state.run_started_at`、`state.run_started_ms`、`state.game_build` | | 本次运行的开始时间（文本与 Unix 毫秒）与游戏版本 |
+| `state.round` | 对象或 `null` | 进行中的一轮，与轮次回执的 `round` 相同（`api.md`） |
+| `state.last_plan` | 对象或 `null` | 最近一次计划 |
+| `state.baseline` | 字符串或 `null` | 上一轮结束时的背包摘要（不可逆的散列，只用于比较） |
+| `state.waiting`、`state.waiting_since_ms` | | 正在等待的短暂条件 |
+| `state.updated_at` | 字符串 | 最近一次改变的时间 |
+
+程序启动时，`state.status` 为运行中或 `paused` 的一律恢复为 `paused`（原因写明“程序重启”），其余恢复为 `idle`；不会自动继续。文档不含 uid 原文与内存地址。
