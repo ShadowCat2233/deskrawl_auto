@@ -1206,6 +1206,59 @@ details.card > summary {
   color: var(--warn);
 }
 
+/* ---- Steam ---- */
+
+.status-pill[data-status="ok"] {
+  color: var(--ok);
+}
+
+.status-pill[data-status="warn"] {
+  color: var(--warn);
+}
+
+.steam-items {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0;
+  max-height: 26rem;
+  overflow: auto;
+}
+
+.steam-items li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0.6rem;
+  align-items: center;
+  padding: 0.3rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.steam-items li[data-selected="true"] {
+  background: var(--accent-soft);
+}
+
+.steam-item {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  min-width: 0;
+}
+
+.steam-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.price-input {
+  width: 7rem;
+}
+
+.receipt-items li[data-outcome="listed"],
+.receipt-items li[data-outcome="awaiting_mobile_confirmation"] {
+  color: var(--ok);
+}
+
 @media (max-width: 1100px) {
   .inventory-layout,
   .rules-layout,

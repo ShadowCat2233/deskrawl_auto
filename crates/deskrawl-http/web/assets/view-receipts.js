@@ -23,7 +23,7 @@ export function createReceipts(ctx, root) {
       button("刷新", () => load(false), { iconName: "refresh" }),
       el("p", {
         class: "muted small",
-        text: "每次锁定或解锁都会生成回执，保存在数据目录 logs\\receipts 中，不会自动删除。回执只含 uid 摘要，不含内存地址。",
+        text: "每次锁定或解锁、Steam 上架或撤单都会生成回执，保存在数据目录 logs\\receipts 中，不会自动删除。回执只含 uid 摘要、assetid 与价格，不含内存地址或 Steam 会话。",
       }),
     ),
     el("div", { class: "inventory-layout" }, listHost, detail),

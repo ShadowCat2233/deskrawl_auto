@@ -19,6 +19,7 @@ import {
   verdictText,
   writeItem,
 } from "./logic.js";
+import { steamFocusFor } from "./steam.js";
 import { previewThenApply } from "./writes.js";
 
 const CONTAINER_TEXT = { inventory: "背包", storage: "仓库" };
@@ -432,6 +433,7 @@ export function createInventory(ctx, root) {
       );
     }
     const tier = rarity?.name !== undefined && tiers.has(rarity.name) ? tiers.get(rarity.name) : "x";
+    const steamFocus = steamFocusFor(slot, slotName(slot));
     replace(
       detail,
       el("h2", { class: "detail-title", data: { tier }, text: slotName(slot) }),
@@ -443,6 +445,13 @@ export function createInventory(ctx, root) {
       ),
       list,
       writeHost,
+      steamFocus
+        ? el(
+            "div",
+            { class: "button-row" },
+            button("在 Steam 中查看行情", () => ctx.openSteam(steamFocus), { kind: "ghost" }),
+          )
+        : null,
       item.issues?.length ? el("p", { class: "banner banner-warn", text: `读取问题：${item.issues.join("；")}` }) : null,
       el("h3", { text: `词条（${instance?.affixes?.length ?? 0}）` }),
       instance ? affixes : el("p", { class: "muted", text: item.instance_state === "missing" ? "装备数据暂未读到，稍后刷新快照。" : "不是装备。" }),

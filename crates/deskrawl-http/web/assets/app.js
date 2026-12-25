@@ -10,8 +10,9 @@ import { createLogs } from "./view-logs.js";
 import { createReceipts } from "./view-receipts.js";
 import { createSettings } from "./view-settings.js";
 import { createManaged } from "./view-managed.js";
+import { createSteam } from "./view-steam.js";
 
-const TABS = ["inventory", "rules", "managed", "adapt", "receipts", "logs", "settings"];
+const TABS = ["inventory", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
@@ -21,6 +22,9 @@ const store = {
   rules: null,
   settings: null,
   update: null,
+  steam: null,
+  steamFocus: null,
+  operation: null,
   events: "connecting",
 };
 
@@ -105,6 +109,12 @@ const ctx = {
     } catch (err) {
       reportError(err, "读取更新状态失败：");
     }
+  },
+  // 背包详情的“在 Steam 中查看行情”：切换到 Steam 页并按该物品筛选。
+  openSteam(focus) {
+    store.steamFocus = focus;
+    selectTab("steam");
+    notify("steam-focus");
   },
   connected() {
     return store.state?.game?.status === "connected";
@@ -289,6 +299,7 @@ function handleEvent(name, data) {
       }
     }
   } else if (name === "operation") {
+    store.operation = data;
     // 写操作的结果由发起处的对话框与回执页展示。
     if (data.kind !== "write") {
       if (data.status === "failed") {
@@ -298,11 +309,14 @@ function handleEvent(name, data) {
       }
     }
     notify("operation");
-    if (data.kind === "write" && data.status !== "running") {
+    if ((data.kind === "write" || data.kind?.startsWith("steam_")) && data.status !== "running") {
       notify("receipts");
     }
   } else if (name === "receipt") {
     notify("receipts");
+  } else if (name === "steam") {
+    store.steam = data;
+    notify("steam");
   } else if (name === "managed") {
     notify("managed");
   } else if (name === "update") {
@@ -330,6 +344,7 @@ async function start() {
   views.inventory = createInventory(ctx, document.getElementById("panel-inventory"));
   views.rules = createRules(ctx, document.getElementById("panel-rules"));
   views.managed = createManaged(ctx, document.getElementById("panel-managed"));
+  views.steam = createSteam(ctx, document.getElementById("panel-steam"));
   views.adapt = createAdapt(ctx, document.getElementById("panel-adapt"));
   views.receipts = createReceipts(ctx, document.getElementById("panel-receipts"));
   views.logs = createLogs(ctx, document.getElementById("panel-logs"));

@@ -530,8 +530,11 @@ const ITEM_OUTCOME_TEXT = {
   failed: "失败",
   rolled_back: "读回不一致，已恢复原值",
   skipped: "已跳过",
+  pending: "等待执行",
+  listed: "已上架",
+  awaiting_mobile_confirmation: "已提交，等待手机确认",
 };
-const BATCH_OUTCOME_TEXT = { ok: "成功", refused: "有项未执行", failed: "失败", cancelled: "已取消" };
+const BATCH_OUTCOME_TEXT = { ok: "成功", refused: "有项未执行", failed: "失败", cancelled: "已取消", running: "进行中" };
 const PERSISTENCE_TEXT = {
   not_applicable: "无需保存",
   pending: "等待游戏保存",
@@ -566,8 +569,23 @@ export function lockPlan(slots) {
   return (slots ?? []).filter((s) => s.planned && s.action === "lock" && s.outcome === "match");
 }
 
-// 回执标题，例如“应用锁定 1 项 · 成功”。
+// 以最小货币单位表示的金额显示为两位小数，例如 115 → "1.15"。
+export function formatMinor(amount) {
+  const n = typeof amount === "number" ? amount : NaN;
+  if (!Number.isSafeInteger(n) || n < 0) {
+    return "—";
+  }
+  return `${Math.floor(n / 100)}.${String(n % 100).padStart(2, "0")}`;
+}
+
+const STEAM_ACTION_TEXT = { sell: "Steam 上架出售", cancel_listing: "Steam 撤销挂单" };
+
+// 回执标题，例如“应用锁定 1 项 · 成功”“Steam 上架出售 1 项 · 成功”。
 export function receiptTitle(receipt) {
+  if (receipt?.source === "steam") {
+    const action = STEAM_ACTION_TEXT[receipt.action] ?? `Steam ${receipt.action ?? ""}`;
+    return `${action} ${receipt.items?.length ?? 0} 项 · ${batchOutcomeText(receipt.outcome)}`;
+  }
   const action = receipt?.action === "unlock" ? "解锁" : "锁定";
   const mode = WRITE_MODE_TEXT[receipt?.mode] ?? receipt?.mode ?? "";
   const count = receipt?.items?.length ?? 0;
@@ -576,6 +594,15 @@ export function receiptTitle(receipt) {
 
 // 回执中一项的说明，例如“背包第 1 格 阿尔法之刃：已完成”。
 export function receiptItemText(item) {
+  if (item.action?.kind === "sell") {
+    const a = item.action;
+    const text = `assetid ${a.assetid} · 买家支付 ${formatMinor(a.buyer_price)}（实得 ${formatMinor(a.seller_price)}）：${itemOutcomeText(item.outcome)}`;
+    return item.error ? `${text}（${item.error}）` : text;
+  }
+  if (item.action?.kind === "cancel_listing") {
+    const text = `挂单 ${item.action.listing_id}：${itemOutcomeText(item.outcome)}`;
+    return item.error ? `${text}（${item.error}）` : text;
+  }
   const where = `${item.action.container === "storage" ? "仓库" : "背包"}第 ${item.action.index + 1} 格`;
   const name = item.subject?.name || item.subject?.asset || "";
   const text = `${where}${name ? ` ${name}` : ""}：${itemOutcomeText(item.outcome)}`;
