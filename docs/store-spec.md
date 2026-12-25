@@ -1,4 +1,4 @@
-# 存储规范（deskrawl-store，M2；M7 增加第 9–10 节）
+# 存储规范（deskrawl-store，M2；M7 增加第 9–10 节，M8 增加第 11 节，M9c 增加第 12 节）
 
 负责本机数据的位置、读写、备份、恢复、迁移与操作日志。其他 crate 不得直接写数据目录。
 
@@ -27,7 +27,10 @@
   logs/                 操作日志 JSONL
   logs/receipts/        写入回执（M7，第 10 节）与托管摘要回执（M8）
   runtime/              可再生的运行时文件（快照缓存等），丢失无害
+  runtime/steam-webview/  Steam 登录窗口的 WebView2 数据（M9c，第 12 节），按需创建
 ```
+
+`config/` 中另有加密文档 `steam-session.bin`（M9c，第 12 节）。
 
 ## 2. 单写者锁
 
@@ -107,12 +110,12 @@ JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶�
 | `fields` | JSON 对象，可为空 |
 
 - 追加写：以追加模式打开，每条记录一次 `write_all`（含末尾 `\n`），同进程内串行。
-- 脱敏：写入前递归检查 `fields`，键名（不区分大小写）包含 `token`、`cookie`、`password`、`secret`、`session`、`credential`、`authorization` 的值替换为字符串 `"***"`。
+- 脱敏：写入前递归检查 `fields`，键名（不区分大小写）包含 `token`、`cookie`、`password`、`secret`、`session`、`credential`、`authorization`，以及（M9c）`steamloginsecure`、`sessionid`、`steamid`、`steam_id` 的值替换为字符串 `"***"`。
 - 查询：`query(LogQuery { category?, text?, before?, limit })`，按时间新到旧返回；`limit` 1–500；`text` 对 `message` 做不区分大小写的子串匹配；`before` 为 `ts` 上界（不含）。损坏的行跳过并计入返回结果的 `skipped_lines`，不报错。
 
 ## 7. 错误类型
 
-`StoreError`（thiserror）至少包含：`InvalidDataDir`、`AlreadyLocked`、`Io { path, source }`、`Corrupt { kind, reason, backups }`、`TooNew { kind, found, supported }`、`WriteRefused { kind }`、`Migration { kind, from, reason }`、`InvalidBackupId`、`Serialize`；M7 增加 `GameSaveBackup { reason }`、`InvalidReceiptId`、`InvalidReceiptQuery { reason }`、`CorruptReceipt { id, reason }`。错误信息为简体中文，包含相关文档名但不泄露文件内容。
+`StoreError`（thiserror）至少包含：`InvalidDataDir`、`AlreadyLocked`、`Io { path, source }`、`Corrupt { kind, reason, backups }`、`TooNew { kind, found, supported }`、`WriteRefused { kind }`、`Migration { kind, from, reason }`、`InvalidBackupId`、`Serialize`；M7 增加 `GameSaveBackup { reason }`、`InvalidReceiptId`、`InvalidReceiptQuery { reason }`、`CorruptReceipt { id, reason }`；M9c 增加 `Secret { kind, reason }`。错误信息为简体中文，包含相关文档名但不泄露文件内容。
 
 ## 8. 验收测试（至少）
 
@@ -127,6 +130,7 @@ JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶�
 - 游戏存档备份（M7，临时目录中的合成文件）：清单字段与每个文件的 SHA-256 正确；成功后只剩改名后的目录；复制中途失败（源文件被独占打开）、来源为空、不存在、相对路径或没有文件时都报错且不留下任何目录。
 - 回执（M7）：ID 格式与按时间排序；写入、覆盖、读取；列表新到旧、`before` 分页、`limit` 边界；损坏文件在列表中带原因、单独读取报错；非法 ID 与非对象内容被拒绝。
 - 托管（M8）：摘要回执与写入回执分开列出，ID 校验；`save_managed_as` 不产生备份、schema 不符与版本过新时拒绝。
+- 加密文档（M9c）：真实 DPAPI 往返（测试数据）；文件中不出现明文；附加熵不符或内容被改动时解密失败；无法解密时报 `Secret` 且错误信息不含文件内容、文件不变；不产生备份与临时文件残留；删除与 `steam-webview` 清理。
 
 ## 9. 游戏存档备份（M7）
 
@@ -187,3 +191,18 @@ JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶�
 | `state.updated_at` | 字符串 | 最近一次改变的时间 |
 
 程序启动时，`state.status` 为运行中或 `paused` 的一律恢复为 `paused`（原因写明“程序重启”），其余恢复为 `idle`；不会自动继续。文档不含 uid 原文与内存地址。
+
+## 12. 加密文档（M9c）
+
+`steam-spec.md` 第 2 节要求新增二进制、不备份的 `SteamSession` 文档。它与第 3 节的文档差别很大（不是文本、不做 schema 迁移、不备份、读取需要解密），因此没有加进 `DocumentKind`，而是单独的枚举 `SecretDocument`：
+
+| 枚举 | 文件 | 附加熵 |
+| --- | --- | --- |
+| `SteamSession` | `config/steam-session.bin` | `deskrawl_auto/steam-session/v1` |
+
+- `save_secret(kind, bytes)`：用 `CryptProtectData`（当前 Windows 用户、`CRYPTPROTECT_UI_FORBIDDEN`、上表附加熵）加密，再按 3.2 第 4–6 步原子写入。**不备份**（敏感数据不应产生多份副本），也不比较内容。
+- `load_secret(kind)`：文件不存在返回 `None`；用 `CryptUnprotectData` 解密，失败（文件损坏、附加熵不符、不属于当前 Windows 用户）返回 `StoreError::Secret { kind, reason }`，不改动文件。明文放在 `Zeroizing<Vec<u8>>` 中，丢弃时清零；系统返回的明文缓冲区释放前也会清零。
+- `delete_secret(kind)`：删除该文件，返回原先是否存在。这是对用户明确指令（退出登录）的单文件删除。
+- 明文格式由调用方决定（`SteamSession` 为 `deskrawl-steam` 定义的 JSON，`schema` 为 1），本 crate 不解释。
+- `clear_steam_webview()`：删除整个 `runtime/steam-webview/`（Steam 登录窗口独立的 WebView2 用户数据目录，属于可再生的运行时数据），返回目录原先是否存在。
+- DPAPI 调用只在 `sys.rs` 中，每个 `unsafe` 块都有 SAFETY 注释。

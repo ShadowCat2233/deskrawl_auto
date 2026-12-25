@@ -10,6 +10,7 @@ use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATI
 
 use crate::document::DocumentKind;
 use crate::error::{StoreError, io_error};
+use crate::secret::SecretDocument;
 use crate::sys;
 
 /// 指定数据目录的环境变量名。
@@ -25,6 +26,7 @@ const LOGS_DIR: &str = "logs";
 const RUNTIME_DIR: &str = "runtime";
 const GAME_SAVES_DIR: &str = "game-saves";
 const RECEIPTS_DIR: &str = "receipts";
+const STEAM_WEBVIEW_DIR: &str = "steam-webview";
 
 /// 数据目录路径的来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +131,11 @@ impl DataDir {
         self.root.join(RUNTIME_DIR)
     }
 
+    /// Steam 登录窗口独立的 WebView2 用户数据目录 `runtime\steam-webview`。
+    pub fn steam_webview_dir(&self) -> PathBuf {
+        self.runtime_dir().join(STEAM_WEBVIEW_DIR)
+    }
+
     /// 单写者锁文件路径。
     pub fn lock_path(&self) -> PathBuf {
         self.root.join(LOCK_FILE)
@@ -166,6 +173,10 @@ impl DataDir {
 
     pub(crate) fn config_dir(&self) -> PathBuf {
         self.root.join(CONFIG_DIR)
+    }
+
+    pub(crate) fn secret_path(&self, kind: SecretDocument) -> PathBuf {
+        self.config_dir().join(kind.file_name())
     }
 
     pub(crate) fn document_path(&self, kind: DocumentKind) -> PathBuf {

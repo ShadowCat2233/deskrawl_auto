@@ -9,11 +9,16 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Cryptography::{
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use zeroize::{Zeroize, Zeroizing};
 
 /// 当前用户的 `FOLDERID_LocalAppData` 路径；失败时返回 HRESULT。
 pub(crate) fn local_app_data() -> Result<PathBuf, i32> {
@@ -66,6 +71,97 @@ pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// 用 `CryptProtectData` 加密：只有当前 Windows 用户能解密，`entropy` 为附加熵。
+pub(crate) fn protect(plain: &[u8], entropy: &[u8]) -> io::Result<Vec<u8>> {
+    let input = blob(plain)?;
+    let extra = blob(entropy)?;
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    // SAFETY: input 与 extra 指向调用期间有效、长度正确的只读缓冲区（API 不写入）；
+    // 描述、保留参数与提示结构均允许为空；output 为本函数内的有效变量，成功时由系统
+    // 以 LocalAlloc 分配，下面复制后用 LocalFree 释放。
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            ptr::null(),
+            &extra,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 调用成功，output.pbData 指向 output.cbData 字节的系统缓冲区；复制后立即释放，
+    // 之后不再使用该指针。
+    let bytes = unsafe { take_blob(&output, false) };
+    Ok(bytes.to_vec())
+}
+
+/// 用 `CryptUnprotectData` 解密 [`protect`] 的结果；熵不符、他人加密或数据损坏时失败。
+pub(crate) fn unprotect(cipher: &[u8], entropy: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    let input = blob(cipher)?;
+    let extra = blob(entropy)?;
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    // SAFETY: 同 protect；描述输出参数传空表示不需要；output 成功时由系统分配，
+    // 在 take_blob 中复制、清零并释放。
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            ptr::null_mut(),
+            &extra,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 调用成功，output 描述系统分配的明文缓冲区；复制后清零并释放，之后不再使用。
+    Ok(unsafe { take_blob(&output, true) })
+}
+
+fn blob(bytes: &[u8]) -> io::Result<CRYPT_INTEGER_BLOB> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "数据过大"))?;
+    Ok(CRYPT_INTEGER_BLOB {
+        cbData: len,
+        // API 只读取输入缓冲区，结构体字段类型要求可变指针。
+        pbData: bytes.as_ptr().cast_mut(),
+    })
+}
+
+/// 复制系统分配的输出缓冲区并用 `LocalFree` 释放；`wipe` 为真时释放前先清零。
+///
+/// # Safety
+///
+/// `out.pbData` 必须为空，或指向由 `LocalAlloc` 分配的 `out.cbData` 字节，且之后不再使用。
+unsafe fn take_blob(out: &CRYPT_INTEGER_BLOB, wipe: bool) -> Zeroizing<Vec<u8>> {
+    if out.pbData.is_null() {
+        return Zeroizing::new(Vec::new());
+    }
+    let len = out.cbData as usize;
+    // SAFETY: 由调用方保证 pbData 指向 len 字节的可写缓冲区，且只在本函数内借用。
+    let data = unsafe { slice::from_raw_parts_mut(out.pbData, len) };
+    let copy = Zeroizing::new(data.to_vec());
+    if wipe {
+        data.zeroize();
+    }
+    // SAFETY: 缓冲区由系统以 LocalAlloc 分配，文档要求调用方用 LocalFree 释放；上面的切片
+    // 已不再使用。
+    unsafe { LocalFree(out.pbData.cast()) };
+    copy
+}
+
 fn to_wide(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
@@ -82,5 +178,20 @@ mod tests {
         let path = local_app_data().unwrap();
         assert!(path.is_absolute());
         assert!(path.is_dir());
+    }
+
+    #[test]
+    fn dpapi_round_trip_requires_same_entropy() {
+        let plain = b"test-only plaintext";
+        let cipher = protect(plain, b"entropy-a").unwrap();
+        assert!(!cipher.is_empty());
+        assert!(!cipher.windows(plain.len()).any(|w| w == plain));
+        assert_eq!(unprotect(&cipher, b"entropy-a").unwrap().as_slice(), plain);
+        assert!(unprotect(&cipher, b"entropy-b").is_err());
+        let mut broken = cipher.clone();
+        let last = broken.len() - 1;
+        broken[last] ^= 0xff;
+        assert!(unprotect(&broken, b"entropy-a").is_err());
+        assert!(unprotect(b"not dpapi", b"entropy-a").is_err());
     }
 }

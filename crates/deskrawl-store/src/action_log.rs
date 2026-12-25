@@ -20,7 +20,7 @@ pub const MAX_QUERY_LIMIT: usize = 500;
 /// 脱敏后替换敏感字段值的字符串。
 pub const REDACTED: &str = "***";
 
-const SENSITIVE_KEYS: [&str; 7] = [
+const SENSITIVE_KEYS: [&str; 11] = [
     "token",
     "cookie",
     "password",
@@ -28,6 +28,10 @@ const SENSITIVE_KEYS: [&str; 7] = [
     "session",
     "credential",
     "authorization",
+    "steamloginsecure",
+    "sessionid",
+    "steamid",
+    "steam_id",
 ];
 
 const FILE_PREFIX: &str = "actions-";
@@ -390,6 +394,33 @@ mod tests {
                 "SessionId": "***",
                 "client_secret": "***",
                 "credentials": "***",
+            })
+        );
+    }
+
+    #[test]
+    fn steam_cookie_names_and_ids_are_redacted() {
+        let mut fields = json!({
+            "steamLoginSecure": "x",
+            "sessionid": "y",
+            "SteamID": "z",
+            "steam_id": "w",
+            "steam_id_masked": "w",
+            "app_id": 1,
+        });
+        let Value::Object(map) = &mut fields else {
+            unreachable!()
+        };
+        redact_map(map);
+        assert_eq!(
+            fields,
+            json!({
+                "steamLoginSecure": "***",
+                "sessionid": "***",
+                "SteamID": "***",
+                "steam_id": "***",
+                "steam_id_masked": "***",
+                "app_id": 1,
             })
         );
     }

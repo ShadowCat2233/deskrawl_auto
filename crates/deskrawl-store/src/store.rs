@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use zeroize::Zeroizing;
 
 use crate::atomic::write_atomic;
 use crate::backup::{self, BackupInfo, BackupUsage};
@@ -14,11 +15,13 @@ use crate::error::{StoreError, io_error};
 use crate::game_saves::{self, GameSaveBackup};
 use crate::migration::MigrationTable;
 use crate::receipts::{self, ReceiptFile};
+use crate::secret::{self, SecretDocument};
 use crate::time::{Clock, SystemClock};
 
 // 同一进程内对同一文档的保存与恢复必须串行；放在进程级而非实例级，多个 Store 实例同样互斥。
 static DOCUMENT_LOCKS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
 static RECEIPT_LOCK: Mutex<()> = Mutex::new(());
+static SECRET_LOCK: Mutex<()> = Mutex::new(());
 
 /// 打开 [`Store`] 的可选参数。
 pub struct StoreOptions {
@@ -361,6 +364,32 @@ impl Store {
         before: Option<&str>,
     ) -> Result<Vec<ReceiptFile>, StoreError> {
         receipts::list(&self.dir.receipts_dir(), limit, before, true)
+    }
+
+    /// 用 DPAPI（当前 Windows 用户、固定附加熵）加密后原子写入加密文档；不备份。
+    pub fn save_secret(&self, kind: SecretDocument, plain: &[u8]) -> Result<(), StoreError> {
+        let _guard = SECRET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        secret::save(&self.dir.secret_path(kind), kind, plain)
+    }
+
+    /// 读取并解密加密文档；不存在时返回 `None`，无法解密时返回 [`StoreError::Secret`]。
+    pub fn load_secret(
+        &self,
+        kind: SecretDocument,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        let _guard = SECRET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        secret::load(&self.dir.secret_path(kind), kind)
+    }
+
+    /// 删除加密文档；返回文件原先是否存在。
+    pub fn delete_secret(&self, kind: SecretDocument) -> Result<bool, StoreError> {
+        let _guard = SECRET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        secret::delete(&self.dir.secret_path(kind))
+    }
+
+    /// 删除整个 [`DataDir::steam_webview_dir`]（可再生的运行时数据）；返回目录原先是否存在。
+    pub fn clear_steam_webview(&self) -> Result<bool, StoreError> {
+        secret::remove_dir(&self.dir.steam_webview_dir())
     }
 
     fn refused_flags(&self) -> MutexGuard<'_, [bool; 4]> {

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::data_dir::DataDirSource;
 use crate::document::DocumentKind;
+use crate::secret::SecretDocument;
 
 /// 存储层错误。错误信息不包含文档内容。
 #[derive(Debug, thiserror::Error)]
@@ -137,6 +138,14 @@ pub enum StoreError {
         /// 回执 ID。
         id: String,
         /// 原因（不含文件内容）。
+        reason: String,
+    },
+    /// 加密文档无法加密或解密；原因不含文件内容。
+    #[error("{kind} 无法读写：{reason}")]
+    Secret {
+        /// 所属文档。
+        kind: SecretDocument,
+        /// 原因。
         reason: String,
     },
     /// 操作系统安全随机数不可用。
