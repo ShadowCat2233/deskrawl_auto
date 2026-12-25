@@ -91,6 +91,12 @@ All notable changes to this project are documented here. The format follows [Kee
 - M8c-5 `deskrawl-managed` 自动执行（`docs/executor-spec.md` 第 6 节、`docs/managed-spec.md` 第 4 节）：设置 `auto_execute`（默认关闭，旧文档按关闭读入）；`ManagedBackend` 新增带默认实现的 `executor_status`、`perform`、`drag_confirmed`、`writes_allow_online`、`bulk_applied_before`；提交点之后条件全部满足时进入新状态 `ExecutingBulk`，否则留在 `AwaitingUser` 并写明原因；首次成功前只允许全部存入；`not_started` 暂停（连续 3 次停止），`failed`、`refused`、`unknown` 与调用出错停止，`unknown` 的回执要求用户检查游戏；核验对照执行器返回的件数，不一致只记警告；轮次回执记录每次执行与执行回执编号；模拟后端按批量方法的逐件规则建模，并对每一步 × 每类失败穷举注入。
 - M8c-3 执行器入口识别（`docs/executor-spec.md` 第 5 节）：`deskrawl-game` 新增库模块 `executor_entries`（由 `write_probe entries` 的结构规则迁移而来，规则不变；每条规则必须恰好一个候选，否则报带规则名的错误；代码摘要取磁盘上 GameAssembly.dll 方法入口的固定窗口，窗口内有基址重定位时拒绝）；`deskrawl-adapt generate` 同时输出 `data/actions.json`，识别失败时不输出并在输出中说明原因，退出码仍为 0；`pack`/`verify`/`inspect`/`diff` 把它作为可选 data 文件，`verify` 对其执行完整的 `actions.json` 校验。
 - M8c-2 `deskrawl-executor`（新 crate，cdylib + rlib，`docs/executor-spec.md` 第 4 节）：`WH_GETMESSAGE` 钩子回调（只处理 `PM_REMOVE` 取出的注册消息 `deskrawl_auto.executor.v1`，改为 `WM_NULL` 后处理）、按宿主进程编号打开并缓存共享内存、原子领取与发布、模块级重入保护；`handle_request` 按 proto 状态转换处理 `Arm`（`GameAssembly.dll` 大小与修改时间、类、token、静态性、参数、返回类型、基址加 RVA、入口代码摘要、接收对象静态字段逐项核对）、`Probe`（线程核对：回调线程 = 窗口线程 = 第一次记录的线程，且 `il2cpp_is_vm_thread`、`il2cpp_thread_current` 为真）、三个批量命令（未启用、线程、存档忙、接收对象、背包摘要逐项拒绝，只调用一次、不重试）与 `Unload`；panic 在 FFI 边界被捕获并转成 `Failed/Internal`；IL2CPP 经 trait 抽象，生产实现只用公开导出；宿主侧实机验收示例 `hook_probe`（只有 `probe` 与 `install-uninstall`）。
+- M8c-4a 组件自读存档忙标志（`docs/executor-spec.md` 第 7 节、`docs/gap-spec.md` 第 8 节）：
+  - `deskrawl-exec-proto`：`actions.json` 与 `Arm` 载荷新增可选的 `reads.save_busy`（类、单例静态字段、布尔字段偏移），未知键、缺键、重复键与越界偏移都拒绝，`schema` 不变。
+  - `deskrawl-game`：`generate` 用锁定写入的同一条结构规则输出 `reads.save_busy`，候选不是恰好一个时不输出并说明原因；`actions.json` 的方法签名改用 `il2cpp_type_get_name` 写法（嵌套用 `.`、泛型实参用 `,` 分隔），新增约定夹具测试。
+  - `deskrawl-adapt`：`generate` 输出 reads 的生成状态，`verify` 说明是否含 reads，夹具与测试覆盖 reads 的校验。
+  - `deskrawl-executor`：`Arm` 核对 reads（类存在、单例静态字段类型是声明类型自身、偏移处是唯一的布尔实例字段、单例非空时可读），缺 reads 拒绝启用；`Probe` 复核时同步刷新；生产实现经 IL2CPP 公开导出读取“忙”字节，单例为空或读取失败都按忙拒绝；`expected_signature` 为 0 时跳过背包摘要比较（D-024，由宿主核对）。
+  - `hook_probe` 新增 `arm --actions <actions.json> --adapter-id <包 ID>`：只发送 `Probe` 与 `Arm`，随后卸载并确认模块消失；仍没有发送批量命令的入口。
 
 ### Changed
 

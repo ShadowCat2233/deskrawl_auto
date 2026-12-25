@@ -151,6 +151,34 @@ added_at = "2026-12-24T00:00:00Z"
 
 进程内执行器的三个批量动作入口（按品质全部分解、商人全部出售、仓库全部存入）。结构与校验规则见 `executor-spec.md` 第 3.5 节，由 `deskrawl-exec-proto` 的 `ActionsFile` 实现。
 
+顶层可选键 `reads`（`executor-spec.md` 第 7 节）是组件自己读取的规则，`schema` 仍为 1：
+
+```json
+"reads": {
+  "save_busy": {
+    "class": { "image": "<程序集镜像名>", "namespace": "<命名空间，可为空>", "name": "<类型名>" },
+    "static_field": "<单例静态字段名>",
+    "field_offset": 49
+  }
+}
+```
+
+- `save_busy` 必填；`class` 的三个字段与执行器条目的 `class` 规则相同（`namespace` 可为空字符串），`static_field` 非空、无控制字符、不超过 256 字节。
+- `field_offset` 是“正在保存”布尔字段的实例偏移，与 `layouts.json` 的约定相同（含对象头）；必须是 1 到 65535 之间的整数。
+- 未知键、缺少键与重复键都拒绝。缺少整个 `reads` 的文件仍是合法的 `actions.json`，`verify` 会说明“缺 reads”，但执行器在 `Arm` 时拒绝启用。
+- `generate` 用锁定写入同一条结构规则识别存档系统与“忙”字段；候选不是恰好一个、存档系统是嵌套类型或偏移不合规时不输出 `reads`，并在命令输出中说明原因（`actions.json` 照常输出）。
+
+**类型全名约定。** `actions.json` 中方法参数与返回类型（`method.params`、`method.returns`）一律使用运行时 `il2cpp_type_get_name` 的写法，组件逐字比较：
+
+| 情形 | `layouts.json` 等显示写法 | `actions.json` 写法 |
+|---|---|---|
+| 嵌套类型 | `Fixture.Outer+Inner` | `Fixture.Outer.Inner` |
+| 泛型实例 | `System.ValueTuple<System.Int32, System.Int32>` | `System.ValueTuple<System.Int32,System.Int32>` |
+| 泛型类型名中的元数 | 去掉 `` `2 `` | 每一段都去掉 `` `N `` |
+| 基本类型 | `System.Int32` | `System.Int32` |
+
+`class.namespace` 与 `class.name` 是 `il2cpp_class_from_name` 的参数（类型名不含命名空间与外层类型），不受此约定影响。夹具见 `deskrawl-game` 的 `type_name_conventions_fixture` 测试。
+
 ## 9. CLI
 
 ```
