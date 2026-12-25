@@ -7,7 +7,8 @@ use std::time::Duration;
 use deskrawl_adapt::{RuntimeField, RuntimeType};
 use deskrawl_core::{ContainerKind, EnumCatalog, ItemCatalog, Snapshot};
 use deskrawl_game::{
-    ByteWrite, GameConnection, GameError, GameInstall, LockSlot, SaveState, steam_build_id,
+    ByteWrite, GameConnection, GameError, GameInstall, GameStatus, LockSlot, SaveState,
+    steam_build_id,
 };
 
 use crate::error::AppError;
@@ -43,6 +44,8 @@ pub trait GameBackend: Send + Sync {
     fn game_dir(&self) -> Option<PathBuf>;
     /// 断开连接；未连接时什么也不做。
     fn disconnect(&self);
+    /// 托管模式用的只读游戏状态（区域、游戏状态等）。
+    fn game_state(&self) -> Result<GameStatus, AppError>;
 
     // ---- 写操作（`docs/write-spec.md`；编排在 `writes` 模块） ----
 
@@ -149,6 +152,10 @@ impl GameBackend for GameReader {
 
     fn disconnect(&self) {
         *self.connection() = None;
+    }
+
+    fn game_state(&self) -> Result<GameStatus, AppError> {
+        self.with_connection(GameConnection::game_state)
     }
 
     fn write_blocker(&self) -> Option<String> {

@@ -11,6 +11,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use deskrawl_adapt::{PackageSource, TrustedKey};
 use deskrawl_http::json_value_response;
+use deskrawl_managed::Command;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -63,6 +64,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/rules/apply", post(rules_apply))
         .route("/receipts", get(receipts))
         .route("/receipts/{id}", get(receipt))
+        .route("/managed", get(managed_get).post(managed_post))
+        .route("/managed/run", post(managed_run))
+        .route("/managed/pause", post(managed_pause))
+        .route("/managed/stop", post(managed_stop))
+        .route("/managed/reset", post(managed_reset))
         .with_state(app)
 }
 
@@ -590,6 +596,42 @@ async fn receipt(
         Some(value) => ok(&value),
         None => Err(AppError::NotFound(format!("回执 {id} 不存在"))),
     }
+}
+
+// ---- 托管 ----
+
+async fn managed_get(State(app): AppState) -> ApiResult {
+    ok(&app.managed_json().await?)
+}
+
+async fn managed_post(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let settings = require_object(&map, "settings")?.clone();
+    ok(&app.managed_set_settings(settings).await?)
+}
+
+async fn managed_run(State(app): AppState, body: Bytes) -> ApiResult {
+    object(&body)?;
+    ok(&app.managed_command(Command::Run).await?)
+}
+
+async fn managed_pause(State(app): AppState, body: Bytes) -> ApiResult {
+    object(&body)?;
+    ok(&app.managed_command(Command::Pause).await?)
+}
+
+async fn managed_stop(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let rollback = match map.get("rollback") {
+        None | Some(Value::Null) => false,
+        Some(_) => boolean(&map, "rollback")?,
+    };
+    ok(&app.managed_command(Command::Stop { rollback }).await?)
+}
+
+async fn managed_reset(State(app): AppState, body: Bytes) -> ApiResult {
+    object(&body)?;
+    ok(&app.managed_command(Command::Reset).await?)
 }
 
 async fn window_activate(State(app): AppState) -> ApiResult {

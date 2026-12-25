@@ -149,8 +149,8 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | POST | `/api/v1/monitor` | M6 | `{enabled}` |
 | GET/POST | `/api/v1/adapt` | M4 | 来源、当前适配、核验结果；`{action: list\|load\|verify\|generate\|unload, source?}` |
 | GET/POST | `/api/v1/adapt/trust` | M4 | 信任库；`{action: add\|remove, key?}` |
-| GET/POST | `/api/v1/managed` | M8 | 托管页面数据与设置 |
-| POST | `/api/v1/managed/run`、`/pause`、`/stop`、`/reset` | M8 | 托管控制 |
+| GET/POST | `/api/v1/managed` | M8 | 已实现，见第 12 节 |
+| POST | `/api/v1/managed/run`、`/pause`、`/stop`、`/reset` | M8 | 已实现，见第 12 节 |
 | POST | `/api/v1/market/quotes` | M9b | `{items}` → 公开行情；预研后暂缓，未实现（`steam-spike.md`、P-008） |
 | GET/POST | `/api/v1/market/settings` | M9b | `{currency_id}`；同上，未实现 |
 | GET | `/api/v1/auction/state` | M9 | 上架与出售状态 |
@@ -208,7 +208,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 }
 ```
 
-- `source`：`manual`（背包页）或 `rules`（锁定计划）；`subject.field`：`instance`（有 uid 的装备实例）或 `slot`（没有 uid 的格子）。
+- `source`：`manual`（背包页）、`rules`（锁定计划）或 `managed`（托管模式，第 12 节；这类回执多一个 `managed_round` 字段，为轮次 ID）；`subject.field`：`instance`（有 uid 的装备实例）或 `slot`（没有 uid 的格子）。
 - `preconditions[].check`：`character_mode`、`playing`、`not_saving`、`game_state`、`target`（格子内容与意图一致）。
 - 单项 `outcome`：`planned`（`dry_run` 通过）、`ok`、`no_op`（已是目标值）、`refused`（前置检查未通过或写入前的值已变化，未写入）、`failed`、`rolled_back`（读回不符，已写回原值）、`skipped`（前面的项失败，未执行）。
 - 整批 `outcome`：`ok`、`refused`、`failed`、`cancelled`（备份失败，整批未执行）；`summary` 为各单项结果的计数。
@@ -271,3 +271,67 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 - 主键：`A`–`Z`、`0`–`9`、`F1`–`F24`、`Space`、`Insert`、`Delete`、`Home`、`End`、`PageUp`、`PageDown`、`Left`、`Up`、`Right`、`Down`。规范写法按 `Ctrl+Alt+Shift+Win+主键` 排列；保存 settings 时不区分大小写，并改写为规范写法。
 - settings 增加 `window.close_to_tray`（默认 `false`）与 `hotkeys: {"toggle_window": null}`，后者可用 `{"section": "hotkeys"}` 重置。窗口关闭时保存位置不会改变 `close_to_tray`。
 - `GET /api/v1/state` 增加 `shell: {window, tray, tray_error, hotkey, hotkey_registered, hotkey_error}`：托盘是否已创建、老板键是否注册成功；注册失败（例如被其他程序占用）时 `hotkey_error` 为中文原因，不影响启动。`--no-window` 模式下全部为 `false`/`null`。
+
+## 12. M8：托管模式
+
+流程与决定以 `managed-spec.md` 为准；状态与轮次回执的存储见 `store-spec.md` 第 11 节。托管模式只读取游戏并锁定要保留的物品，批量处理由用户在游戏中亲自按按钮完成；不模拟输入、不调用游戏函数。
+
+### 12.1 接口
+
+| 方法 | 路径 | 请求 | 响应 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/managed` | — | 见下 |
+| POST | `/api/v1/managed` | `{"settings": {...}}` | 同 `GET`；运行中返回 409 `conflict`，设置无效返回 `invalid_request` |
+| POST | `/api/v1/managed/run` | `{}` | 同 `GET`；从未运行开始新的一次运行，或从暂停继续（重新检查并重新计划）；停止后需先重置 |
+| POST | `/api/v1/managed/pause` | `{}` | 同 `GET`；只在运行中有效 |
+| POST | `/api/v1/managed/stop` | `{"rollback": false}` | 同 `GET`；`rollback: true` 时先解锁本轮托管锁定的物品（只在提交点之前允许） |
+| POST | `/api/v1/managed/reset` | `{}` | 同 `GET`；只在暂停或停止时有效，回到未运行 |
+
+状态不允许的命令返回 409 `conflict`。
+
+```json
+{
+  "document_status": "ok",
+  "settings": {"action": "deposit", "salvage_rarity": null, "await_timeout_minutes": 10, "max_cycles": 0, "time_budget_minutes": 0},
+  "state": {"status": "awaiting_user", "reason": null, "stop": null, "cycles": 0, "rounds": 1, "round": {...}, "last_plan": {...}, "...": "..."},
+  "step": "请在游戏中按“全部存入”（预计处理至多 3 件）",
+  "preview": {
+    "available": true, "game": {"game_state": "Playing", "area": "Town", "...": "..."},
+    "save": {"online": false, "playing": true, "saving": false},
+    "readiness": null, "write_refusal": null, "applied_before": true,
+    "summary": "…", "plan": {...}, "plan_error": null
+  },
+  "receipts": [轮次回执…],
+  "limits": {"max_locks_per_round": 50, "await_timeout_minutes": [1, 60], "max_cycles": 10000, "time_budget_minutes": 10080}
+}
+```
+
+- `settings`：`action` 为 `salvage`（全部分解，需 `salvage_rarity`，取枚举目录中的品质）、`sell`（全部出售）或 `deposit`（全部存入，默认）；`await_timeout_minutes` 1–60；`max_cycles` 0–10000、`time_budget_minutes` 0–10080，0 表示不限。未知字段被拒绝。
+- `state.status`：`idle`、`checking`、`observing`、`planning`、`executing`、`awaiting_user`、`verifying`、`paused`、`rolling_back`、`stopped`。`stop`：`cycle_limit`、`time_budget`、`user_stopped`、`rolled_back`、`rollback_incomplete`、`critical`、`failed`。
+- `preview` 每次请求时只读读取一次游戏并生成计划，不写入。未连接时为 `{"available": false, "error"}`。当前角色在线且未开启 `writes.allow_online`、或写入不可用时，`write_refusal` 为中文原因，`summary` 以“若允许，将锁定 N 件；”开头。
+- `receipts`：最近 10 份轮次回执，新到旧。
+- `document_status`：`ok`、`corrupt` 或 `too_new`。后两种以默认值运行且不写盘；`POST /api/v1/managed` 会（先备份损坏的文件再）覆盖损坏的文件，版本过新的文件拒绝覆盖。
+
+### 12.2 写入与回执
+
+- 每次锁定沿用第 10 节的写入流程：一项一份 `apply` 回执，`source` 为 `managed`，带 `managed_round`。同一轮的锁定共用一次游戏存档备份。在线角色未允许、写入不可用时不写入、不生成回执，状态机暂停。
+- 每轮结束、暂停或停止时写出轮次回执 `managed-<轮次 ID>.json`（与 M7 回执同一目录，`GET /api/v1/receipts` 不列出，`GET /api/v1/receipts/managed-<轮次 ID>` 可读取）：
+
+```json
+{
+  "schema": 1, "id": "managed-20261225T080000000Z-1a2b3c4d", "status": "stopped", "reason": null, "stop": "cycle_limit",
+  "critical": false, "mode": "live", "game_build": "…",
+  "round": {"id": "…", "number": 1, "plan": {...}, "steps": [...], "locked": [...], "commit": {...}, "pauses": [...],
+            "rollback": [...], "verification": {"checked": 1, "missing": [], "processed": 3}, "outcome": "completed"},
+  "written_at": "…"
+}
+```
+
+- `round.outcome`：`completed`、`nothing_to_do`、`stopped`、`rolled_back`、`rollback_incomplete`、`critical`。`critical` 为真表示托管锁定的物品在核验时不见了，状态机停止且不会自动继续。
+
+### 12.3 状态与事件
+
+- `GET /api/v1/state` 增加 `managed: {state, round, step, reason, cycles}`。
+- SSE 增加 `managed` 事件，数据同 `state.managed`，在托管状态变化时推送。
+- 操作日志类别 `managed`。
+- 程序重启时，运行中或暂停的状态恢复为暂停（原因说明需重新检查），其余恢复为未运行；不会自动继续。

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use deskrawl_core::{Action, ContainerKind, Outcome, preview};
 use deskrawl_game::{ByteOutcome, LockField, SaveState, uid_digest};
+use deskrawl_managed::{LockOutcome, LockResult};
 use deskrawl_store::Store;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -70,6 +71,8 @@ pub enum WriteSource {
     Manual,
     /// 规则驱动的锁定计划。
     Rules,
+    /// 托管模式（一项一批，同一轮共用一次存档备份）。
+    Managed,
 }
 
 /// 一次写操作请求。
@@ -243,7 +246,7 @@ struct GameInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct BackupInfo {
+pub(super) struct BackupInfo {
     id: String,
     path: String,
     files: usize,
@@ -261,6 +264,9 @@ pub struct BatchReceipt {
     game: GameInfo,
     allow_online: bool,
     backup: Option<BackupInfo>,
+    /// 托管轮次 ID（仅 `managed` 来源）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_round: Option<String>,
     items: Vec<ItemReceipt>,
     truncated: usize,
     summary: BTreeMap<&'static str, u32>,
@@ -307,6 +313,7 @@ impl BatchReceipt {
             game,
             allow_online,
             backup: None,
+            managed_round: None,
             items: request
                 .items
                 .iter()
@@ -485,7 +492,11 @@ fn execute(
     receipt.game.online = Some(initial.online);
 
     // 应用批次先核对整批共同的前置条件，通过后备份一次；备份失败则整批取消。
-    if mode == WriteMode::Apply && state_checks(&initial, allow_online).iter().all(|c| c.ok) {
+    // 调用方已填入备份（托管同一轮的后续批次）时不再备份。
+    if mode == WriteMode::Apply
+        && receipt.backup.is_none()
+        && state_checks(&initial, allow_online).iter().all(|c| c.ok)
+    {
         let backup = backend.save_directories().and_then(|dirs| {
             let context = json!({
                 "batch": receipt.id,
@@ -633,7 +644,7 @@ fn execute(
 
 impl App {
     /// 本数据目录中是否已有成功的 `apply`（结果缓存）。
-    fn applied_before(&self) -> Result<bool, AppError> {
+    pub(super) fn applied_before(&self) -> Result<bool, AppError> {
         let mut cached = lock(&self.applied);
         if let Some(done) = *cached {
             return Ok(done);
@@ -788,24 +799,7 @@ impl App {
             return Err(AppError::FirstApplySingle(request.items.len()));
         }
         let receipt_id = self.store.new_receipt_id()?;
-        let game = {
-            let inner = self.inner();
-            let (pid, game_build) = match &inner.game {
-                super::GameState::Connected { pid, game_build } => (Some(*pid), game_build.clone()),
-                _ => (None, None),
-            };
-            GameInfo {
-                pid,
-                game_build,
-                adapter_id: inner
-                    .adapt
-                    .package
-                    .as_ref()
-                    .map_or_else(|| "local".to_owned(), |p| p.id.clone()),
-                character_mode: Some(state.character_mode),
-                online: Some(state.online),
-            }
-        };
+        let game = self.game_info(&state);
         let op = self.begin_with_receipt("write", &receipt_id)?;
         let receipt = BatchReceipt::new(receipt_id.clone(), &request, game, allow_online);
         let app = Arc::clone(self);
@@ -830,6 +824,50 @@ impl App {
         })
         .await;
         let mut receipt = executed.map_err(|e| e.to_string())?;
+        let saved = self.complete_receipt(&mut receipt);
+        if request.mode != WriteMode::DryRun {
+            // 写入后刷新快照，使界面反映新的锁定状态；失败时保留旧快照。
+            let _ = self.refresh_snapshot().await;
+        }
+        if receipt.persistence() == Persistence::Pending {
+            let app = Arc::clone(self);
+            let watched = receipt.clone();
+            tokio::spawn(async move { app.watch_persistence(watched).await });
+        }
+        let mut message = format!("{}；回执 {}", receipt.summary_text(), receipt.id());
+        if let Err(error) = saved {
+            message.push_str(&format!("（回执保存失败：{error}）"));
+        }
+        match receipt.outcome() {
+            BatchOutcome::Ok => Ok(message),
+            _ => Err(message),
+        }
+    }
+
+    fn game_info(&self, state: &SaveState) -> GameInfo {
+        let inner = self.inner();
+        let (pid, game_build) = match &inner.game {
+            super::GameState::Connected { pid, game_build } => (Some(*pid), game_build.clone()),
+            _ => (None, None),
+        };
+        GameInfo {
+            pid,
+            game_build,
+            adapter_id: inner
+                .adapt
+                .package
+                .as_ref()
+                .map_or_else(|| "local".to_owned(), |p| p.id.clone()),
+            character_mode: Some(state.character_mode),
+            online: Some(state.online),
+        }
+    }
+
+    /// 执行后的共同步骤：附加物品名、汇总、记录首次成功写入、写日志并保存回执。
+    fn complete_receipt(
+        &self,
+        receipt: &mut BatchReceipt,
+    ) -> Result<(), deskrawl_store::StoreError> {
         {
             let inner = self.inner();
             let language = super::effective_language(&inner);
@@ -848,25 +886,106 @@ impl App {
         if receipt.applied() {
             *lock(&self.applied) = Some(true);
         }
-        self.log_receipt(&receipt);
-        let saved = self.store.write_receipt(receipt.id(), &receipt.to_value());
-        if request.mode != WriteMode::DryRun {
-            // 写入后刷新快照，使界面反映新的锁定状态；失败时保留旧快照。
-            let _ = self.refresh_snapshot().await;
+        self.log_receipt(receipt);
+        self.store.write_receipt(receipt.id(), &receipt.to_value())
+    }
+
+    /// 托管模式的一项锁定或解锁（`apply`，一项一批，同步执行，只在阻塞线程中调用）。
+    ///
+    /// 沿用 M7 的前置检查、备份、写入、读回、待保存标记与回执；同一轮的批次共用该轮第一次写入时的
+    /// 存档备份。写入不可用或在线角色未允许时返回 `refused`，不写回执。已有操作在运行时返回
+    /// [`AppError::Busy`]。
+    pub(super) fn managed_lock(
+        self: &Arc<Self>,
+        round_id: &str,
+        index: u32,
+        uid_digest: Option<String>,
+        value: bool,
+    ) -> Result<LockResult, AppError> {
+        let refused = |detail: String| LockResult {
+            outcome: LockOutcome::Refused,
+            receipt: None,
+            detail: Some(detail),
+        };
+        if self.connected_session().is_none() {
+            return Err(AppError::NotConnected);
         }
-        if receipt.persistence() == Persistence::Pending {
+        self.require_idle()?;
+        if let Some(reason) = self.backend.write_blocker() {
+            return Ok(refused(format!("写入功能不可用：{reason}")));
+        }
+        let state = self.backend.save_state()?;
+        let allow_online = self.inner().settings.writes.allow_online;
+        self.inner().save_state = Some(Ok(state.clone()));
+        if state.online && !allow_online {
+            return Ok(refused(AppError::OnlineCharacter.to_string()));
+        }
+        let request = WriteRequest {
+            mode: WriteMode::Apply,
+            source: WriteSource::Managed,
+            target: value,
+            items: vec![WriteTarget {
+                container: ContainerKind::Inventory,
+                index: u64::from(index),
+                uid_digest,
+            }],
+            truncated: 0,
+        };
+        let receipt_id = self.store.new_receipt_id()?;
+        let game = self.game_info(&state);
+        let op = self.begin_with_receipt("write", &receipt_id)?;
+        let mut receipt = BatchReceipt::new(receipt_id.clone(), &request, game, allow_online);
+        receipt.managed_round = Some(round_id.to_owned());
+        receipt.backup = lock(&self.managed_backup)
+            .as_ref()
+            .filter(|(round, _)| round == round_id)
+            .map(|(_, backup)| backup.clone());
+        execute(self.backend.as_ref(), &self.store, &request, &mut receipt);
+        if let Some(backup) = &receipt.backup {
+            *lock(&self.managed_backup) = Some((round_id.to_owned(), backup.clone()));
+        }
+        let saved = self.complete_receipt(&mut receipt);
+        if let Ok(snapshot) = self.backend.snapshot() {
+            let at = snapshot.captured_at.clone();
+            self.inner().snapshot = Some(snapshot);
+            self.publish_snapshot(&at);
+        }
+        if receipt.persistence() == Persistence::Pending
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             let app = Arc::clone(self);
             let watched = receipt.clone();
-            tokio::spawn(async move { app.watch_persistence(watched).await });
+            handle.spawn(async move { app.watch_persistence(watched).await });
         }
-        let mut message = format!("{}；回执 {}", receipt.summary_text(), receipt.id());
+        let item = receipt.items.first();
+        let outcome = match (receipt.outcome(), item.map(|i| i.outcome)) {
+            (BatchOutcome::Cancelled, _) => LockOutcome::Refused,
+            (_, Some(ItemOutcome::Ok)) => LockOutcome::Written,
+            (_, Some(ItemOutcome::NoOp)) => LockOutcome::NoOp,
+            (_, Some(ItemOutcome::Refused)) => LockOutcome::Refused,
+            (_, Some(ItemOutcome::RolledBack)) => LockOutcome::RolledBack,
+            _ => LockOutcome::Failed,
+        };
+        let mut detail = item
+            .and_then(|i| i.error.clone())
+            .or_else(|| receipt.error.clone());
         if let Err(error) = saved {
-            message.push_str(&format!("（回执保存失败：{error}）"));
+            detail = Some(format!("回执保存失败：{error}"));
         }
-        match receipt.outcome() {
-            BatchOutcome::Ok => Ok(message),
-            _ => Err(message),
-        }
+        let message = format!("{}；回执 {}", receipt.summary_text(), receipt.id());
+        self.finish(
+            &op.id,
+            if outcome == LockOutcome::Written || outcome == LockOutcome::NoOp {
+                Ok(message)
+            } else {
+                Err(message)
+            },
+        );
+        Ok(LockResult {
+            outcome,
+            receipt: Some(receipt_id),
+            detail,
+        })
     }
 
     fn log_receipt(&self, receipt: &BatchReceipt) {

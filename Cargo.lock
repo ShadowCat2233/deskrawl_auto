@@ -609,6 +609,7 @@ dependencies = [
  "deskrawl-core",
  "deskrawl-game",
  "deskrawl-http",
+ "deskrawl-managed",
  "deskrawl-store",
  "deskrawl-updater",
  "getrandom 0.4.4",

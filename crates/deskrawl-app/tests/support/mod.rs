@@ -21,7 +21,9 @@ use deskrawl_core::{
     Affix, Container, ContainerKind, EnumCatalog, EnumKind, Instance, InstanceState, ItemCatalog,
     ItemDef, Slot, Snapshot,
 };
-use deskrawl_game::{ByteOutcome, ByteWrite, LockField, LockSlot, SaveState, uid_digest};
+use deskrawl_game::{
+    ByteOutcome, ByteWrite, GameStatus, LockField, LockSlot, SaveState, uid_digest,
+};
 use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
 use deskrawl_store::{DataDir, Store};
 use deskrawl_updater::semver::Version;
@@ -291,6 +293,12 @@ pub struct FakeBackend {
     pub writes: AtomicU32,
     /// 在背包下标 5 加一件词条数值未知的装备（规则结果为 `Unknown`）。
     pub unknown_slot: AtomicBool,
+    /// 当前区域；`None` 为城镇。
+    pub area: Mutex<Option<String>>,
+    /// 读取游戏状态失败的原因。
+    pub state_error: Mutex<Option<String>>,
+    /// 模拟用户在游戏中处理掉的背包格子（批量操作后不再出现在快照中）。
+    pub removed: Mutex<Vec<u64>>,
 }
 
 impl FakeBackend {
@@ -353,6 +361,10 @@ impl GameBackend for FakeBackend {
             }
             snapshot.containers[0].slots.push(unknown);
         }
+        let removed = self.removed.lock().unwrap().clone();
+        snapshot.containers[0]
+            .slots
+            .retain(|s| !removed.contains(&u64::from(s.index)));
         for container in &mut snapshot.containers {
             for slot in &mut container.slots {
                 let locked = self.locked(container.kind, u64::from(slot.index));
@@ -413,6 +425,24 @@ impl GameBackend for FakeBackend {
         self.connected.store(false, Ordering::SeqCst);
     }
 
+    fn game_state(&self) -> Result<GameStatus, AppError> {
+        self.require()?;
+        if let Some(reason) = self.state_error.lock().unwrap().clone() {
+            return Err(AppError::Game(reason));
+        }
+        Ok(GameStatus {
+            game_state: Some("Playing".to_owned()),
+            area: Some(
+                self.area
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "Town".to_owned()),
+            ),
+            ..GameStatus::default()
+        })
+    }
+
     fn write_blocker(&self) -> Option<String> {
         if !self.connected.load(Ordering::SeqCst) {
             return Some("尚未连接游戏".to_owned());
@@ -437,7 +467,10 @@ impl GameBackend for FakeBackend {
 
     fn lock_slot(&self, container: ContainerKind, index: u64) -> Result<LockSlot, AppError> {
         self.require()?;
+        let removed =
+            container == ContainerKind::Inventory && self.removed.lock().unwrap().contains(&index);
         let uid = Self::occupied(container, index)
+            .filter(|_| !removed)
             .ok_or_else(|| AppError::Game("格子为空".to_owned()))?;
         Ok(LockSlot {
             field: if uid.is_some() {

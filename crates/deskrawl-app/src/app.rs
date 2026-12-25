@@ -24,6 +24,7 @@ use crate::error::AppError;
 use crate::revision::{DocStatus, check_revision, current_revision};
 use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
+mod managed;
 mod update;
 mod writes;
 
@@ -39,7 +40,7 @@ const MONITOR_IDLE: Duration = Duration::from_secs(3600);
 /// 推送给 `GET /api/v1/events` 订阅者的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
-    /// 事件名：`state`、`operation`、`snapshot`、`receipt` 或 `update`。
+    /// 事件名：`state`、`operation`、`snapshot`、`receipt`、`update` 或 `managed`。
     pub name: &'static str,
     /// JSON 文本。
     pub data: String,
@@ -213,6 +214,13 @@ pub struct App {
     update_wake: Notify,
     /// 本数据目录中是否已有成功的 `apply`（首次扫描回执后缓存）。
     applied: Mutex<Option<bool>>,
+    /// 托管状态机（加锁顺序在内部状态之前，见 `managed` 模块）。
+    managed: Mutex<managed::ManagedSlot>,
+    /// 托管摘要，供 `state_json` 读取。
+    managed_summary: Mutex<Value>,
+    managed_wake: Notify,
+    /// 托管当前轮次共用的存档备份。
+    managed_backup: Mutex<Option<(String, writes::BackupInfo)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -323,6 +331,8 @@ impl App {
     pub fn new(parts: AppParts) -> Result<Arc<Self>, AppError> {
         let (settings, settings_status) = load_settings(&parts.store)?;
         let (rules, rules_status) = load_rules(&parts.store)?;
+        let managed = managed::load(&parts.store)?;
+        let managed_summary = managed::summary(managed.machine());
         let log = ActionLog::new(parts.store.data_dir());
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Ok(Arc::new(Self {
@@ -358,6 +368,10 @@ impl App {
             monitor_wake: Notify::new(),
             update_wake: Notify::new(),
             applied: Mutex::new(None),
+            managed: Mutex::new(managed),
+            managed_summary: Mutex::new(managed_summary),
+            managed_wake: Notify::new(),
+            managed_backup: Mutex::new(None),
         }))
     }
 
@@ -482,6 +496,7 @@ impl App {
                 "applied_before": *lock(&self.applied),
             },
             "shell": inner.shell,
+            "managed": lock(&self.managed_summary).clone(),
             "update": {
                 "status": inner.update.status(),
                 "available": inner.update.available_version(),
@@ -779,19 +794,10 @@ impl App {
                     at
                 }
                 Err(error) => {
-                    if let AppError::GameLost { .. } = error {
-                        inner.session += 1;
-                        inner.game = GameState::Failed {
-                            message: error.to_string(),
-                        };
-                        inner.snapshot = None;
-                        inner.enum_catalog = None;
-                        inner.item_catalog = None;
-                        inner.catalog = CatalogStatus::None;
-                        inner.write_blocker = None;
-                        inner.save_state = None;
-                    }
                     drop(inner);
+                    if let AppError::GameLost { .. } = error {
+                        self.mark_game_lost(session, &error);
+                    }
                     self.publish_state();
                     return Err(error);
                 }
@@ -802,10 +808,29 @@ impl App {
         Ok(captured_at)
     }
 
+    /// 游戏已退出：进入失败状态并清空与连接相关的数据（`session` 不变时）。
+    fn mark_game_lost(&self, session: u64, error: &AppError) {
+        let mut inner = self.inner();
+        if inner.session != session {
+            return;
+        }
+        inner.session += 1;
+        inner.game = GameState::Failed {
+            message: error.to_string(),
+        };
+        inner.snapshot = None;
+        inner.enum_catalog = None;
+        inner.item_catalog = None;
+        inner.catalog = CatalogStatus::None;
+        inner.write_blocker = None;
+        inner.save_state = None;
+    }
+
     // ---- 监控 ----
 
-    /// 启动定时刷新任务；服务退出时结束。需要在 tokio 运行时中调用。
+    /// 启动定时刷新任务与托管驱动任务；服务退出时结束。需要在 tokio 运行时中调用。
     pub fn spawn_monitor(self: &Arc<Self>) {
+        self.spawn_managed();
         let app = Arc::clone(self);
         tokio::spawn(async move {
             loop {

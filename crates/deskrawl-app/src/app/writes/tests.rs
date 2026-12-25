@@ -124,6 +124,9 @@ impl GameBackend for Mock {
         None
     }
     fn disconnect(&self) {}
+    fn game_state(&self) -> Result<deskrawl_game::GameStatus, AppError> {
+        Err(AppError::NotConnected)
+    }
     fn write_blocker(&self) -> Option<String> {
         None
     }

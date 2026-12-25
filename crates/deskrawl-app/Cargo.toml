@@ -18,6 +18,7 @@ deskrawl-adapt = { path = "../deskrawl-adapt" }
 deskrawl-core = { path = "../deskrawl-core" }
 deskrawl-game = { path = "../deskrawl-game" }
 deskrawl-http = { path = "../deskrawl-http" }
+deskrawl-managed = { path = "../deskrawl-managed" }
 deskrawl-store = { path = "../deskrawl-store" }
 deskrawl-updater = { path = "../deskrawl-updater" }
 getrandom.workspace = true
