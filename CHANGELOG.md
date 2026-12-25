@@ -64,6 +64,12 @@ All notable changes to this project are documented here. The format follows [Kee
   - `deskrawl-app`：`dry_run`、`test`、`apply` 三种模式；每批最多 50 项、第一次 `apply` 只允许一项、中途失败其余项跳过；逐项前置检查、写入前备份、回执与 `writes` 分类日志；最多 90 秒的持久化观察。新接口 `POST /api/v1/inventory/lock`、`/inventory/unlock`、`/rules/apply`，`GET /api/v1/receipts`、`/receipts/{id}`；新错误码 `online_character`、`stale_snapshot`、`write_failed`、`first_apply_single`；state 的 `write_allowed` 改为实际值并附 `write_blockers`；SSE `receipt` 事件；快照格子附 `uid_digest`（`api.md` 第 10 节）。
   - 设置 `writes.allow_online`（默认关闭，开启需请求中确认并记日志）。
   - 前端：背包页顶部的写入阻止原因与格子详情中的锁定/解锁按钮，规则页的“执行锁定计划”，新的回执页，设置页的在线写入开关（风险说明与二次确认）；均为先预演、确认后再应用。
+- M9a 更新、托盘与老板键（`docs/m9-spec.md` 第 1、2 节）：
+  - `deskrawl-updater`：检查 GitHub 最新正式版本（语义化版本比较，忽略草稿与预发布版，三个资产缺一即不可安装）；只用 HTTPS，下载与重定向只允许 GitHub 发布资产主机（最多 5 次），单个资产不超过 64 MiB，总超时 120 秒；以内置发布公钥验证 `SHA256SUMS.sig`、核对 zip 的 SHA-256、逐条目检查后解压；逐文件改名安装（`.old-<版本>`），失败时按相反顺序恢复；以相同参数重新启动，下次启动时清理遗留文件。离线或未配置仓库时不发出任何请求。校验流程见 `docs/release.md` 第 5 节。
+  - 发布签名的实现从 `deskrawl-adapt` 移到 `deskrawl-updater`，`release-sign`/`release-verify` 与应用内更新共用。
+  - `deskrawl-app`：`GET /api/v1/update`、`POST /api/v1/update/check`、`POST /api/v1/update/install`（需 `{saved:true}`）与 `POST /api/v1/window/hotkey-capture`；新错误码 `no_update`；SSE `update` 事件；state 新增 `update` 与 `shell`（托盘与老板键的状态）；设置 `update.repository`（默认空）、`update.auto_check`（默认关闭）、`window.close_to_tray`（默认关闭）、`hotkeys.toggle_window`（默认不注册）。
+  - 窗口模式：托盘图标与菜单（显示/隐藏窗口、连接游戏、断开、刷新快照、退出），关闭窗口时可隐藏到托盘，老板键切换窗口显示（被占用时在状态中报告，不影响启动）。`--no-window` 模式不创建托盘、不注册热键。
+  - 前端：设置页的更新卡片（状态、检查、确认后安装并重新启动）、窗口与托盘选项（关闭到托盘、老板键录制与清除、托盘与热键状态）与更新设置；日志新增“更新”“托盘与热键”分类。
 
 ### Changed
 

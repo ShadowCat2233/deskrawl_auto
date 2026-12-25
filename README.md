@@ -22,6 +22,8 @@
 4. **规则**页新建或编辑规则：按容器、品质、类型、部位、职业、等级筛选，设置词条条件与命中数量。保存时会校验规则能否达成；“预览”显示当前快照中会命中的格子。规则可导入、导出为 JSON。
 5. 锁定与解锁：在背包页的格子详情中点击“锁定”或“解锁”，或在规则页点击“执行锁定计划”按规则批量锁定（每批最多 50 格，第一次只允许一格）。助手先预演并列出将写入的格子，确认后备份存档再写入；不能写入时页面顶部会说明原因。**回执**页列出每一批的逐项结果。对在线角色写入需在设置中另行允许：在线存档由服务器保存，本地备份无法回滚。
 6. **日志**页查看保存、导入、设置等操作记录；**设置**页切换物品名称语言、开关自动刷新、打开数据目录或按区块重置。
+7. 托盘与老板键：窗口模式下通知区域有助手图标，菜单可显示/隐藏窗口、连接、断开、刷新或退出。在设置页的“窗口与托盘”中可开启“关闭窗口时隐藏到托盘”，并录制一个老板键（至少含一个修饰键，如 `Ctrl+Alt+D`）来切换窗口显示。
+8. 更新：在设置页填写发布仓库（GitHub 的 `owner/name`）后可检查更新；安装前会验证维护者签名与 SHA-256，安装后自动重新启动（详见 [`docs/release.md`](docs/release.md) 第 5 节）。仓库默认为空，此时不会联网检查。
 
 常用命令行参数：`--no-window`（不开窗口，只启动本机服务并打印地址，供浏览器打开）、`--port <端口>`、`--data-dir <目录>`、`--game-dir <目录>`、`--offline`。
 
@@ -102,6 +104,8 @@ Currently at **M7 (in development)**: on top of M6 (v0.1 pre-release, read-only)
 4. The rules tab creates and edits rules (container, rarity, type, slot, class and level filters, affix conditions, hit count). Saving checks that a rule can be satisfied; preview lists the slots it would match in the current snapshot. Rules import and export as JSON.
 5. Lock and unlock from a slot's details, or run the rules' lock plan from the rules tab (up to 50 slots per batch; the very first apply is limited to one slot). The assistant shows a dry run, asks for confirmation, backs up the save and then writes; the receipts tab lists every batch item by item. Writing to an online character must be allowed separately in settings: online saves live on the server and a local backup cannot roll them back.
 6. The logs tab lists saved changes; the settings tab switches the item-name language, toggles auto refresh, opens the data folder and resets sections.
+7. Tray and boss key: in window mode the assistant has a notification-area icon whose menu shows/hides the window, connects, disconnects, refreshes or quits. Under settings you can make closing the window hide it to the tray, and record a boss key (at least one modifier, e.g. `Ctrl+Alt+D`) that toggles the window.
+8. Updates: after entering the release repository (GitHub `owner/name`) in settings you can check for updates; the maintainer signature and SHA-256 are verified before installing, and the assistant restarts afterwards (see section 5 of [`docs/release.md`](docs/release.md)). The repository is empty by default, so nothing is checked online.
 
 Useful flags: `--no-window` (no window; start the local service and print its address for a browser), `--port <port>`, `--data-dir <dir>`, `--game-dir <dir>`, `--offline`.
 

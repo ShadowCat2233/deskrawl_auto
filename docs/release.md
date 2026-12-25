@@ -1,6 +1,6 @@
 # 发布流程
 
-本文说明 `deskrawl_auto` Windows x64 发布包的制作、签名与校验（规范见 `app-spec.md` 第 4、6 节）。
+本文说明 `deskrawl_auto` Windows x64 发布包的制作、签名与校验（规范见 `app-spec.md` 第 4、6 节），以及应用内更新如何校验（`m9-spec.md` 第 1 节）。
 
 ## 1. 准备
 
@@ -73,7 +73,38 @@ deskrawl-adapt release-verify --public-key 0r6NZ9uK6IQGj7HeiMgK9XdNe6LUEUNACBNue
 
 两步都通过后再解压运行。
 
-## 5. 可复现构建
+## 5. 应用内更新如何校验
+
+应用内更新（`deskrawl-updater`，规范见 `m9-spec.md` 第 1 节）对同一组发布文件做与第 4 节相同的两步校验，并多做 zip 条目检查。发布时因此必须上传第 3 节的三个文件，文件名不能改。
+
+**何时联网**：只有 `settings.update.repository` 填了 `owner/name`，且未使用 `--offline`、`settings.network.enabled` 为 `true` 时才会请求。默认仓库为空，不发出任何请求；`settings.update.auto_check`（默认关闭）开启后，启动 30 秒后检查一次，之后每 24 小时一次。请求不带 Cookie 与设备标识，`User-Agent` 为 `deskrawl_auto/<版本>`。
+
+**检查**：
+
+- 请求 `https://api.github.com/repos/<owner>/<name>/releases/latest`，响应不超过 1 MiB。草稿版、预发布版与不高于当前版本（语义化版本比较）的发布都不算新版本。
+- 资产必须同时有 `deskrawl_auto-<版本>-windows-x64.zip`、`SHA256SUMS`、`SHA256SUMS.sig`，缺任何一个都报告“该版本不可安装”。资产声明的大小超过 64 MiB 时同样不可安装。
+
+**下载**：
+
+- 只用 HTTPS，证书由系统证书库验证（rustls）。
+- 允许的主机只有 `github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`。资产的下载地址必须是这些主机上不含用户名与密码的 HTTPS 地址；重定向同样只跟随指向这些主机的 HTTPS 地址，最多 5 次，指向其他主机或降级为 HTTP 时中止。
+- 每个资产实际下载的字节数超过 64 MiB 时中止；检查与下载各自的总超时为 120 秒。
+- 文件保存在 `<数据目录>\runtime\update\<版本>\`。
+
+**校验**（任何一步失败都不安装，状态与日志中给出中文原因，已下载的文件保留供检查）：
+
+1. 用程序内置的发布公钥（`SECURITY.md` 中的 `deskrawl-auto-release`，`0r6NZ9uK6IQGj7HeiMgK9XdNe6LUEUNACBNueBrUkkM=`）验证 `SHA256SUMS.sig`。签名内容与 `release-sign`/`release-verify` 相同（`deskrawl-release/v1\n` 前缀加 `SHA256SUMS` 原始字节，Ed25519 strict 验签），两者共用同一份实现。公钥编译进程序，不能通过设置或命令行替换。
+2. 计算 zip 的 SHA-256，必须与 `SHA256SUMS` 中该文件名的记录一致。
+3. 解压前检查全部条目：只接受 `deskrawl_auto-<版本>-windows-x64/` 目录及其中第 2 节第 3 步列出的文件名；拒绝绝对路径、反斜杠、冒号、`..`、空段、重复条目、更深的目录、符号链接与加密条目，必须包含 `deskrawl_auto.exe`。任一条目不合格时整个包被拒绝，暂存目录中不留文件。
+
+**安装**（需要请求带 `{"saved": true}`，页面在确认对话框中提醒先保存手头工作）：
+
+1. 对每个文件：新文件先复制为 `<名称>.new-<新版本>`，已有文件改名为 `<名称>.old-<当前版本>`，再把新文件改名就位。Windows 允许给运行中的可执行文件改名，因此不需要先退出。
+2. 任一步失败时按相反顺序撤销：删除已就位的新文件，把 `.old-` 文件改回原名，并在错误中说明恢复结果。
+3. 全部成功后优雅退出（与“退出”相同：保存窗口位置、释放数据目录锁），再以相同命令行参数启动新版本。
+4. 新进程启动时删除安装目录中的 `<发布包文件名>.old-<版本>` 与 `.new-<版本>` 文件（只删除这种命名的文件；旧进程尚未完全退出时每 3 秒重试，最多 10 次），删除结果记入 `update` 分类日志。
+
+## 6. 可复现构建
 
 - **工具链**：`rust-toolchain.toml` 只固定通道（stable）与目标；发布说明记录实际的 `rustc -V` 与 `cargo -V`，复现时用 `rustup toolchain install <版本>` 并以 `cargo +<版本>` 构建。
 - **依赖**：所有 cargo 命令都带 `--locked`，依赖版本与校验和完全取自已提交的 `Cargo.lock`。

@@ -142,12 +142,15 @@ trait GameBackend: Send + Sync {
   "monitor": { "enabled": false, "interval_secs": 5 },
   "network": { "enabled": true },
   "adapt": { "sources": [] },
-  "window": { "x": null, "y": null, "width": 1280, "height": 800, "maximized": false },
-  "writes": { "allow_online": false }
+  "window": { "x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": false },
+  "writes": { "allow_online": false },
+  "update": { "repository": "", "auto_check": false },
+  "hotkeys": { "toggle_window": null }
 }
 ```
 
 - `language` 为 `null` 时，使用 `catalog-spec.md` 规定的默认语言。
+- `update`、`hotkeys` 与 `window.close_to_tray`（M9a）的含义见 `m9-spec.md` 第 1.1、2 节与 `api.md` 第 11 节。`repository` 为空时不检查更新；`toggle_window` 保存为规范写法（如 `Ctrl+Alt+D`）。两者都可按区块重置。
 - `writes.allow_online`（M7，`write-spec.md` 1.2）默认 `false`。`POST /api/v1/settings` 把它从 `false` 改为 `true` 时，请求必须带 `confirm_allow_online: true`，否则返回 400；改动记入操作日志（事件 `allow_online_enabled`）。可按区块 `writes` 重置。
 - `network.enabled = false` 与命令行 `--offline` 等效，可以随时切换。
 - 远程来源列表默认为空，因此默认配置下程序不发出任何网络请求（见 `privacy.md`）。
