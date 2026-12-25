@@ -75,6 +75,77 @@ fn prefix_errors(errors: Vec<RuleError>, prefix: &str) -> Vec<RuleError> {
         .collect()
 }
 
+/// 按装备复制规则（M11a，`docs/m11a-spec.md` 第 4 节）：复制 `source_id` 规则，生成新 id，
+/// 把 `filter.equip_slots` 设为 `[equip_slot]`、`filter.equip_owner` 设为角色/仆从（`Minion` 为仆从），
+/// 其余字段（容器、品质、职业、等级、词条条件、动作等）保留。返回新文档、新规则 id 与下标。
+pub fn copy_for_equipment(
+    rules: &RuleSet,
+    source_id: &str,
+    equip_slot: &str,
+    name: Option<&str>,
+) -> Result<(RuleSet, String, usize), AppError> {
+    let Some(source) = rules.rules.iter().find(|r| r.id == source_id) else {
+        return Err(AppError::InvalidRequest(format!(
+            "找不到要复制的规则 {source_id}"
+        )));
+    };
+    let mut document = to_value(rules)?;
+    let existing: BTreeSet<String> = rules.rules.iter().map(|r| r.id.clone()).collect();
+    let mut new_id = String::new();
+    for suffix in 1..10_000u32 {
+        let tail = if suffix == 1 {
+            "-copy".to_owned()
+        } else {
+            format!("-copy{suffix}")
+        };
+        let room = MAX_ID_LEN.saturating_sub(tail.len());
+        let base: String = source.id.chars().take(room).collect();
+        let candidate = format!("{base}{tail}");
+        if !existing.contains(&candidate) {
+            new_id = candidate;
+            break;
+        }
+    }
+    if new_id.is_empty() {
+        return Err(AppError::Conflict("无法生成新的规则 id".to_owned()));
+    }
+    let new_name = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => n.to_owned(),
+        None => {
+            let suffix = format!("（{equip_slot}）");
+            let room = 64usize.saturating_sub(suffix.chars().count());
+            format!(
+                "{}{suffix}",
+                source.name.chars().take(room).collect::<String>()
+            )
+        }
+    };
+    let mut rule_value = serde_json::to_value(source)
+        .map_err(|e| AppError::Internal(format!("规则序列化失败：{e}")))?;
+    if let Value::Object(map) = &mut rule_value {
+        map.insert("id".to_owned(), Value::String(new_id.clone()));
+        map.insert("name".to_owned(), Value::String(new_name));
+        if let Some(Value::Object(filter)) = map.get_mut("filter") {
+            filter.insert(
+                "equip_slots".to_owned(),
+                Value::Array(vec![Value::String(equip_slot.to_owned())]),
+            );
+            let owner = if equip_slot == "Minion" {
+                "minion"
+            } else {
+                "character"
+            };
+            filter.insert("equip_owner".to_owned(), Value::String(owner.to_owned()));
+        }
+    }
+    let list = rules_array(&mut document)?;
+    list.push(rule_value);
+    let index = list.len() - 1;
+    let parsed = RuleSet::from_value(&Value::Object(document))
+        .map_err(|errors| AppError::RuleInvalid(remap_rule_errors(errors, index, "rule")))?;
+    Ok((parsed, new_id, index))
+}
+
 /// 新增或按 `id` 替换一条规则，返回新文档与该规则的下标。
 pub fn upsert(rules: &RuleSet, rule: &Value) -> Result<(RuleSet, usize), AppError> {
     let mut document = to_value(rules)?;

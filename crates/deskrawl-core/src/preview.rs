@@ -205,7 +205,8 @@ fn named(catalog: &EnumCatalog, kind: EnumKind, value: i32) -> Named {
     }
 }
 
-fn item_view(slot: &Slot, catalog: &EnumCatalog) -> ItemView {
+/// 构造格子的物品视图（附枚举常量名），供角色面板等复用。
+pub fn item_view(slot: &Slot, catalog: &EnumCatalog) -> ItemView {
     let definition = slot.item.as_ref().map(|d| DefinitionView {
         asset: d.asset.clone(),
         item_type: named(catalog, EnumKind::ItemType, d.item_type),

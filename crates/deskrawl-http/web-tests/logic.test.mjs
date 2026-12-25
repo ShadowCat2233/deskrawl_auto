@@ -13,9 +13,15 @@ import {
   clampHits,
   conditionText,
   describePath,
+  draftFromRule,
   documentWarnings,
   emptyRule,
   enumOptions,
+  equipOwnerText,
+  equipSlotText,
+  formatPower,
+  powerDeltaText,
+  powerScoreText,
   errorFromResponse,
   errorSummary,
   filterActive,
@@ -496,5 +502,40 @@ describe("M10a 非装备品类、图标与运行时配色", () => {
     assert.doesNotMatch(css, /javascript/);
     assert.match(css, /--black-mist: #112233;/);
     assert.equal(buildRarityThemeCss({ enums: { rarity: [] }, rarity_colors: {} }), "");
+  });
+});
+
+describe("角色页与装备归属（M11a）", () => {
+  it("装备归属文本与草稿往返", () => {
+    assert.equal(equipOwnerText("character"), "角色装备");
+    assert.equal(equipOwnerText("minion"), "仆从装备");
+    assert.equal(equipOwnerText(null), "不限");
+    const rule = emptyRule("r-abc123");
+    assert.equal(rule.filter.equip_owner, null);
+    rule.filter.equip_owner = "minion";
+    const submitted = ruleFromDraft(rule);
+    assert.equal(submitted.filter.equip_owner, "minion");
+    assert.equal(ruleFromDraft(emptyRule("r-000001")).filter.equip_owner, null);
+    const old = draftFromRule({ ...rule, filter: { ...rule.filter } });
+    assert.equal(old.filter.equip_owner, "minion");
+    delete old.filter.equip_owner;
+    assert.equal(draftFromRule(old).filter.equip_owner, null);
+  });
+
+  it("槽位中文名与参考战力格式化", () => {
+    assert.equal(equipSlotText("Ring1"), "戒指 1");
+    assert.equal(equipSlotText("Ring2"), "戒指 2");
+    assert.equal(equipSlotText("Minion"), "仆从装备");
+    assert.equal(equipSlotText("Unknown"), "Unknown");
+    assert.equal(formatPower(12.345), "12.35");
+    assert.equal(formatPower(Number.NaN), "—");
+    assert.equal(powerDeltaText(3.456), "+3.46");
+    assert.equal(powerDeltaText(-1.2), "-1.2");
+    assert.equal(powerDeltaText(0), "±0");
+    assert.equal(
+      powerScoreText({ offense: 10, defense: 20, total: 30, counted: 2, uncounted: 1 }),
+      "合计 30（进攻 10，防御 20；未计入 1 条）",
+    );
+    assert.equal(powerScoreText(null), "—");
   });
 });

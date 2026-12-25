@@ -22,7 +22,8 @@ use deskrawl_core::{
     ItemDef, Slot, Snapshot,
 };
 use deskrawl_game::{
-    ByteOutcome, ByteWrite, GameStatus, LockField, LockSlot, SaveState, uid_digest,
+    ByteOutcome, ByteWrite, CharacterEquipment, GameStatus, LockField, LockSlot, SaveState,
+    uid_digest,
 };
 use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
 use deskrawl_steam::{SteamConfig, TlsRoots as SteamRoots};
@@ -306,6 +307,10 @@ pub struct FakeBackend {
     pub game_dir_override: Mutex<Option<PathBuf>>,
     /// 本机模式发现的 `actions.json`。
     pub local_actions: Mutex<Option<Result<deskrawl_exec_proto::ActionsFile, String>>>,
+    /// 覆盖 `enum_catalog()` 返回的枚举目录（M11a 测试用）。
+    pub catalog_override: Mutex<Option<EnumCatalog>>,
+    /// 模拟的角色已穿戴装备（M11a）。
+    pub character: Mutex<Option<CharacterEquipment>>,
 }
 
 impl FakeBackend {
@@ -386,7 +391,17 @@ impl GameBackend for FakeBackend {
 
     fn enum_catalog(&self) -> Result<EnumCatalog, AppError> {
         self.require()?;
-        Ok(enum_catalog())
+        Ok(self
+            .catalog_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(enum_catalog))
+    }
+
+    fn character_equipment(&self) -> Result<CharacterEquipment, AppError> {
+        self.require()?;
+        Ok(self.character.lock().unwrap().clone().unwrap_or_default())
     }
 
     fn item_catalog(&self) -> Result<ItemCatalog, AppError> {

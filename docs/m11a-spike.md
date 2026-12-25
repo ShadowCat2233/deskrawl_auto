@@ -5,10 +5,10 @@
 配套探针：`crates/deskrawl-game/examples/character_probe.rs`（只读，输出仅到控制台）。
 
 ```
-cargo run -p deskrawl-game --example character_probe -- [--game <游戏目录>] [--pid <PID>] [--items <EquipSlotType>]
+cargo run -p deskrawl-game --example character_probe -- [--game <游戏目录>] [--pid <PID>] [--items <EquipSlotType>] [--power]
 ```
 
-`--items` 仅列出指定 `EquipSlotType` 的全部物品定义（资源名、类型、基础品质、固定词条数），用于构造复核夹具。
+`--items` 仅列出指定 `EquipSlotType` 的全部物品定义（资源名、类型、基础品质、固定词条数），用于构造复核夹具；`--power` 列出角色面板 `EquipmentUI` 的三个静态属性权重表（条件增伤权重，非完整战力公式）。
 
 ## 1. 范围与结论摘要
 

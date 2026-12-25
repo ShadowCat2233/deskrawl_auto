@@ -31,6 +31,7 @@ mod eval;
 mod item_catalog;
 pub mod market;
 mod model;
+pub mod power;
 mod preview;
 mod reach;
 mod rules;
@@ -46,12 +47,13 @@ pub use item_catalog::{
 pub use model::{
     Affix, Container, ContainerKind, Instance, InstanceState, ItemDef, Slot, Snapshot,
 };
+pub use power::{PowerComparison, PowerScore, compare_affixes, score_affixes, stat_weight};
 pub use preview::{
     AffixView, DefinitionView, Flags, InstanceView, InvalidRule, ItemView, Named, Preview,
-    RuleCount, RuleExplanation, SlotPreview, Totals, label_preview, preview,
+    RuleCount, RuleExplanation, SlotPreview, Totals, item_view, label_preview, preview,
 };
 pub use reach::{max_hits, observed_capacity, rule_capacity, single_affix_masks};
 pub use rules::{
-    Action, CAPACITY_RANGE, Filter, LevelRange, MAX_ID_LEN, MAX_NAME_CHARS, MAX_RULES, MAX_STATS,
-    Op, RULES_SCHEMA, Rule, RuleSet, StatCondition,
+    Action, CAPACITY_RANGE, EquipOwner, Filter, LevelRange, MAX_ID_LEN, MAX_NAME_CHARS, MAX_RULES,
+    MAX_STATS, Op, RULES_SCHEMA, Rule, RuleSet, StatCondition,
 };

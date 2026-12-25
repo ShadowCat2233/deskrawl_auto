@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::compile::CompiledRule;
 use crate::model::{ContainerKind, InstanceState, Slot};
+use crate::rules::EquipOwner;
 
 /// 单条规则对单个格子的判定结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +73,8 @@ pub enum Subject {
     ItemType,
     /// 装备部位。
     EquipSlot,
+    /// 装备归属（角色装备 / 仆从装备）。
+    EquipOwner,
     /// 职业。
     Class,
     /// 装备实例存在。
@@ -210,6 +213,14 @@ pub fn evaluate(rule: &CompiledRule, container: ContainerKind, slot: &Slot) -> E
     if !rule.equip_slots.is_empty() {
         let ok = rule.equip_slots.contains(&i64::from(item.equip_slot));
         acc.push(Subject::EquipSlot, Tri::from_bool(ok));
+    }
+    if let Some(owner) = rule.equip_owner {
+        let actual = if Some(i64::from(item.equip_slot)) == rule.minion_equip_slot {
+            EquipOwner::Minion
+        } else {
+            EquipOwner::Character
+        };
+        acc.push(Subject::EquipOwner, Tri::from_bool(actual == owner));
     }
     if let Some(mask) = rule.class_mask {
         acc.push(

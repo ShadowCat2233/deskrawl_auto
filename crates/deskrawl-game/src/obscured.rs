@@ -96,6 +96,101 @@ pub fn decode_raw(raw: &[u8], layout: &ObscuredFloatLayout) -> Option<Result<f32
     ))
 }
 
+/// `ObscuredInt` 的解码（M11a，`docs/m11a-spike.md` 第 5 节）：`value = (hidden - key) ^ key`，
+/// 校验与 `ObscuredFloat` 相同（对 4 字节做变体 FNV-1a，最低位置 1）。
+pub fn decode_int(hash: u32, hidden: u32, key: u32) -> Result<i32, IntegrityError> {
+    if hash == 0 && hidden == 0 && key == 0 {
+        return Ok(0);
+    }
+    let bits = hidden.wrapping_sub(key) ^ key;
+    let computed = integrity_hash(bits);
+    if computed != hash {
+        return Err(IntegrityError {
+            stored: hash,
+            computed,
+        });
+    }
+    Ok(bits as i32)
+}
+
+/// `ObscuredInt` 的加密（解码的逆运算，用于测试）：返回 `(校验值, 隐藏值)`。
+pub fn encrypt_int(value: i32, key: u32) -> (u32, u32) {
+    let bits = value as u32;
+    (integrity_hash(bits), (bits ^ key).wrapping_add(key))
+}
+
+/// `ObscuredLong` 的校验值：低 4 字节的变体 FNV 结果算术右移 2 位，异或高 4 字节的变体 FNV
+/// 结果（最低位置 1）。
+pub fn integrity_hash_long(bits: u64) -> u32 {
+    let bytes = bits.to_le_bytes();
+    let mut low = HASH_BASIS;
+    for byte in &bytes[..4] {
+        low = (low ^ u32::from(*byte)).wrapping_mul(HASH_PRIME);
+    }
+    let mut high = HASH_BASIS;
+    for byte in &bytes[4..] {
+        high = (high ^ u32::from(*byte)).wrapping_mul(HASH_PRIME);
+    }
+    (((low as i32) >> 2) as u32) ^ (high | 1)
+}
+
+/// `ObscuredLong` 的解码：与 `ObscuredInt` 相同的 `(hidden - key) ^ key`，校验方式见上。
+pub fn decode_long(hash: u32, hidden: u64, key: u64) -> Result<i64, IntegrityError> {
+    if hash == 0 && hidden == 0 && key == 0 {
+        return Ok(0);
+    }
+    let bits = hidden.wrapping_sub(key) ^ key;
+    let computed = integrity_hash_long(bits);
+    if computed != hash {
+        return Err(IntegrityError {
+            stored: hash,
+            computed,
+        });
+    }
+    Ok(bits as i64)
+}
+
+/// `ObscuredLong` 的加密（解码的逆运算，用于测试）：返回 `(校验值, 隐藏值)`。
+pub fn encrypt_long(value: i64, key: u64) -> (u32, u64) {
+    let bits = value as u64;
+    (integrity_hash_long(bits), (bits ^ key).wrapping_add(key))
+}
+
+/// `ObscuredDouble` 的校验值：位模式的中间 32 位加常量，再加高低 32 位异或值的 31 倍。
+fn integrity_hash_double(bits: u64) -> u32 {
+    let lo = bits as u32;
+    let hi = (bits >> 32) as u32;
+    let mid = ((bits >> 16) & 0xFFFF_FFFF) as u32;
+    mid.wrapping_add(0x7E37_79B9)
+        .wrapping_add((hi ^ lo).wrapping_mul(0x1F))
+}
+
+/// `ObscuredDouble` 的解码（M11a）：隐藏值 8 字节按 `[1,0,2,3,7,4,6,5]` 置换后与密钥异或。
+pub fn decode_double(hash: u32, hidden: u64, key: u64) -> Result<f64, IntegrityError> {
+    if hash == 0 && hidden == 0 && key == 0 {
+        return Ok(0.0);
+    }
+    let p = hidden.to_le_bytes();
+    let q = [p[1], p[0], p[2], p[3], p[7], p[4], p[6], p[5]];
+    let bits = u64::from_le_bytes(q) ^ key;
+    let computed = integrity_hash_double(bits);
+    if computed != hash {
+        return Err(IntegrityError {
+            stored: hash,
+            computed,
+        });
+    }
+    Ok(f64::from_bits(bits))
+}
+
+/// `ObscuredDouble` 的加密（解码的逆运算，用于测试）：返回 `(校验值, 隐藏值)`。
+pub fn encrypt_double(value: f64, key: u64) -> (u32, u64) {
+    let bits = value.to_bits();
+    let q = (bits ^ key).to_le_bytes();
+    let p = [q[1], q[0], q[2], q[3], q[5], q[7], q[6], q[4]];
+    (integrity_hash_double(bits), u64::from_le_bytes(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +245,43 @@ mod tests {
     #[test]
     fn default_struct_is_zero() {
         assert_eq!(decode(0, 0, 0).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn integer_types_round_trip() {
+        for (value, key) in [(1i32, 0x78E8_893Fu32), (-42, 1), (1_000_000, 0xDEAD_BEEF)] {
+            let (hash, hidden) = encrypt_int(value, key);
+            assert_eq!(decode_int(hash, hidden, key).unwrap(), value);
+            assert!(decode_int(hash ^ 0x10, hidden, key).is_err());
+            assert_eq!(decode_int(0, 0, 0).unwrap(), 0);
+        }
+        for (value, key) in [(0i64, 0x1234_5678_9ABCu64), (-7, 3), (i64::MAX, 1)] {
+            let (hash, hidden) = encrypt_long(value, key);
+            assert_eq!(decode_long(hash, hidden, key).unwrap(), value);
+            assert!(decode_long(hash ^ 1, hidden, key).is_err());
+            assert_eq!(decode_long(0, 0, 0).unwrap(), 0);
+        }
+        for (value, key) in [
+            (0.05f64, 0xABCDu64),
+            (10.0, 0),
+            (-3.5, 0x1122_3344_5566_7788),
+        ] {
+            let (hash, hidden) = encrypt_double(value, key);
+            assert_eq!(
+                decode_double(hash, hidden, key).unwrap().to_bits(),
+                value.to_bits()
+            );
+            assert!(decode_double(hash ^ 2, hidden, key).is_err());
+            assert_eq!(decode_double(0, 0, 0).unwrap(), 0.0);
+        }
+    }
+
+    #[test]
+    fn integer_algorithms_match_disassembly() {
+        // ObscuredInt：value = (hidden - key) ^ key，校验与 Float 相同。
+        let (hash, hidden) = encrypt_int(1, 0x78E8_893F);
+        assert_eq!(hidden.wrapping_sub(0x78E8_893F) ^ 0x78E8_893F, 1);
+        assert_eq!(integrity_hash(1), hash);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use crate::catalog::{EnumCatalog, EnumKind};
 use crate::error::RuleError;
 use crate::model::ContainerKind;
-use crate::rules::{Action, LevelRange, Op, Rule, RuleSet, StatCondition};
+use crate::rules::{Action, EquipOwner, LevelRange, Op, Rule, RuleSet, StatCondition};
 
 /// 编译后的词条条件。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,6 +57,10 @@ pub struct CompiledRule {
     pub locked: Option<bool>,
     /// 远古标志。
     pub ancient: Option<bool>,
+    /// 装备归属；`None` 不限。
+    pub equip_owner: Option<EquipOwner>,
+    /// 仆从装备的部位枚举值（判定装备归属时使用）；枚举目录中没有 `Minion` 时为 `None`。
+    pub minion_equip_slot: Option<i64>,
     /// 词条条件。
     pub stats: Vec<CompiledCondition>,
     /// 至少命中的条件数。
@@ -166,6 +170,13 @@ fn compile_rule(rule: &Rule, catalog: &EnumCatalog, path: &str) -> CompiledEntry
             compile_condition(c, catalog, &format!("{path}.stats[{i}]"), &mut errors)
         })
         .collect();
+    let minion_equip_slot = catalog.value_of(EnumKind::EquipSlot, "Minion");
+    if filter.equip_owner.is_some() && minion_equip_slot.is_none() {
+        errors.push(RuleError::new(
+            format!("{path}.filter.equip_owner"),
+            "枚举目录中没有装备部位 Minion，无法按装备归属判定",
+        ));
+    }
     let status = if errors.is_empty() {
         RuleStatus::Valid(CompiledRule {
             containers: filter.containers.clone(),
@@ -176,6 +187,8 @@ fn compile_rule(rule: &Rule, catalog: &EnumCatalog, path: &str) -> CompiledEntry
             level: filter.level,
             locked: filter.locked,
             ancient: filter.ancient,
+            equip_owner: filter.equip_owner,
+            minion_equip_slot,
             stats,
             min_hits: rule.min_hits,
         })

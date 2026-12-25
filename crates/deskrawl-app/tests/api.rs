@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 56] = [
+const ENDPOINTS: [(&str, &str); 58] = [
     ("GET", "/api/v1/state"),
     ("GET", "/api/v1/events"),
     ("POST", "/api/v1/game/connect"),
@@ -21,8 +21,10 @@ const ENDPOINTS: [(&str, &str); 56] = [
     ("GET", "/api/v1/game/snapshot"),
     ("GET", "/api/v1/catalog"),
     ("GET", "/api/v1/catalog/icon/fake"),
+    ("GET", "/api/v1/character"),
     ("GET", "/api/v1/rules"),
     ("POST", "/api/v1/rules/save"),
+    ("POST", "/api/v1/rules/copy"),
     ("POST", "/api/v1/rules/delete"),
     ("POST", "/api/v1/rules/reorder"),
     ("POST", "/api/v1/rules/import"),

@@ -81,6 +81,8 @@ fn random_rule(rng: &mut Rng) -> CompiledRule {
         level,
         locked: rng.chance(1, 4).then(|| rng.chance(1, 2)),
         ancient: rng.chance(1, 4).then(|| rng.chance(1, 2)),
+        equip_owner: None,
+        minion_equip_slot: None,
         stats,
         min_hits,
     }
@@ -365,6 +367,8 @@ fn base_rule() -> CompiledRule {
         level: LevelRange::default(),
         locked: None,
         ancient: None,
+        equip_owner: None,
+        minion_equip_slot: None,
         stats: Vec::new(),
         min_hits: 0,
     }

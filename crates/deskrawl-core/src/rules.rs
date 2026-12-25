@@ -101,6 +101,34 @@ impl Action {
     }
 }
 
+/// 装备归属（M11a）：装备部位为 `Minion` 的是仆从装备，其余为角色装备。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EquipOwner {
+    /// 角色装备。
+    Character,
+    /// 仆从装备（部位 `EquipSlotType.Minion`）。
+    Minion,
+}
+
+impl EquipOwner {
+    /// 文档中的名称。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EquipOwner::Character => "character",
+            EquipOwner::Minion => "minion",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "character" => Some(EquipOwner::Character),
+            "minion" => Some(EquipOwner::Minion),
+            _ => None,
+        }
+    }
+}
+
 /// 过滤条件。列表为空表示不限。
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Filter {
@@ -120,6 +148,9 @@ pub struct Filter {
     pub locked: Option<bool>,
     /// 远古标志；`None` 不限。
     pub ancient: Option<bool>,
+    /// 装备归属（M11a）：`character` 只匹配角色装备，`minion` 只匹配仆从装备，`None` 不限。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equip_owner: Option<EquipOwner>,
 }
 
 /// 等级区间（闭区间，`None` 表示该侧不限）。
@@ -597,7 +628,7 @@ impl Parser {
                 "locked",
                 "ancient",
             ],
-            &[],
+            &["equip_owner"],
         )?;
         let containers_path = join(path, "containers");
         let containers = self
@@ -628,6 +659,24 @@ impl Parser {
             .and_then(|v| self.level(v, &join(path, "level")));
         let locked = self.optional_bool(map.get("locked"), &join(path, "locked"));
         let ancient = self.optional_bool(map.get("ancient"), &join(path, "ancient"));
+        let owner_path = join(path, "equip_owner");
+        let equip_owner = match map.get("equip_owner") {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(name)) => match EquipOwner::from_name(name) {
+                Some(owner) => Some(Some(owner)),
+                None => {
+                    self.err(
+                        &owner_path,
+                        format!("未知装备归属 {name}，应为 character 或 minion"),
+                    );
+                    None
+                }
+            },
+            Some(other) => {
+                self.expected(&owner_path, "字符串或 null", other);
+                None
+            }
+        };
         Some(Filter {
             containers: containers?,
             item_types: item_types?,
@@ -637,6 +686,7 @@ impl Parser {
             level: level?,
             locked: locked?,
             ancient: ancient?,
+            equip_owner: equip_owner?,
         })
     }
 

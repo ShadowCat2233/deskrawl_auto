@@ -4,6 +4,7 @@ import * as api from "./api.js";
 import { button, confirmDialog, el, icon, replace, toast } from "./dom.js";
 import { documentWarnings, errorSummary, gameStatusText } from "./logic.js";
 import { createInventory } from "./view-inventory.js";
+import { createCharacter } from "./view-character.js";
 import { createRules } from "./view-rules.js";
 import { createAdapt } from "./view-adapt.js";
 import { createLogs } from "./view-logs.js";
@@ -12,13 +13,15 @@ import { createSettings } from "./view-settings.js";
 import { createManaged } from "./view-managed.js";
 import { createSteam } from "./view-steam.js";
 
-const TABS = ["inventory", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
+const TABS = ["inventory", "character", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
   catalog: null,
   snapshot: null,
   snapshotError: null,
+  character: null,
+  characterError: null,
   rules: null,
   settings: null,
   update: null,
@@ -85,6 +88,19 @@ const ctx = {
       }
     }
     notify("snapshot");
+  },
+  async loadCharacter() {
+    try {
+      store.character = await api.get("/character");
+      store.characterError = null;
+    } catch (err) {
+      store.character = null;
+      store.characterError = err instanceof api.ApiError ? err.info : null;
+      if (!(err instanceof api.ApiError && err.info.code === "not_connected")) {
+        reportError(err, "读取角色装备失败：");
+      }
+    }
+    notify("character");
   },
   async loadRules() {
     try {
@@ -300,12 +316,15 @@ function applyState(state) {
     } else {
       store.catalog = null;
       store.snapshot = null;
+      store.character = null;
       notify("catalog");
       notify("snapshot");
+      notify("character");
     }
   }
   if (status === "connected" && (snapshotAt !== lastSnapshotAt || language !== lastLanguage)) {
     ctx.loadSnapshot();
+    ctx.loadCharacter();
   }
   if (catalogStatus === "ready" && store.catalog && language !== lastLanguage) {
     ctx.loadCatalog();
@@ -326,6 +345,7 @@ function handleEvent(name, data) {
       if (catalogStatus === "ready") {
         ctx.loadCatalog();
         ctx.loadSnapshot();
+        ctx.loadCharacter();
       }
     }
   } else if (name === "operation") {
@@ -372,6 +392,7 @@ async function start() {
   }
   setupTabs();
   views.inventory = createInventory(ctx, document.getElementById("panel-inventory"));
+  views.character = createCharacter(ctx, document.getElementById("panel-character"));
   views.rules = createRules(ctx, document.getElementById("panel-rules"));
   views.managed = createManaged(ctx, document.getElementById("panel-managed"));
   views.steam = createSteam(ctx, document.getElementById("panel-steam"));

@@ -142,12 +142,13 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | POST | `/api/v1/game/launch`、`/game/close` | M10c | `{confirm:true}`：通过 `steam://rungameid/<AppID>` 启动或向主窗口发 `WM_CLOSE`（保存中拒绝） |
 | GET | `/api/v1/catalog` | M5 | 装备、词条、部位、词条池；M10a 增加 `rarity_colors`（品质配色）与 `categories`（非装备细分类列表） |
 | GET | `/api/v1/catalog/icon/{asset}` | M10a | 运行时提取的物品图标 PNG（需令牌，严格校验合法资源名并拒绝路径穿越，缺失返回 404） |
+| GET | `/api/v1/character` | M11a | 角色已穿戴装备、基础信息与换装参考战力（见第 14 节） |
 | GET | `/api/v1/rules` | M5 | 规则列表 |
 | POST | `/api/v1/rules/save` | M5 | 规则对象 → `{rule}`；含命中门槛可达性校验 |
 | POST | `/api/v1/rules/delete` | M5 | `{ids, equipment_key}` → `{deleted}`，全部成功或全部不变 |
 | POST | `/api/v1/rules/import` | M5 | `{payload, enabled}` → `{imported}` |
 | GET | `/api/v1/rules/export` | M5 | 规则文件 |
-| POST | `/api/v1/rules/copy` | M5 | `{source_key, target_key, rule_ids?, replace?, expected_target_ids?}` → `{copied, skipped, replaced}` |
+| POST | `/api/v1/rules/copy` | M11a | 已实现，见第 14 节：按装备复制规则 `{rule_id, equip_slot, name?, expected_revision}` |
 | POST | `/api/v1/rules/preview` | M5 | `{rule}` → 当前快照中命中的物品 |
 | POST | `/api/v1/inventory/lock`、`/unlock` | M7 | 已实现，见第 10 节 |
 | POST | `/api/v1/rules/apply` | M7 | 已实现，见第 10 节 |
@@ -388,3 +389,21 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 - 回执与 M7 同目录、同 ID 格式，`GET /api/v1/receipts` 一并列出：`{schema, id, mode:"apply", source:"steam", action:"sell"|"cancel_listing", steam:{account:<打码 SteamID>, app_id, currency}, items:[{action:{kind:"sell", assetid, buyer_price, seller_price, steam_fee, publisher_fee} | {kind:"cancel_listing", listing_id}, outcome, error, started_at, finished_at}], summary, outcome, persistence:"not_applicable", error, started_at, finished_at}`。不含 Cookie、完整 SteamID、物品名称或 `contextid`。开始时写出 `outcome: "running"`、各项 `pending` 的回执，每项完成后重写。Steam 回执不计入 M7 的首次写入限制（`writes.applied_before`）。
 - 错误码：`steam_login_required`（未登录，或 Steam 返回 401/403/重定向到登录页，此时状态中 `session_valid` 变为 `false`）、`steam_not_ready`、`stale_preview`、`steam_rate_limited`（429 后 60 秒内不再请求，`retry_after` 为剩余秒数）、`steam_failed`（网络错误、非预期状态码、无法解析、被 Steam 拒绝或重定向到白名单以外，`detail` 中给出接口名与 Steam 的提示，不含 Cookie）。
 - 日志类别 `steam`：`login_opened`、`logged_in`、`login_failed`、`logged_out`、`session_invalid`、`inventory_fetched`、`quotes_fetched`、`sell_item`、`cancel_item`、`batch`、`webview_clear_failed`；账号只记打码的 `account`。
+
+## 14. M11a：角色已穿戴装备、换装参考战力与按装备复制规则
+
+行为以 `m11a-spec.md` 为准，本节是接口契约。
+
+### 14.1 `GET /api/v1/character`
+
+需要已连接（否则 `409 not_connected`）。响应：
+
+- `hero`：`{class, primary_stat, level, max_hp, current_hp, max_mana, current_mana}`；`class` 为 `{value, name, label}`（`HeroClass` 位标志数值），`primary_stat` 为 `{value, name}`（如 `Strength`），读不到时为 `null`。
+- `slots`：13 个槽位，按 `AllSlots` 顺序：`{slot, slot_value, uid, name, asset, category, owner, definition, instance_state, instance, power}`；空槽只有 `{slot, slot_value, uid:null, item:null}`。`owner` 为 `character` 或 `minion`（部位为 `Minion`）；`definition` 为 `{item_type, equip_slot, base_rarity, classes}`（前三项为 `{value, name, label}`）；`instance` 为 `{item_level, rarity, locked, upgrade_level, is_ancient, is_black_mist, affixes}`，词条为 `{stat:{value,name}, stat_label, kind:{value,name}, value}`；`power` 为 `{offense, defense, total, counted, uncounted}`。
+- `candidates`：背包/仓库中可换装的候选装备 `{container, index, name, asset, category, owner, comparisons}`；`comparisons[]` 为 `{slot, current, candidate, delta}`；部位 `Ring` 分别与 `Ring1`、`Ring2` 两个槽位独立比较。
+- `issues`：各部分读取失败的原因；`disclaimer`：参考战力仅供参考、不模拟特殊装备效果的中文说明。
+- 规则筛选新增可选字段 `filter.equip_owner`：`character`、`minion` 或 `null`/省略（不限）；旧规则文档不需要迁移。
+
+### 14.2 `POST /api/v1/rules/copy`
+
+请求 `{rule_id, equip_slot, name?, expected_revision}`，响应 `{rule, revision}`：复制来源规则追加到末尾，新 id 依次为 `<来源 id>-copy`、`-copy2`…；`filter.equip_slots` 设为 `[equip_slot]`，`filter.equip_owner` 为 `character`（`Minion` 时为 `minion`）；`name` 缺省为 `来源名称（equip_slot）`。找不到来源规则 `400 invalid_request`；校验失败 `400 rule_invalid`；`expected_revision` 不匹配 `409 conflict`。日志类别 `rules`，事件 `rule_copied`。

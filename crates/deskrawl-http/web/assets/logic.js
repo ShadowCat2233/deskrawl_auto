@@ -35,6 +35,7 @@ const SUBJECT_TEXT = {
   item: "物品数据",
   item_type: "物品类型",
   equip_slot: "装备部位",
+  equip_owner: "装备归属",
   class: "职业",
   instance: "装备实例",
   rarity: "品质",
@@ -52,6 +53,7 @@ const FIELD_TEXT = {
   containers: "容器",
   item_types: "物品类型",
   equip_slots: "装备部位",
+  equip_owner: "装备归属",
   rarities: "品质",
   classes: "职业",
   level: "等级",
@@ -409,6 +411,66 @@ export function observedCapacity(slots) {
   return out;
 }
 
+// 装备归属（M11a）：`character` 角色装备、`minion` 仆从装备、空值不限。
+export const EQUIP_OWNERS = [
+  { value: "", label: "不限" },
+  { value: "character", label: "角色装备" },
+  { value: "minion", label: "仆从装备" },
+];
+
+export function equipOwnerText(owner) {
+  const found = EQUIP_OWNERS.find((o) => o.value === (owner ?? ""));
+  return found ? found.label : String(owner ?? "");
+}
+
+// 装备槽位中文名（EquipSlotId 与 EquipSlotType 共用；Ring1/Ring2 为双戒指槽）。
+const SLOT_TEXT = {
+  Weapon: "武器",
+  Helm: "头盔",
+  Chest: "胸甲",
+  Pants: "腿甲",
+  Boots: "靴子",
+  Belt: "腰带",
+  Ring: "戒指",
+  Ring1: "戒指 1",
+  Ring2: "戒指 2",
+  Necklace: "项链",
+  Shoulder: "护肩",
+  Gloves: "手套",
+  Back: "披风",
+  Minion: "仆从装备",
+};
+
+export function equipSlotText(slot) {
+  return SLOT_TEXT[slot] ?? String(slot ?? "");
+}
+
+// 参考战力数值显示：保留最多两位小数；无效时显示“—”。
+export function formatPower(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "—";
+  }
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? "0" : String(rounded);
+}
+
+// 换装参考分变化：正数带 +，0 显示 ±0。
+export function powerDeltaText(delta) {
+  if (typeof delta !== "number" || !Number.isFinite(delta) || Math.abs(delta) < 0.005) {
+    return "±0";
+  }
+  return `${delta > 0 ? "+" : ""}${formatPower(delta)}`;
+}
+
+// 参考战力摘要，例如“合计 53.2（进攻 33，防御 20.2；未计入 1 条）”。
+export function powerScoreText(power) {
+  if (!power) {
+    return "—";
+  }
+  const extra = power.uncounted > 0 ? `；未计入 ${power.uncounted} 条` : "";
+  return `合计 ${formatPower(power.total)}（进攻 ${formatPower(power.offense)}，防御 ${formatPower(power.defense)}${extra}）`;
+}
+
 // 枚举下拉选项：`[{name, label}]`，保持目录顺序；`extra` 中目录没有的名称追加在后面。
 export function enumOptions(entries, extra = []) {
   const out = (entries ?? []).map((e) => ({ name: e.name, label: e.label || e.name }));
@@ -455,6 +517,7 @@ export function emptyRule(id) {
       level: { min: null, max: null },
       locked: null,
       ancient: null,
+      equip_owner: null,
     },
     stats: [],
     min_hits: 0,
@@ -491,6 +554,7 @@ export function ruleFromDraft(draft) {
       level: { min: numberOrNull(filter.level.min), max: numberOrNull(filter.level.max) },
       locked: filter.locked,
       ancient: filter.ancient,
+      equip_owner: filter.equip_owner || null,
     },
     stats: draft.stats.map((s) => {
       const out = { stat: s.stat, kind: s.kind || null, op: s.op, value: numberOrNull(s.value) };
@@ -503,9 +567,13 @@ export function ruleFromDraft(draft) {
   };
 }
 
-// 深拷贝规则作为草稿。
+// 深拷贝规则作为草稿；旧规则缺少 `equip_owner` 时补成 `null`（不限）。
 export function draftFromRule(rule) {
-  return JSON.parse(JSON.stringify(rule));
+  const draft = JSON.parse(JSON.stringify(rule));
+  if (draft?.filter && draft.filter.equip_owner === undefined) {
+    draft.filter.equip_owner = null;
+  }
+  return draft;
 }
 
 // 命中数量步进：限制在 0…条件数之间。

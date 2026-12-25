@@ -1,6 +1,7 @@
 // 规则页：规则列表（排序、启用、有效性）、编辑器、预览、词条容量、导入导出。
 
 import { ApiError } from "./api.js";
+import { EQUIP_OWNERS } from "./logic.js";
 import { button, confirmDialog, el, field, icon, replace, select, toast } from "./dom.js";
 import {
   ACTIONS,
@@ -15,6 +16,7 @@ import {
   conditionText,
   draftFromRule,
   emptyRule,
+  equipOwnerText,
   enumOptions,
   errorSummary,
   labelOf,
@@ -212,6 +214,7 @@ export function createRules(ctx, root) {
     if (f.rarities.length) parts.push(`品质：${f.rarities.map((n) => labelOf(enums("rarity"), n)).join("、")}`);
     if (f.item_types.length) parts.push(`类型：${f.item_types.map((n) => labelOf(enums("item_type"), n)).join("、")}`);
     if (f.equip_slots.length) parts.push(`部位：${f.equip_slots.map((n) => labelOf(enums("equip_slot"), n)).join("、")}`);
+    if (f.equip_owner) parts.push(`归属：${equipOwnerText(f.equip_owner)}`);
     if (rule.stats.length) {
       const stats = rule.stats.map((s) => conditionText(s, labelOf(enums("stat"), s.stat)));
       parts.push(`${stats.join("；")}（至少 ${rule.min_hits} 条）`);
@@ -552,6 +555,17 @@ export function createRules(ctx, root) {
         field("最高等级", el("input", { type: "number", step: 1, value: f.level.max ?? "", placeholder: "不限", on: { input: (e) => (f.level.max = e.target.value) } })),
         triField("已锁定", f.locked, (v) => (f.locked = v)),
         triField("远古", f.ancient, (v) => (f.ancient = v)),
+        field(
+          "装备归属",
+          select(
+            EQUIP_OWNERS,
+            f.equip_owner ?? "",
+            (v) => {
+              f.equip_owner = v || null;
+            },
+          ),
+          "按部位是否为 Minion 区分角色装备与仆从装备",
+        ),
       ),
       el("h3", { text: `词条条件（${draft.stats.length}/${MAX_STATS}）` }),
       draft.stats.length ? stats : el("p", { class: "muted", text: "没有条件时，只按筛选判断。" }),

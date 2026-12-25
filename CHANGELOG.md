@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M11a**：角色已穿戴装备只读与换装参考战力、仆从装备归属与规则复制（`docs/m11a-spec.md`，依据 `docs/m11a-spike.md`）：
+  - `deskrawl-game`：`ObscuredInt` / `ObscuredLong` / `ObscuredDouble` 解码与完整性校验；`character` 模块读取 `EquipmentManager` 13 槽（`AllSlots` 与两个 `EquipSlotId` 键字典、uid → 物品注册表实例与词条）、当前 `HeroData` 的 `Class`/`PrimaryStat` 与 `PlayerData` 的 `Level`/生命/法力；新增 `GameConnection::character_equipment` 与只读示例 `character_live`。
+  - `deskrawl-core`：规则筛选新增可选 `filter.equip_owner`（`character` / `minion` / 省略不限；按物品部位 `Minion` 判定，编译要求目录含 `Minion`，判定为 `Subject::EquipOwner`）；新增 `power` 模块（按属性常量名权重的换装参考战力 `score_affixes` / `compare_affixes`，百分比按百分点折算，未列出属性计入 `uncounted`，仅为参考、不模拟特殊装备效果）。
+  - `deskrawl-app`：`GET /api/v1/character`（角色基础信息、13 槽已穿戴装备、背包/仓库候选装备的参考战力对比，双戒指槽分别比较，附仅供参考说明）；`POST /api/v1/rules/copy`（按装备复制规则：新 id `-copy` 递增、限定部位与归属、校验可达性、日志 `rule_copied`）。
+  - 前端：新增“角色”页（槽位卡片、详情、词条、候选装备参考分与一键复制规则）；规则编辑器新增“装备归属”筛选并显示在规则摘要；前端逻辑测试补充装备归属与参考分格式化。
 - M11a 只读预研（`docs/m11a-spike.md`）：从 metadata 与只读内存确认角色已穿戴槽位（`EquipmentManager` 的 13 槽与两个 `EquipSlotId` 键字典、uid→物品注册表实例）、当前英雄职业与基础属性（`GameManager`/`HeroData`/`PlayerData`/`Player`/`Character`）、仆从定义与进度（`SlaveManager`，`pcs` 的 `Rein_*` 为解锁消耗品而非装备）以及仆从装备标识（`EquipSlotType.Minion`）与 `StatModifier` 词条结构；补充 `ObscuredInt`/`ObscuredLong`/`ObscuredDouble` 的解码与校验（反汇编确认）；新增只读探针 `crates/deskrawl-game/examples/character_probe.rs`（`--items <EquipSlotType>` 可列出某部位的全部物品定义）；并用单人测试角色夹具复核了双戒指槽（Ring1/Ring2）与 Minion 槽真装备实例的读取与词条解码（见 `m11a-spike.md` 2.4 节）。
 
 ## [0.2.0] - 2026-12-25

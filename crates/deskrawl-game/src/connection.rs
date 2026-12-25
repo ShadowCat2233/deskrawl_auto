@@ -12,6 +12,7 @@ use crate::auxiliary::{
 };
 use crate::bytes::{u16_at, u32_at};
 use crate::catalog::enum_catalog;
+use crate::character::{self, CharacterEquipment, CharacterRuntime};
 use crate::error::GameError;
 use crate::game_state::{GameStatus, StateRuntime, StateTypes};
 use crate::identify::{LogicalKey, identify};
@@ -90,6 +91,7 @@ struct Auxiliary {
     inputs: Result<CatalogInputs, String>,
     write: Result<WriteRuntime, String>,
     state: StateRuntime,
+    character: CharacterRuntime,
 }
 
 /// 辅助类型错误只保留原因部分，其余错误保留完整文本。
@@ -148,10 +150,12 @@ fn locate(
     let localization = identify_localization_manager(&model);
     let manager = identify_game_manager(&model);
     let state = StateTypes::identify(&model);
+    let character_types = character::identify(&model);
     let mut indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
     indices.extend(save.iter().chain(&localization).map(|t| t.index));
     indices.extend(manager.iter().map(|(t, _)| t.index));
     indices.extend(state.indices());
+    indices.extend(character_types.indices());
     let by_index = type_info_slots_for(model.pe(), &model, &indices)?;
     let addresses = |index: u32| -> Option<Vec<u64>> {
         by_index
@@ -190,6 +194,7 @@ fn locate(
         inputs: CatalogInputs::from_model(&model, &logical, &catalog).map_err(reason),
         write: write.map_err(|r| format!("写入所需的游戏结构无法识别：{r}")),
         state: state.into_runtime(addresses),
+        character: character_types.into_runtime(addresses),
     };
     Ok((runtime, catalog, aux, layouts))
 }
@@ -477,6 +482,13 @@ impl GameConnection {
         let dirs = save_directories(&model, &ty, &self.install.root)?;
         self.save_dirs = Some(dirs.clone());
         Ok(dirs)
+    }
+
+    /// 读取角色已穿戴装备与基础信息（`docs/m11a-spec.md` 第 2 节，只读）。
+    pub fn character_equipment(&mut self) -> Result<CharacterEquipment, GameError> {
+        self.refresh()?;
+        let save = self.aux.save.as_ref().ok();
+        Ok(self.aux.character.read(&self.process, &self.runtime, save))
     }
 
     /// 读取快照，并经存档系统附上物品定义的资源名（存档系统不可用时记一条快照级问题）。

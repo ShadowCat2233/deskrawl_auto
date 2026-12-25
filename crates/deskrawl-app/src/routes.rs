@@ -43,9 +43,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/game/close", post(game_close))
         .route("/game/snapshot", get(game_snapshot))
         .route("/catalog", get(catalog))
+        .route("/character", get(character))
         .route("/catalog/icon/{asset}", get(catalog_icon))
         .route("/rules", get(rules))
         .route("/rules/save", post(rules_save))
+        .route("/rules/copy", post(rules_copy))
         .route("/rules/delete", post(rules_delete))
         .route("/rules/reorder", post(rules_reorder))
         .route("/rules/import", post(rules_import))
@@ -240,6 +242,24 @@ async fn game_close(State(app): AppState, body: Bytes) -> ApiResult {
 
 async fn game_snapshot(State(app): AppState) -> ApiResult {
     ok(&app.snapshot_with_preview()?)
+}
+
+async fn character(State(app): AppState) -> ApiResult {
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.character_json())
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
+}
+
+async fn rules_copy(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let source_id = string(&map, "rule_id")?;
+    let equip_slot = string(&map, "equip_slot")?;
+    let name = optional_string(&map, "name")?;
+    let expected = string(&map, "expected_revision")?;
+    let value = app.copy_rule(expected, source_id, equip_slot, name)?;
+    ok(&value)
 }
 
 async fn catalog(State(app): AppState) -> ApiResult {

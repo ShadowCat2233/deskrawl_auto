@@ -27,7 +27,8 @@ type RefKeyValueDict = (u64, Vec<(u64, Vec<u8>)>);
 const USAGE: &str = "用法：character_probe [--game <游戏目录>] [--pid <PID>]";
 
 /// metadata 中按名称查找的类型（当前游戏版本下各自唯一）。
-const TYPES: [&str; 32] = [
+const TYPES: [&str; 33] = [
+    "EquipmentUI",
     "EquipmentManager",
     "jr",
     "StatType",
@@ -71,6 +72,7 @@ struct Args {
     game: Option<PathBuf>,
     pid: Option<u32>,
     items: Option<String>,
+    power: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -88,6 +90,7 @@ fn parse_args() -> Result<Args, String> {
                 parsed.pid = Some(value("--pid")?.parse().map_err(|_| "--pid 需要整数")?);
             }
             Some("--items") => parsed.items = Some(value("--items")?),
+            Some("--power") => parsed.power = true,
             _ => return Err(format!("无法识别的参数：{}", arg.to_string_lossy())),
         }
     }
@@ -1508,6 +1511,62 @@ fn list_slot_items(ctx: &Ctx, aux: &AuxiliaryRuntime, slot_name: &str) -> Result
     Ok(())
 }
 
+/// 读取角色面板的静态属性权重表（EquipmentUI 的三个静态 `(StatType, double)[]`）。
+fn power_tables(ctx: &Ctx) -> Result<(), BoxError> {
+    let ui = ctx.index("EquipmentUI")?;
+    let class = ctx.class(ui)?;
+    if class.static_fields == 0 {
+        println!("EquipmentUI 静态区尚未初始化");
+        return Ok(());
+    }
+    let offsets = ctx.rt.offsets();
+    for name in ["qcs", "qct", "qcu"] {
+        let field = ctx.field(ui, true, |f| f.name == name)?;
+        let array = read_u64(
+            ctx.process,
+            class.static_fields + ctx.offset(&class, &field)?,
+        )?;
+        if array == 0 {
+            println!("{name}: 空");
+            continue;
+        }
+        let len = read_u64(ctx.process, array + offsets.array_length)?;
+        if len > MAX_ARRAY_LEN {
+            println!("{name}: 长度 {len} 不合理");
+            continue;
+        }
+        let arr_class = read_class(
+            ctx.process,
+            offsets,
+            read_u64(ctx.process, array + offsets.object_class)?,
+        )?;
+        let elem = u64::from(arr_class.element_size);
+        if elem < 16 {
+            println!("{name}: 元素大小 {elem} 不合理");
+            continue;
+        }
+        let data = read_bytes(ctx.process, array + offsets.array_data, len * elem)?;
+        let mut parts = Vec::new();
+        for i in 0..len as usize {
+            let chunk = &data[i * elem as usize..(i + 1) * elem as usize];
+            let stat = le_i32(chunk, 0).unwrap_or(-1);
+            let weight = le_i64(chunk, 8)
+                .map(|v| f64::from_bits(v as u64))
+                .unwrap_or(f64::NAN);
+            let stat_name = ctx
+                .enum_name("StatType", stat)
+                .unwrap_or_else(|_| stat.to_string());
+            parts.push(format!("{stat_name}={weight}"));
+        }
+        println!(
+            "{name}（{} 项，元素大小 {elem}）：{}",
+            parts.len(),
+            parts.join(" ")
+        );
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<(), BoxError> {
     let conn = GameConnection::connect(args.game.as_deref(), args.pid)?;
     let pid = conn.pid();
@@ -1540,6 +1599,9 @@ fn run(args: &Args) -> Result<(), BoxError> {
     );
     if !missing.is_empty() {
         println!("未唯一找到的类型：{}", missing.join(", "));
+    }
+    if args.power {
+        return power_tables(&ctx);
     }
     let aux = conn
         .save_system()

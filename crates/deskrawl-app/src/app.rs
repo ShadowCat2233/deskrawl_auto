@@ -1057,6 +1057,251 @@ impl App {
         Ok(json!({ "preview": preview }))
     }
 
+    /// `GET /api/v1/character` 的内容（M11a）：角色已穿戴装备、基础信息、换装参考战力。
+    pub fn character_json(&self) -> Result<Value, AppError> {
+        let equipment = self.backend.character_equipment()?;
+        let inner = self.inner();
+        let enums = inner.enum_catalog.as_ref().ok_or(AppError::NotConnected)?;
+        let snapshot = inner.snapshot.as_ref();
+        let language = effective_language(&inner);
+        let language = language.as_deref();
+        let item_catalog = inner.item_catalog.as_ref();
+        let default_lang = item_catalog
+            .and_then(|c| c.default_language())
+            .unwrap_or("English");
+        let lang = language.unwrap_or(default_lang);
+
+        let named = |kind: deskrawl_core::EnumKind, value: i32| -> Value {
+            let name = enums.name_of(kind, i64::from(value)).map(str::to_owned);
+            let label = name
+                .as_deref()
+                .and_then(|constant| item_catalog.and_then(|c| c.enum_label(kind, constant, lang)));
+            json!({ "value": value, "name": name, "label": label })
+        };
+        let labels = |asset: Option<&str>,
+                      item_type: Option<&str>|
+         -> (Option<String>, Option<deskrawl_core::ItemCategory>) {
+            let name = asset.map(|a| {
+                item_catalog
+                    .and_then(|c| c.item_name(a, lang))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| a.to_owned())
+            });
+            let category = asset
+                .and_then(|a| item_catalog.and_then(|c| c.item_category(a)))
+                .or_else(|| item_type.map(deskrawl_core::ItemCategory::from_item_type_name));
+            (name, category)
+        };
+        let minion_name = |value: i32| -> bool {
+            enums.name_of(deskrawl_core::EnumKind::EquipSlot, i64::from(value)) == Some("Minion")
+        };
+
+        // 已穿戴槽位
+        let mut slots = Vec::new();
+        for equipped in &equipment.slots {
+            let mut entry = json!({
+                "slot": equipped.slot,
+                "slot_value": equipped.slot_value,
+                "uid": equipped.uid,
+            });
+            if let Some(item) = &equipped.item {
+                let slot = deskrawl_core::Slot {
+                    index: u32::try_from(equipped.slot_value).unwrap_or(0),
+                    count: 1,
+                    uid: equipped.uid.clone(),
+                    slot_locked: false,
+                    item: Some(item.clone()),
+                    instance: equipped.instance.clone(),
+                    issues: Vec::new(),
+                };
+                let view = deskrawl_core::item_view(&slot, enums);
+                let item_type_name =
+                    enums.name_of(deskrawl_core::EnumKind::ItemType, i64::from(item.item_type));
+                let (name, category) = labels(item.asset.as_deref(), item_type_name);
+                let item_type_view = view.definition.as_ref().map(|d| json!({
+                    "item_type": named_for(enums, item_catalog, lang, deskrawl_core::EnumKind::ItemType, item.item_type),
+                    "equip_slot": named_for(enums, item_catalog, lang, deskrawl_core::EnumKind::EquipSlot, item.equip_slot),
+                    "base_rarity": named_for(enums, item_catalog, lang, deskrawl_core::EnumKind::Rarity, item.base_rarity),
+                    "classes": d.classes,
+                }));
+                let power = match &equipped.instance {
+                    deskrawl_core::InstanceState::Present(instance) => {
+                        deskrawl_core::score_affixes(&instance.affixes, enums)
+                    }
+                    _ => deskrawl_core::PowerScore::default(),
+                };
+                let affixes: Value = match &view.instance {
+                    Some(instance) => instance
+                        .affixes
+                        .iter()
+                        .map(|a| {
+                            let stat_label =
+                                a.stat.name.as_deref().and_then(|c| {
+                                    item_catalog.and_then(|cat| cat.stat_name(c, lang))
+                                });
+                            json!({
+                                "stat": a.stat,
+                                "stat_label": stat_label,
+                                "kind": a.kind,
+                                "value": a.value,
+                            })
+                        })
+                        .collect(),
+                    None => json!([]),
+                };
+                let instance_view = view.instance.as_ref().map(|i| {
+                    json!({
+                        "item_level": i.item_level,
+                        "rarity": i.rarity,
+                        "locked": i.locked,
+                        "upgrade_level": i.upgrade_level,
+                        "is_ancient": i.is_ancient,
+                        "is_black_mist": i.is_black_mist,
+                        "affixes": affixes,
+                    })
+                });
+                entry["name"] = json!(name);
+                entry["asset"] = json!(item.asset);
+                entry["category"] = json!(category);
+                entry["owner"] = json!(if minion_name(item.equip_slot) {
+                    "minion"
+                } else {
+                    "character"
+                });
+                entry["definition"] = json!(item_type_view);
+                entry["instance_state"] = json!(view.instance_state);
+                entry["instance"] = json!(instance_view);
+                entry["power"] = json!(power);
+            } else {
+                entry["item"] = Value::Null;
+            }
+            slots.push(entry);
+        }
+
+        // 背包 / 仓库中可换装的候选装备与参考战力对比
+        let mut candidates = Vec::new();
+        if let Some(snapshot) = snapshot {
+            for container in &snapshot.containers {
+                if !container.available {
+                    continue;
+                }
+                for slot in &container.slots {
+                    let (Some(item), deskrawl_core::InstanceState::Present(instance)) =
+                        (&slot.item, &slot.instance)
+                    else {
+                        continue;
+                    };
+                    if !slot.issues.is_empty() {
+                        continue;
+                    }
+                    if let Some(hero_class) = equipment.hero_class
+                        && item.class_mask & hero_class == 0
+                    {
+                        continue;
+                    }
+                    let Some(slot_type) = enums.name_of(
+                        deskrawl_core::EnumKind::EquipSlot,
+                        i64::from(item.equip_slot),
+                    ) else {
+                        continue;
+                    };
+                    let targets: &[&str] = match slot_type {
+                        "Ring" => &["Ring1", "Ring2"],
+                        "Weapon" => &["Weapon"],
+                        "Helm" => &["Helm"],
+                        "Chest" => &["Chest"],
+                        "Pants" => &["Pants"],
+                        "Boots" => &["Boots"],
+                        "Belt" => &["Belt"],
+                        "Necklace" => &["Necklace"],
+                        "Shoulder" => &["Shoulder"],
+                        "Gloves" => &["Gloves"],
+                        "Back" => &["Back"],
+                        "Minion" => &["Minion"],
+                        _ => continue,
+                    };
+                    let mut comparisons = Vec::new();
+                    for target in targets {
+                        let current: &[deskrawl_core::Affix] = equipment
+                            .slots
+                            .iter()
+                            .find(|s| s.slot == *target)
+                            .and_then(|s| match &s.instance {
+                                deskrawl_core::InstanceState::Present(i) => {
+                                    Some(i.affixes.as_slice())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(&[]);
+                        let cmp = deskrawl_core::compare_affixes(current, &instance.affixes, enums);
+                        comparisons.push(json!({
+                            "slot": target,
+                            "current": cmp.current,
+                            "candidate": cmp.candidate,
+                            "delta": (cmp.delta * 100.0).round() / 100.0,
+                        }));
+                    }
+                    let item_type_name =
+                        enums.name_of(deskrawl_core::EnumKind::ItemType, i64::from(item.item_type));
+                    let (name, category) = labels(item.asset.as_deref(), item_type_name);
+                    candidates.push(json!({
+                        "container": container.kind,
+                        "index": slot.index,
+                        "name": name,
+                        "asset": item.asset,
+                        "category": category,
+                        "owner": if minion_name(item.equip_slot) { "minion" } else { "character" },
+                        "comparisons": comparisons,
+                    }));
+                }
+            }
+        }
+
+        Ok(json!({
+            "hero": {
+                "class": equipment.hero_class.map(|v| named(deskrawl_core::EnumKind::HeroClass, v)),
+                "primary_stat": equipment.primary_stat.map(|v| json!({ "value": v, "name": equipment.primary_stat_name })),
+                "level": equipment.level,
+                "max_hp": equipment.max_hp,
+                "current_hp": equipment.current_hp,
+                "max_mana": equipment.max_mana,
+                "current_mana": equipment.current_mana,
+            },
+            "slots": slots,
+            "candidates": candidates,
+            "issues": equipment.issues,
+            "disclaimer": "换装参考战力仅供参考：仅为固定单体目标下的词条加权估算，不代表游戏实际战力，不模拟特殊装备效果。",
+        }))
+    }
+
+    /// `POST /api/v1/rules/copy`：按装备复制规则（`docs/m11a-spec.md` 第 4 节）。
+    pub fn copy_rule(
+        &self,
+        expected_revision: &str,
+        source_id: &str,
+        equip_slot: &str,
+        name: Option<&str>,
+    ) -> Result<Value, AppError> {
+        let (revision, saved) = self.update_rules(expected_revision, |current, catalog| {
+            let (next, new_id, index) =
+                crate::rules_ops::copy_for_equipment(current, source_id, equip_slot, name)?;
+            if let Some(catalog) = catalog {
+                let compiled = next.compile(catalog).map_err(AppError::RuleInvalid)?;
+                crate::rules_ops::require_resolved(&compiled, index, "rule")?;
+            }
+            let saved = next.rules.get(index).cloned();
+            Ok((next, (new_id, saved)))
+        })?;
+        let (new_id, saved) = saved;
+        self.log(
+            "rules",
+            "rule_copied",
+            format!("按装备复制规则 {source_id} → {new_id}（{equip_slot}）"),
+            json!({ "source_id": source_id, "id": new_id, "equip_slot": equip_slot, "revision": revision }),
+        );
+        Ok(json!({ "rule": saved, "revision": revision }))
+    }
+
     /// 枚举目录（无连接时为 `None`）。
     pub fn enum_catalog(&self) -> Option<EnumCatalog> {
         self.inner().enum_catalog.clone()
@@ -1540,6 +1785,20 @@ fn labelled_preview(inner: &Inner, rules: &RuleSet) -> Result<Preview, AppError>
         Some(items) => label_preview(result, items, inner.settings.language.as_deref()),
         None => result,
     })
+}
+
+fn named_for(
+    enums: &EnumCatalog,
+    item_catalog: Option<&ItemCatalog>,
+    language: &str,
+    kind: deskrawl_core::EnumKind,
+    value: i32,
+) -> Value {
+    let name = enums.name_of(kind, i64::from(value)).map(str::to_owned);
+    let label = name
+        .as_deref()
+        .and_then(|constant| item_catalog.and_then(|c| c.enum_label(kind, constant, language)));
+    json!({ "value": value, "name": name, "label": label })
 }
 
 #[cfg(test)]

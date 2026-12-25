@@ -18,6 +18,7 @@ pub mod assets;
 pub mod auxiliary;
 mod bytes;
 pub mod catalog;
+pub mod character;
 mod code;
 pub mod connection;
 mod convert;
@@ -44,6 +45,7 @@ mod sys;
 pub mod write;
 
 pub use catalog::enum_catalog;
+pub use character::{CharacterEquipment, EquippedSlot};
 pub use connection::GameConnection;
 pub use error::GameError;
 pub use executor_entries::{
