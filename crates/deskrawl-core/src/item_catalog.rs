@@ -27,8 +27,25 @@ pub struct ItemCatalog {
     /// 本地化表中找不到对应键的种类不出现。
     #[serde(default)]
     pub enum_labels: BTreeMap<EnumKind, BTreeMap<String, LocalizedText>>,
+    /// 资源名到 Steam 物品定义编号；两个编号都没有的定义不出现。
+    #[serde(default)]
+    pub steam_item_defs: BTreeMap<String, SteamItemDefs>,
     /// 构建来源指纹。
     pub source: CatalogSource,
+}
+
+/// 一个物品定义对应的 Steam 物品定义编号（游戏中为 0 或负数的编号视为没有）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteamItemDefs {
+    /// 普通版本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<u32>,
+    /// 黑雾版本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub black_mist: Option<u32>,
+    /// 游戏是否把该定义标记为已停用（`SteamRetired`）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
 /// 目录的构建来源：来源不变时可以直接使用缓存。
@@ -88,6 +105,17 @@ impl ItemCatalog {
             return self.stat_name(constant, language);
         }
         pick(self.enum_labels.get(&kind)?.get(constant)?, language)
+    }
+
+    /// 物品的 Steam 物品定义编号：黑雾物品取黑雾版本的编号，其余取普通版本；没有时为 `None`，
+    /// 不在两个版本之间回退。
+    pub fn steam_item_def(&self, asset: &str, black_mist: bool) -> Option<u32> {
+        let defs = self.steam_item_defs.get(asset)?;
+        if black_mist {
+            defs.black_mist
+        } else {
+            defs.normal
+        }
     }
 }
 
@@ -203,6 +231,37 @@ mod tests {
         let text = serde_json::to_string(&c).unwrap();
         assert!(
             text.contains(r#""enum_labels":{"equip_slot":{"SlotHand""#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<ItemCatalog>(&text).ok(), Some(c));
+    }
+
+    #[test]
+    fn steam_item_defs_pick_the_variant_without_fallback() {
+        let mut c = catalog(&["English"]);
+        c.steam_item_defs.insert(
+            "Blade".to_owned(),
+            SteamItemDefs {
+                normal: Some(10),
+                black_mist: Some(11),
+                retired: false,
+            },
+        );
+        c.steam_item_defs.insert(
+            "Rock".to_owned(),
+            SteamItemDefs {
+                normal: Some(20),
+                black_mist: None,
+                retired: true,
+            },
+        );
+        assert_eq!(c.steam_item_def("Blade", false), Some(10));
+        assert_eq!(c.steam_item_def("Blade", true), Some(11));
+        assert_eq!(c.steam_item_def("Rock", true), None);
+        assert_eq!(c.steam_item_def("Missing", false), None);
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(
+            text.contains(r#""Rock":{"normal":20,"retired":true}"#),
             "{text}"
         );
         assert_eq!(serde_json::from_str::<ItemCatalog>(&text).ok(), Some(c));

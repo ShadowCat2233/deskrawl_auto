@@ -38,7 +38,8 @@ pub use compile::{CompiledCondition, CompiledEntry, CompiledRule, CompiledRuleSe
 pub use error::RuleError;
 pub use eval::{Check, Evaluation, Outcome, Subject, Tri, Verdict, VerdictKind, combine, evaluate};
 pub use item_catalog::{
-    CatalogSource, ENGLISH, FileStamp, ItemCatalog, LocalizedText, is_simplified_chinese,
+    CatalogSource, ENGLISH, FileStamp, ItemCatalog, LocalizedText, SteamItemDefs,
+    is_simplified_chinese,
 };
 pub use model::{
     Affix, Container, ContainerKind, Instance, InstanceState, ItemDef, Slot, Snapshot,

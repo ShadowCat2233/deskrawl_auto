@@ -10,7 +10,8 @@
 //! - 数组与 `List<T>` 是 4 字节元素数加元素，之后对齐到 4 字节；
 //! - 带 `[Serializable]` 的游戏自定义类与结构体按字段内联；不可序列化的类型不写入。
 //!
-//! 定位字段时先从前往后走：定长字段直接跳过，数组按存储的元素数跳过。遇到形状未知的字段
+//! 定位字段时先从前往后走：定长字段直接跳过，数组按存储的元素数跳过；元素形状未知的数组只在
+//! 元素数为 0 时跳过。遇到形状未知的字段
 //! （字符串、元素形状未知的数组等）时改为从对象末尾倒推：目标字段之后的字段都是定长、或只有
 //! 一个定长元素的数组时，可以解出唯一偏移。
 
@@ -38,6 +39,8 @@ pub enum FieldShape {
     Fixed(usize),
     /// 数组：4 字节元素数加定长元素，之后对齐到 4 字节。值为元素大小。
     Array(usize),
+    /// 元素形状无法推导的数组：只有存储的元素数为 0 时才能跳过（4 字节）。
+    OpaqueArray,
 }
 
 /// 一个类型的序列化字段，按序列化顺序；形状为 `None` 表示无法推导（变长或未知）。
@@ -76,6 +79,11 @@ impl ScriptLayout {
                     .and_then(|count| usize::try_from(count).ok())
                     .and_then(|count| count.checked_mul(element))
                     .map(|body| 4 + body.next_multiple_of(4)),
+                FieldShape::OpaqueArray => match i32_at(data, at) {
+                    Some(0) => Some(4),
+                    Some(_) => return None,
+                    None => None,
+                },
             };
             match step
                 .and_then(|s| at.checked_add(s))
@@ -130,6 +138,16 @@ impl ScriptLayout {
     /// 读取 4 字节整数字段（含枚举）。
     pub fn read_i32(&self, name: &str, data: &[u8]) -> Option<i32> {
         i32_at(data, self.locate(name, data)?)
+    }
+
+    /// 读取布尔字段（1 字节，0 为假）。
+    pub fn read_bool(&self, name: &str, data: &[u8]) -> Option<bool> {
+        data.get(self.locate(name, data)?).map(|&b| b != 0)
+    }
+
+    /// 是否有名为 `name` 的序列化字段（不论形状）。
+    pub fn has_field(&self, name: &str) -> bool {
+        self.fields.iter().any(|(n, _)| n == name)
     }
 
     /// 读取对象引用字段。
@@ -254,7 +272,7 @@ fn array_ser(model: &GameModel, item: &Il2CppType, depth: u32) -> Result<Ser, Ga
     Ok(match type_ser(model, item, depth + 1)? {
         Ser::Shape(FieldShape::Fixed(n)) => Ser::Shape(FieldShape::Array(n)),
         Ser::Skip => Ser::Skip,
-        _ => Ser::Unknown,
+        _ => Ser::Shape(FieldShape::OpaqueArray),
     })
 }
 
@@ -474,6 +492,40 @@ mod tests {
         assert_eq!(two_arrays.locate("Base", &[0u8; 64]), None);
         let unknown_after = layout(&[("Label", None), ("Base", Some(Fixed(12))), ("Tail", None)]);
         assert_eq!(unknown_after.locate("Base", &[0u8; 64]), None);
+    }
+
+    #[test]
+    fn skips_opaque_arrays_only_when_empty() {
+        use FieldShape::{Fixed, OpaqueArray};
+        let l = layout(&[
+            ("Kind", Some(Fixed(4))),
+            ("Stats", Some(OpaqueArray)),
+            ("Id", Some(Fixed(4))),
+            ("Tail", Some(OpaqueArray)),
+            ("Extra", Some(Fixed(4))),
+        ]);
+        let mut data = Vec::new();
+        put_i32(&mut data, 1);
+        put_i32(&mut data, 0);
+        put_i32(&mut data, 77);
+        put_i32(&mut data, 0);
+        put_i32(&mut data, 5);
+        assert_eq!(l.read_i32("Id", &data), Some(77));
+        assert_eq!(l.read_i32("Extra", &data), Some(5));
+        let mut filled = Vec::new();
+        put_i32(&mut filled, 1);
+        put_i32(&mut filled, 2);
+        filled.extend_from_slice(&[0xEE; 10]);
+        put_i32(&mut filled, 77);
+        put_i32(&mut filled, 0);
+        put_i32(&mut filled, 5);
+        assert_eq!(
+            l.read_i32("Id", &filled),
+            None,
+            "非空且形状未知，从末尾也无法越过"
+        );
+        let end = layout(&[("Stats", Some(OpaqueArray)), ("Id", Some(Fixed(4)))]);
+        assert_eq!(end.read_i32("Id", &filled[4..]), Some(5), "从末尾倒推");
     }
 
     #[test]

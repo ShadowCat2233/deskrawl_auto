@@ -281,6 +281,7 @@ fn report_script_layouts(inputs: &CatalogInputs) {
             .map(|(name, shape)| match shape {
                 Some(FieldShape::Fixed(n)) => format!("{name}:{n}"),
                 Some(FieldShape::Array(n)) => format!("{name}:[{n}]"),
+                Some(FieldShape::OpaqueArray) => format!("{name}:[?]"),
                 None => format!("{name}:?"),
             })
             .collect();

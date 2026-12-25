@@ -25,6 +25,90 @@ fn parses_quoted_fields_and_line_endings() {
 }
 
 #[test]
+fn finds_steam_fields_by_name_and_type() {
+    let field = |name: &str, type_name: &str, is_static: bool| crate::FieldInfo {
+        name: name.to_owned(),
+        type_name: type_name.to_owned(),
+        type_index: 0,
+        token: 0,
+        is_static,
+        is_const: false,
+        offset: None,
+    };
+    let found = SteamFields::from_fields(&[
+        field("SteamItemDefId", "System.Int32", false),
+        field("BlackMistSteamItemDefId", "System.Int64", false),
+        field("SteamRetired", "System.Boolean", true),
+    ]);
+    assert_eq!(
+        found,
+        SteamFields {
+            item_def: Some("SteamItemDefId".to_owned()),
+            black_mist: None,
+            retired: None,
+        }
+    );
+}
+
+#[test]
+fn reads_steam_item_def_fields() {
+    use FieldShape::Fixed;
+    let fields = SteamFields {
+        item_def: Some("Steam".to_owned()),
+        black_mist: Some("Mist".to_owned()),
+        retired: Some("Retired".to_owned()),
+    };
+    let layout = |names: &[(&str, Option<FieldShape>)]| ScriptLayout {
+        fields: names.iter().map(|(n, s)| ((*n).to_owned(), *s)).collect(),
+    };
+    let full = layout(&[
+        ("Label", None),
+        ("Steam", Some(Fixed(4))),
+        ("Retired", Some(Fixed(4))),
+        ("Mist", Some(Fixed(4))),
+    ]);
+    let data = |steam: i32, retired: u8, mist: i32| {
+        let mut out = vec![0xAA; 6];
+        out.extend_from_slice(&steam.to_le_bytes());
+        out.extend_from_slice(&[retired, 0, 0, 0]);
+        out.extend_from_slice(&mist.to_le_bytes());
+        out
+    };
+    assert_eq!(
+        fields.read(&full, &data(1234, 1, 0)),
+        Ok(SteamItemDefs {
+            normal: Some(1234),
+            black_mist: None,
+            retired: true,
+        })
+    );
+    assert_eq!(
+        fields.read(&full, &data(-5, 0, 7)),
+        Ok(SteamItemDefs {
+            normal: None,
+            black_mist: Some(7),
+            retired: false,
+        })
+    );
+    // 字段不在该脚本的布局中：视为没有编号，不算无法定位。
+    let partial = layout(&[("Label", None), ("Steam", Some(Fixed(4)))]);
+    assert_eq!(
+        fields.read(&partial, &[1, 2, 3, 4, 9, 0, 0, 0]),
+        Ok(SteamItemDefs {
+            normal: Some(9),
+            ..SteamItemDefs::default()
+        })
+    );
+    // 前后都有形状未知的字段：无法定位。
+    let unknown = layout(&[("Label", None), ("Steam", Some(Fixed(4))), ("Tail", None)]);
+    assert_eq!(fields.read(&unknown, &[0; 16]), Err(()));
+    assert_eq!(
+        SteamFields::default().read(&full, &data(1, 1, 1)),
+        Ok(SteamItemDefs::default())
+    );
+}
+
+#[test]
 fn tolerates_loose_quoting() {
     assert_eq!(
         parse_csv("K, \"a, b\", c\nL,say \"hi\",\"x\"y\n").unwrap(),
@@ -249,6 +333,11 @@ fn inputs() -> CatalogInputs {
         .into_iter()
         .map(|(kind, names)| (kind, names.into_iter().map(str::to_owned).collect()))
         .collect(),
+        steam: SteamFields {
+            item_def: Some("Id".to_owned()),
+            black_mist: Some("Socket".to_owned()),
+            retired: None,
+        },
     }
 }
 
@@ -432,9 +521,21 @@ fn builds_catalog_from_synthetic_install() {
             composed_unlock: 1,
             composed_ancient: 1,
             unresolved_links: 0,
+            steam_ids: 4,
+            unresolved_steam_ids: 0,
         }
     );
     assert_eq!(catalog.source, CatalogSource::default());
+    assert_eq!(catalog.steam_item_def("SwordOne", false), Some(77));
+    assert_eq!(catalog.steam_item_def("SwordOne", true), None);
+    assert_eq!(
+        catalog.steam_item_defs["RuneTwo"],
+        SteamItemDefs {
+            normal: Some(77),
+            black_mist: Some(9),
+            retired: false,
+        }
+    );
 
     // 没有组合字段时全部按资源名取文本。
     let mut plain = inputs();

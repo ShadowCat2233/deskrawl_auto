@@ -17,13 +17,19 @@
 //! - 属性的本地化键形如“前缀 + 常量名”，前缀不写死，而是在全部键中选取能匹配最多常量名的前缀。
 //!   品质、物品类型与装备部位按同样方法各自推导前缀；匹配不到一半常量的种类不生成显示名。
 //!
+//! - Steam 物品定义编号（`docs/steam-spike.md`）：物品定义的 `SteamItemDefId`、
+//!   `BlackMistSteamItemDefId`（`int`）与 `SteamRetired`（`bool`）同样按序列化布局从资源文件读取；
+//!   不大于 0 的编号视为没有。
+//!
 //! 目录在运行时构建，不入库；缓存只留在调用方指定的本机路径。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use deskrawl_core::{CatalogSource, EnumCatalog, EnumKind, FileStamp, ItemCatalog, LocalizedText};
+use deskrawl_core::{
+    CatalogSource, EnumCatalog, EnumKind, FileStamp, ItemCatalog, LocalizedText, SteamItemDefs,
+};
 use serde::Serialize;
 
 use crate::assets::{
@@ -42,7 +48,7 @@ pub const DATA_DIR: &str = "Deskrawl_Data";
 /// 本地化表首行首格。
 pub const KEY_HEADER: &str = "Key";
 /// 缓存文件结构版本。
-pub const CACHE_SCHEMA: u64 = 2;
+pub const CACHE_SCHEMA: u64 = 3;
 /// 回退语言列名。
 pub const ENGLISH: &str = deskrawl_core::ENGLISH;
 const MAX_SHEET_BYTES: usize = 64 * 1024 * 1024;
@@ -60,6 +66,13 @@ const SLAVE_PLACEHOLDER: &str = "{slave}";
 const ANCIENT_KEY: &str = "UI.Ancient";
 const ANCIENT_OPEN: &str = " (";
 const ANCIENT_CLOSE: &str = ")";
+
+// Steam 物品定义编号字段名（游戏的公开字段名）与各自的类型。
+const STEAM_ITEM_DEF_FIELD: &str = "SteamItemDefId";
+const BLACK_MIST_STEAM_ITEM_DEF_FIELD: &str = "BlackMistSteamItemDefId";
+const STEAM_RETIRED_FIELD: &str = "SteamRetired";
+const INT32: &str = "System.Int32";
+const BOOLEAN: &str = "System.Boolean";
 
 /// 构建统计（用于诊断与探针输出，不含游戏文本）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -86,6 +99,10 @@ pub struct CatalogStats {
     pub composed_ancient: usize,
     /// 组合所需字段无法定位的定义数。
     pub unresolved_links: usize,
+    /// 有 Steam 物品定义编号（普通或黑雾版本）的定义数。
+    pub steam_ids: usize,
+    /// Steam 编号字段存在于布局中、但无法定位的定义数。
+    pub unresolved_steam_ids: usize,
 }
 
 /// 构建结果：目录与统计。
@@ -390,6 +407,58 @@ pub struct CatalogInputs {
     pub stat_constants: Vec<String>,
     /// [`LABELLED_KINDS`] 中各枚举的常量名。
     pub enum_constants: BTreeMap<EnumKind, Vec<String>>,
+    /// Steam 物品定义编号字段。
+    pub steam: SteamFields,
+}
+
+/// 物品定义上的 Steam 字段名；metadata 中没有或类型不符的字段为 `None`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SteamFields {
+    /// 普通版本的编号（`int`）。
+    pub item_def: Option<String>,
+    /// 黑雾版本的编号（`int`）。
+    pub black_mist: Option<String>,
+    /// 停用标志（`bool`）。
+    pub retired: Option<String>,
+}
+
+impl SteamFields {
+    fn from_fields(fields: &[crate::FieldInfo]) -> Self {
+        let find = |name: &str, type_name: &str| {
+            fields
+                .iter()
+                .find(|f| f.name == name && f.type_name == type_name && !f.is_static && !f.is_const)
+                .map(|f| f.name.clone())
+        };
+        Self {
+            item_def: find(STEAM_ITEM_DEF_FIELD, INT32),
+            black_mist: find(BLACK_MIST_STEAM_ITEM_DEF_FIELD, INT32),
+            retired: find(STEAM_RETIRED_FIELD, BOOLEAN),
+        }
+    }
+
+    /// 从一个定义的托管字段数据读取编号。布局中有字段却无法定位时返回 `Err(())`。
+    fn read(&self, layout: &ScriptLayout, data: &[u8]) -> Result<SteamItemDefs, ()> {
+        fn present<'a>(layout: &ScriptLayout, field: &'a Option<String>) -> Option<&'a str> {
+            field.as_deref().filter(|f| layout.has_field(f))
+        }
+        let id = |field: &Option<String>| match present(layout, field) {
+            Some(name) => layout
+                .read_i32(name, data)
+                .map(|v| u32::try_from(v).ok().filter(|&v| v > 0))
+                .ok_or(()),
+            None => Ok(None),
+        };
+        let retired = match present(layout, &self.retired) {
+            Some(name) => layout.read_bool(name, data).ok_or(())?,
+            None => false,
+        };
+        Ok(SteamItemDefs {
+            normal: id(&self.item_def)?,
+            black_mist: id(&self.black_mist)?,
+            retired,
+        })
+    }
 }
 
 /// 除属性外需要显示名的枚举种类。
@@ -512,6 +581,7 @@ impl CatalogInputs {
             display: display_fields(model, definition)?,
             stat_constants,
             enum_constants,
+            steam: SteamFields::from_fields(&model.fields(definition)?),
         })
     }
 }
@@ -825,6 +895,21 @@ pub fn build_from_files(
     }
     stats.definitions = definitions.len();
 
+    let mut steam_item_defs = BTreeMap::new();
+    for definition in &unique {
+        let Some(layout) = inputs.scripts.get(&definition.script) else {
+            continue;
+        };
+        match inputs.steam.read(layout, &definition.fields) {
+            Ok(ids) if ids.normal.is_some() || ids.black_mist.is_some() => {
+                stats.steam_ids += 1;
+                steam_item_defs.insert(definition.asset.clone(), ids);
+            }
+            Ok(_) => {}
+            Err(()) => stats.unresolved_steam_ids += 1,
+        }
+    }
+
     let stat_names = constant_labels(&table, &inputs.stat_constants, 1);
     let mut enum_labels = BTreeMap::new();
     for (kind, constants) in &inputs.enum_constants {
@@ -841,6 +926,7 @@ pub fn build_from_files(
             definitions,
             stat_names,
             enum_labels,
+            steam_item_defs,
             source: CatalogSource::default(),
         },
         stats,
