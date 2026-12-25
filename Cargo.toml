@@ -5,6 +5,7 @@ members = [
     "crates/deskrawl-adapt-cli",
     "crates/deskrawl-app",
     "crates/deskrawl-core",
+    "crates/deskrawl-exec-proto",
     "crates/deskrawl-game",
     "crates/deskrawl-http",
     "crates/deskrawl-managed",

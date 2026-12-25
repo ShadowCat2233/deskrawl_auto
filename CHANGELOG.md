@@ -87,6 +87,7 @@ All notable changes to this project are documented here. The format follows [Kee
   - `deskrawl-app`：`GET /api/v1/steam/state`、`POST /steam/login|logout`、`GET /steam/inventory`、`POST /market/quotes`、`GET/POST /market/settings`、`POST /auction/preview|start|cancel`、`GET /auction/state`（`api.md` 第 13 节）；出售与撤单回执（`source: steam`）、首次出售只允许 1 件；新错误码 `steam_login_required`、`steam_not_ready`、`stale_preview`、`steam_failed`、`steam_rate_limited`；SSE `steam` 事件；设置 `market`（货币 23、Steam 手续费 0.05、游戏手续费 0.10）。离线或关闭网络时不发任何 Steam 请求。
   - 窗口模式：独立的 Steam 登录窗口（官方登录页、独立 WebView2 数据目录、导航白名单、禁止新窗口），登录后自动读取两个会话 Cookie 并关闭。
   - 前端：新的“Steam”页（账号状态、库存筛选、行情、出售预览与二次确认、“最低价减 1”、挂单与撤单、市场设置）；背包详情新增“在 Steam 中查看行情”；回执页显示出售与撤单回执。
+- M8c-1 `deskrawl-exec-proto`（新 crate，`docs/executor-spec.md` 第 3 节）：进程内执行器的 4096 字节共享内存布局编解码（解码对任意输入不 panic）、命令与带原因的响应、宿主与组件的纯函数状态转换（序号只增不回绕、撤销与重复投递不执行）、背包摘要、`actions.json` 模型与校验、`Arm` 载荷。
 
 ### Changed
 

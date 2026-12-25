@@ -9,6 +9,7 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | crate | 类型 | 职责 | 允许依赖的内部 crate |
 | --- | --- | --- | --- |
 | `deskrawl-core` | lib | 规则模型、判定、物品/词条模型、预览计算。无 I/O，无 Windows API。 | — |
+| `deskrawl-exec-proto` | lib | 进程内执行器协议（`executor-spec.md` 第 3 节）：4096 字节共享内存布局的定长小端编解码、命令与响应、宿主与组件的纯函数状态转换、背包摘要、`actions.json` 模型与校验、`Arm` 载荷。纯计算，无 I/O、无 `unsafe`；外部依赖只有 `serde`、`serde_json`、`thiserror`、`sha2`。 | — |
 | `deskrawl-store` | lib | 数据目录解析、原子写、备份、JSONL 日志、配置迁移。 | core |
 | `deskrawl-game` | lib | 进程/模块枚举、内存读写、PE 与 IL2CPP metadata 解析、物品对象读取、写操作。 | core |
 | `deskrawl-adapt` | lib | 适配包规范（见 `gap-spec.md`）、验签、信任库、来源加载、本机布局生成。 | core, game |

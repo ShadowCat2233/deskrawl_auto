@@ -149,7 +149,7 @@ added_at = "2026-12-24T00:00:00Z"
 
 ### actions.json
 
-写操作入口，结构在 M7 规范中定义。
+进程内执行器的三个批量动作入口（按品质全部分解、商人全部出售、仓库全部存入）。结构与校验规则见 `executor-spec.md` 第 3.5 节，由 `deskrawl-exec-proto` 的 `ActionsFile` 实现。
 
 ## 9. CLI
 

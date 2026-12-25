@@ -1,0 +1,528 @@
+//! 共享内存布局的编解码：往返、魔数、版本、保留区、种类、参数、状态组合、响应与载荷。
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::{HOST_PID, all_commands, arm_payload, put_u32, put_u64, request, requested};
+use deskrawl_exec_proto::layout::*;
+use deskrawl_exec_proto::{
+    ActionsError, Block, Command, ComponentVersion, FailureReason, Outcome, ProtoError, Rarity,
+    RefusedReason, Request, Response, SHM_SIZE, State, adapter_digest, component_claim,
+    component_respond, host_init,
+};
+
+fn done_with(response: &Response) -> Box<ShmBuf> {
+    let mut buf = requested(Command::Probe);
+    component_claim(&mut buf).unwrap();
+    component_respond(&mut buf, response).unwrap();
+    buf
+}
+
+fn full_response() -> Response {
+    Response {
+        outcome: Outcome::Ok,
+        returned_a: 17,
+        returned_b: -3,
+        main_thread_ok: true,
+        armed: true,
+        callback_thread_id: 0x1111,
+        window_thread_id: 0x2222,
+        elapsed_us: 345,
+        component_version: ComponentVersion {
+            major: 1,
+            minor: 2,
+            patch: 3,
+        },
+        before_signature: 0xAAAA_BBBB_CCCC_DDDD,
+        after_signature: 0x1234_5678_9ABC_DEF0,
+        exception: Some("虚构异常：Fixture.Boom".to_owned()),
+    }
+}
+
+#[test]
+fn layout_offsets_match_spec_table() {
+    // 布局常量是权威定义；这里逐项固定第 3.2 节表格中的偏移，防止被误改。
+    let table = [
+        (OFF_MAGIC, 0),
+        (OFF_VERSION, 8),
+        (OFF_HOST_PID, 12),
+        (OFF_REQUEST_SEQ, 16),
+        (OFF_DONE_SEQ, 24),
+        (OFF_STATE, 32),
+        (OFF_KIND, 36),
+        (OFF_ARG, 40),
+        (OFF_RESERVED_44, 44),
+        (OFF_ADAPTER_DIGEST, 48),
+        (OFF_EXPECTED_SIGNATURE, 80),
+        (OFF_DEADLINE_MS, 88),
+        (OFF_RESERVED_96, 96),
+        (OFF_OUTCOME, 256),
+        (OFF_REASON, 260),
+        (OFF_RETURNED_A, 264),
+        (OFF_RETURNED_B, 268),
+        (OFF_FLAGS, 272),
+        (OFF_CALLBACK_TID, 276),
+        (OFF_WINDOW_TID, 280),
+        (OFF_ELAPSED_US, 284),
+        (OFF_COMPONENT_VERSION, 288),
+        (OFF_EXCEPTION_LEN, 292),
+        (OFF_BEFORE_SIGNATURE, 296),
+        (OFF_AFTER_SIGNATURE, 304),
+        (OFF_EXCEPTION_TEXT, 312),
+        (OFF_RESERVED_568, 568),
+        (OFF_PAYLOAD, 1024),
+    ];
+    for (actual, expected) in table {
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(SHM_SIZE, 4096);
+    assert_eq!(LEN_RESERVED_96, 160);
+    assert_eq!(LEN_RESERVED_568, 456);
+    assert_eq!(PAYLOAD_CAPACITY, 3072);
+    assert_eq!(PAYLOAD_MAX_JSON, 3068);
+    assert_eq!(EXCEPTION_MAX_UNITS, 128);
+    assert_eq!(&MAGIC, b"DKEXEC01");
+    assert_eq!(PROTOCOL_VERSION, 1);
+}
+
+#[test]
+fn init_block_decodes_as_idle() {
+    let mut buf = [0xAAu8; SHM_SIZE];
+    host_init(&mut buf, HOST_PID);
+    let block = Block::decode(&buf).unwrap();
+    assert_eq!(block.state, State::Idle);
+    assert_eq!(block.host_pid, HOST_PID);
+    assert_eq!((block.request_seq, block.done_seq), (0, 0));
+    assert!(block.request.is_none() && block.response.is_none());
+    assert_eq!(Request::decode(&buf), Err(ProtoError::NoRequest));
+    assert_eq!(Response::decode(&buf), Err(ProtoError::NoResponse));
+}
+
+#[test]
+fn every_command_round_trips() {
+    for command in all_commands() {
+        let req = request(command.clone());
+        let buf = requested(command);
+        assert_eq!(Request::decode(&buf).unwrap(), req);
+    }
+}
+
+#[test]
+fn arm_round_trips_with_payload_in_payload_area() {
+    let buf = requested(Command::Arm(arm_payload()));
+    let len = u32::from_le_bytes(buf[OFF_PAYLOAD..OFF_PAYLOAD + 4].try_into().unwrap()) as usize;
+    assert!(len > 0 && len <= PAYLOAD_MAX_JSON);
+    assert_eq!(buf[OFF_PAYLOAD + 4], b'{');
+    assert_eq!(buf[OFF_KIND], 1);
+    match Request::decode(&buf).unwrap().command {
+        Command::Arm(p) => assert_eq!(p, arm_payload()),
+        other => panic!("应为 Arm：{other:?}"),
+    }
+}
+
+#[test]
+fn salvage_writes_rarity_into_arg() {
+    for rarity in Rarity::ALL {
+        let buf = requested(Command::SalvageAll { rarity });
+        assert_eq!(buf[OFF_KIND], 3);
+        assert_eq!(u32::from(buf[OFF_ARG]), rarity.value());
+    }
+}
+
+#[test]
+fn non_arm_commands_leave_payload_zero() {
+    for command in all_commands().into_iter().skip(1) {
+        let buf = requested(command);
+        assert!(buf[OFF_PAYLOAD..].iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn every_outcome_round_trips() {
+    let mut outcomes = vec![
+        Outcome::Ok,
+        Outcome::NoOp,
+        Outcome::NotStarted,
+        Outcome::Unknown,
+        Outcome::Failed(FailureReason::ManagedException),
+        Outcome::Failed(FailureReason::Internal),
+    ];
+    for code in 1..=9 {
+        outcomes.push(Outcome::Refused(RefusedReason::from_code(code).unwrap()));
+    }
+    for outcome in outcomes {
+        let response = Response::with_outcome(outcome);
+        let buf = done_with(&response);
+        assert_eq!(Response::decode(&buf).unwrap(), response);
+        assert_eq!(read(&buf, OFF_OUTCOME), outcome.code());
+        assert_eq!(read(&buf, OFF_REASON), outcome.reason_code());
+    }
+}
+
+fn read(buf: &ShmBuf, off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+#[test]
+fn full_response_round_trips() {
+    let response = full_response();
+    let buf = done_with(&response);
+    assert_eq!(Response::decode(&buf).unwrap(), response);
+    assert_eq!(read(&buf, OFF_COMPONENT_VERSION), (1 << 16) | (2 << 8) | 3);
+    assert_eq!(read(&buf, OFF_FLAGS), 0b111);
+}
+
+#[test]
+fn component_version_packing() {
+    for v in [0u32, 1, 0x0001_0203, 0xFFFF_FFFF, 0x00AB_CDEF] {
+        assert_eq!(ComponentVersion::from_u32(v).to_u32(), v);
+    }
+}
+
+#[test]
+fn exception_text_of_zero_units() {
+    let mut response = Response::with_outcome(Outcome::Failed(FailureReason::ManagedException));
+    response.exception = Some(String::new());
+    let buf = done_with(&response);
+    assert_eq!(read(&buf, OFF_EXCEPTION_LEN), 0);
+    assert_eq!(
+        read(&buf, OFF_FLAGS) & FLAG_EXCEPTION_PRESENT,
+        FLAG_EXCEPTION_PRESENT
+    );
+    assert_eq!(Response::decode(&buf).unwrap(), response);
+    // 没有异常与“空异常文本”是两种不同的编码。
+    let none = done_with(&Response::with_outcome(Outcome::Ok));
+    assert_eq!(Response::decode(&none).unwrap().exception, None);
+}
+
+#[test]
+fn exception_text_of_exactly_128_units() {
+    let text: String = "异".repeat(128);
+    let mut response = Response::with_outcome(Outcome::Failed(FailureReason::ManagedException));
+    response.exception = Some(text.clone());
+    let buf = done_with(&response);
+    assert_eq!(read(&buf, OFF_EXCEPTION_LEN), 128);
+    assert_eq!(Response::decode(&buf).unwrap().exception, Some(text));
+}
+
+#[test]
+fn exception_text_over_128_units_is_truncated() {
+    let text: String = "x".repeat(300);
+    let mut response = Response::with_outcome(Outcome::Failed(FailureReason::ManagedException));
+    response.exception = Some(text);
+    let buf = done_with(&response);
+    assert_eq!(read(&buf, OFF_EXCEPTION_LEN), 128);
+    assert_eq!(
+        Response::decode(&buf).unwrap().exception,
+        Some("x".repeat(128))
+    );
+}
+
+#[test]
+fn truncation_never_splits_a_surrogate_pair() {
+    // 127 个单元之后是一个需要两个单元的字符，放不下就整体舍弃。
+    let text = format!("{}{}", "a".repeat(127), '\u{1F600}');
+    let mut response = Response::with_outcome(Outcome::Failed(FailureReason::Internal));
+    response.exception = Some(text);
+    let buf = done_with(&response);
+    assert_eq!(read(&buf, OFF_EXCEPTION_LEN), 127);
+    assert_eq!(
+        Response::decode(&buf).unwrap().exception,
+        Some("a".repeat(127))
+    );
+}
+
+#[test]
+fn bad_magic_is_rejected() {
+    let mut buf = requested(Command::Probe);
+    buf[0] = b'X';
+    assert_eq!(Block::decode(&buf), Err(ProtoError::BadMagic));
+}
+
+#[test]
+fn unsupported_version_is_rejected() {
+    let mut buf = requested(Command::Probe);
+    put_u32(&mut buf, OFF_VERSION, 2);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(2)));
+}
+
+#[test]
+fn every_reserved_byte_must_be_zero() {
+    let header = (OFF_RESERVED_44..OFF_RESERVED_44 + 4)
+        .chain(OFF_RESERVED_96..OFF_RESERVED_96 + LEN_RESERVED_96);
+    for off in header {
+        let mut buf = requested(Command::Probe);
+        buf[off] = 1;
+        assert_eq!(
+            Block::decode(&buf),
+            Err(ProtoError::NonZeroReserved { offset: off })
+        );
+    }
+    for off in OFF_RESERVED_568..OFF_RESERVED_568 + LEN_RESERVED_568 {
+        let mut buf = done_with(&Response::with_outcome(Outcome::Ok));
+        buf[off] = 1;
+        assert_eq!(
+            Block::decode(&buf),
+            Err(ProtoError::NonZeroReserved { offset: off })
+        );
+    }
+}
+
+#[test]
+fn unknown_kind_is_rejected() {
+    for kind in [7u32, 255, u32::MAX] {
+        let mut buf = requested(Command::Probe);
+        put_u32(&mut buf, OFF_KIND, kind);
+        assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownKind(kind)));
+    }
+}
+
+#[test]
+fn invalid_arg_is_rejected() {
+    let mut buf = requested(Command::SalvageAll {
+        rarity: Rarity::Epic,
+    });
+    put_u32(&mut buf, OFF_ARG, 4);
+    assert_eq!(
+        Block::decode(&buf),
+        Err(ProtoError::InvalidArg { kind: 3, arg: 4 })
+    );
+    for (command, kind) in [
+        (Command::Probe, 2),
+        (Command::SellAll, 4),
+        (Command::DepositAll, 5),
+        (Command::Unload, 6),
+    ] {
+        let mut buf = requested(command);
+        put_u32(&mut buf, OFF_ARG, 1);
+        assert_eq!(
+            Block::decode(&buf),
+            Err(ProtoError::InvalidArg { kind, arg: 1 })
+        );
+    }
+}
+
+#[test]
+fn invalid_state_kind_combinations() {
+    // 非空闲状态但没有命令。
+    let mut buf = requested(Command::Probe);
+    put_u32(&mut buf, OFF_KIND, 0);
+    assert_eq!(
+        Block::decode(&buf),
+        Err(ProtoError::InvalidState { state: 1, kind: 0 })
+    );
+    // 空闲状态却有命令。
+    let mut idle = [0u8; SHM_SIZE];
+    host_init(&mut idle, HOST_PID);
+    put_u32(&mut idle, OFF_KIND, 2);
+    assert_eq!(
+        Block::decode(&idle),
+        Err(ProtoError::InvalidState { state: 0, kind: 2 })
+    );
+}
+
+#[test]
+fn unknown_state_value_is_rejected() {
+    let mut buf = requested(Command::Probe);
+    put_u32(&mut buf, OFF_STATE, 5);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownState(5)));
+}
+
+#[test]
+fn idle_request_area_must_be_empty() {
+    let mut idle = [0u8; SHM_SIZE];
+    host_init(&mut idle, HOST_PID);
+    idle[OFF_ADAPTER_DIGEST] = 1;
+    assert_eq!(
+        Block::decode(&idle),
+        Err(ProtoError::IdleNotEmpty {
+            offset: OFF_ADAPTER_DIGEST
+        })
+    );
+}
+
+#[test]
+fn response_area_must_be_zero_until_done() {
+    let mut buf = requested(Command::Probe);
+    buf[OFF_ELAPSED_US] = 9;
+    assert_eq!(
+        Block::decode(&buf),
+        Err(ProtoError::UnexpectedResponse {
+            state: State::Requested,
+            offset: OFF_ELAPSED_US
+        })
+    );
+}
+
+#[test]
+fn unknown_outcome_and_bad_reasons_are_rejected() {
+    let base = done_with(&Response::with_outcome(Outcome::Ok));
+    let mut buf = base.clone();
+    put_u32(&mut buf, OFF_OUTCOME, 6);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownOutcome(6)));
+    for (outcome, reason) in [
+        (0, 1),
+        (1, 3),
+        (2, 1),
+        (4, 9),
+        (5, 0),
+        (5, 10),
+        (3, 0),
+        (3, 3),
+    ] {
+        let mut buf = base.clone();
+        put_u32(&mut buf, OFF_OUTCOME, outcome);
+        put_u32(&mut buf, OFF_REASON, reason);
+        assert_eq!(
+            Block::decode(&buf),
+            Err(ProtoError::InvalidReason { outcome, reason })
+        );
+    }
+}
+
+#[test]
+fn unknown_flag_bits_are_rejected() {
+    let mut buf = done_with(&Response::with_outcome(Outcome::Ok));
+    put_u32(&mut buf, OFF_FLAGS, 1 << 3);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownFlags(8)));
+}
+
+#[test]
+fn exception_area_consistency() {
+    let with_text = done_with(&full_response());
+    // 长度超过 128。
+    let mut buf = with_text.clone();
+    put_u32(&mut buf, OFF_EXCEPTION_LEN, 129);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::ExceptionTooLong(129)));
+    // 清除标志但保留文本。
+    let mut buf = with_text.clone();
+    put_u32(&mut buf, OFF_FLAGS, FLAG_MAIN_THREAD_OK | FLAG_ARMED);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::ExceptionMismatch));
+    // 长度之后还有非零单元。
+    let mut buf = with_text.clone();
+    buf[OFF_EXCEPTION_TEXT + 2 * 127] = b'z';
+    assert_eq!(Block::decode(&buf), Err(ProtoError::ExceptionMismatch));
+    // 孤立的高代理项。
+    let mut buf = with_text;
+    put_u32(&mut buf, OFF_EXCEPTION_LEN, 1);
+    buf[OFF_EXCEPTION_TEXT..OFF_EXCEPTION_TEXT + 256].fill(0);
+    buf[OFF_EXCEPTION_TEXT..OFF_EXCEPTION_TEXT + 2].copy_from_slice(&0xD800u16.to_le_bytes());
+    assert_eq!(Block::decode(&buf), Err(ProtoError::InvalidExceptionText));
+}
+
+#[test]
+fn oversized_arm_payload_is_rejected_on_encode() {
+    let mut payload = arm_payload();
+    let long = "N".repeat(256);
+    for e in &mut payload.entries {
+        e.class.namespace = long.clone();
+        e.class.name = long.clone();
+        if e.key == "storage_deposit_all" {
+            e.method.returns = long.clone();
+        }
+        if let Some(r) = &mut e.receiver {
+            r.class.namespace = long.clone();
+            r.class.name = long.clone();
+            r.static_field = long.clone();
+        }
+    }
+    let req = request(Command::Arm(payload));
+    let mut buf = [0u8; SHM_SIZE];
+    host_init(&mut buf, HOST_PID);
+    let before = buf;
+    match req.encode(&mut buf) {
+        Err(ProtoError::PayloadTooLarge { len, max }) => {
+            assert!(len > max);
+            assert_eq!(max, 3068);
+        }
+        other => panic!("应为 PayloadTooLarge：{other:?}"),
+    }
+    assert_eq!(buf, before, "出错时缓冲区不变");
+}
+
+#[test]
+fn declared_payload_length_is_bounded() {
+    let mut buf = requested(Command::Arm(arm_payload()));
+    put_u32(&mut buf, OFF_PAYLOAD, 3069);
+    assert_eq!(
+        Block::decode(&buf),
+        Err(ProtoError::PayloadTooLarge {
+            len: 3069,
+            max: 3068
+        })
+    );
+    put_u32(&mut buf, OFF_PAYLOAD, u32::MAX);
+    assert!(matches!(
+        Block::decode(&buf),
+        Err(ProtoError::PayloadTooLarge { .. })
+    ));
+}
+
+#[test]
+fn payload_bytes_after_json_must_be_zero() {
+    let mut buf = requested(Command::Arm(arm_payload()));
+    buf[SHM_SIZE - 1] = 1;
+    assert_eq!(
+        Block::decode(&buf),
+        Err(ProtoError::NonZeroPayload {
+            offset: SHM_SIZE - 1
+        })
+    );
+    let mut probe = requested(Command::Probe);
+    probe[OFF_PAYLOAD + 10] = 1;
+    assert_eq!(
+        Block::decode(&probe),
+        Err(ProtoError::NonZeroPayload {
+            offset: OFF_PAYLOAD + 10
+        })
+    );
+}
+
+#[test]
+fn arm_payload_must_match_adapter_digest() {
+    let mut req = request(Command::Arm(arm_payload()));
+    req.adapter_digest = adapter_digest("other-adapter");
+    let mut buf = [0u8; SHM_SIZE];
+    host_init(&mut buf, HOST_PID);
+    assert_eq!(req.encode(&mut buf), Err(ProtoError::AdapterDigestMismatch));
+
+    let mut buf = requested(Command::Arm(arm_payload()));
+    buf[OFF_ADAPTER_DIGEST] ^= 0xFF;
+    assert_eq!(Block::decode(&buf), Err(ProtoError::AdapterDigestMismatch));
+}
+
+#[test]
+fn arm_payload_with_invalid_entries_is_rejected_in_decode() {
+    let mut buf = requested(Command::Arm(arm_payload()));
+    let len = read(&buf, OFF_PAYLOAD) as usize;
+    let json = String::from_utf8(buf[OFF_PAYLOAD + 4..OFF_PAYLOAD + 4 + len].to_vec()).unwrap();
+    // 等长替换，长度前缀不变：把分解条目的品质值 3 改成越界的 9。
+    let tampered = json.replacen("[0,1,2,3]", "[0,1,2,9]", 1);
+    assert_eq!(tampered.len(), json.len());
+    buf[OFF_PAYLOAD + 4..OFF_PAYLOAD + 4 + len].copy_from_slice(tampered.as_bytes());
+    match Block::decode(&buf) {
+        Err(ProtoError::Actions(ActionsError::Field { field, .. })) => assert_eq!(field, "args"),
+        other => panic!("应为 args 错误：{other:?}"),
+    }
+}
+
+#[test]
+fn request_expiry_helper() {
+    let req = request(Command::Probe);
+    assert!(!req.is_expired(req.deadline_ms));
+    assert!(req.is_expired(req.deadline_ms + 1));
+}
+
+#[test]
+fn signature_and_deadline_fields_are_little_endian() {
+    let buf = requested(Command::Probe);
+    assert_eq!(
+        &buf[OFF_EXPECTED_SIGNATURE..OFF_EXPECTED_SIGNATURE + 8],
+        &0x0102_0304_0506_0708u64.to_le_bytes()
+    );
+    assert_eq!(buf[OFF_EXPECTED_SIGNATURE], 0x08);
+    let mut copy = buf.clone();
+    put_u64(&mut copy, OFF_DEADLINE_MS, 5);
+    assert_eq!(Request::decode(&copy).unwrap().deadline_ms, 5);
+}

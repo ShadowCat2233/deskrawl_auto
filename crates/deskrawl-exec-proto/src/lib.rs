@@ -1,0 +1,64 @@
+//! deskrawl_auto 进程内执行器的协议（`docs/executor-spec.md` 第 3 节）。
+//!
+//! 宿主（`deskrawl_auto`）与进程内组件经一块 4096 字节的命名共享内存一问一答：
+//!
+//! - [`layout`]：共享内存布局，偏移常量是权威定义；
+//! - [`Request`]、[`Response`]、[`Block`]：定长小端编解码，解码对任何输入都不 panic；
+//! - [`host_init`]、[`host_begin`]、[`host_cancel`]、[`component_claim`]、[`component_respond`]：
+//!   纯函数状态转换，不合法的转换返回错误；
+//! - [`inventory_signature`]：宿主与组件共用的背包摘要；
+//! - [`ActionsFile`]、[`ArmPayload`]：`data/actions.json` 模型、校验与 `Arm` 载荷。
+//!
+//! 纯计算：无 I/O、无 `unsafe`、不依赖其他内部 crate。
+//!
+//! ```
+//! use deskrawl_exec_proto::{
+//!     Command, Outcome, Request, Response, SHM_SIZE, component_claim, component_respond,
+//!     host_begin, host_init,
+//! };
+//!
+//! let mut shm = [0u8; SHM_SIZE];
+//! host_init(&mut shm, 4242);
+//! let request = Request {
+//!     command: Command::Probe,
+//!     adapter_digest: [0; 32],
+//!     expected_signature: 0,
+//!     deadline_ms: 1_000,
+//! };
+//! let seq = host_begin(&mut shm, &request)?;
+//! let claimed = component_claim(&mut shm)?;
+//! assert_eq!(claimed.seq, seq);
+//! component_respond(&mut shm, &Response::with_outcome(Outcome::Ok))?;
+//! assert_eq!(Response::decode(&shm)?.outcome, Outcome::Ok);
+//! # Ok::<(), deskrawl_exec_proto::ProtoError>(())
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod actions;
+mod block;
+mod command;
+mod error;
+pub mod layout;
+mod response;
+mod signature;
+
+pub use actions::{
+    ACTIONS_SCHEMA, ActionKey, ActionsFile, ArmPayload, ClassRef, ExecutorEntry, MAX_STRING_LEN,
+    MethodSig, ReceiverRef, SALVAGE_ARG_COUNT, SALVAGE_ARG_MAX, TYPE_INT32, TYPE_VOID,
+    validate_adapter_id, validate_entries,
+};
+pub use block::{
+    Block, Claimed, Request, State, adapter_digest, component_claim, component_respond, host_begin,
+    host_cancel, host_init,
+};
+pub use command::{Command, CommandKind, Rarity};
+pub use error::{ActionsError, ProtoError};
+pub use layout::{MAGIC, PROTOCOL_VERSION, SHM_SIZE, ShmBuf};
+pub use response::{
+    ComponentVersion, FailureReason, Outcome, RefusedReason, Response, truncate_utf16,
+};
+pub use signature::{
+    CONTAINER_INVENTORY, CONTAINER_STORAGE, EMPTY_INVENTORY_SIGNATURE, SlotDigest,
+    inventory_signature,
+};

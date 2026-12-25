@@ -1,0 +1,433 @@
+//! `actions.json` 模型与校验（`docs/executor-spec.md` 第 3.5 节），以及 `Arm` 载荷。
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::layout::PAYLOAD_MAX_JSON;
+use crate::{ActionsError, ProtoError};
+
+/// 当前唯一支持的 `actions.json` 版本。
+pub const ACTIONS_SCHEMA: u32 = 1;
+
+/// 字符串字段的最大字节数。
+pub const MAX_STRING_LEN: usize = 256;
+
+/// 分解方法的返回类型全名（32 位整数）。
+pub const TYPE_INT32: &str = "System.Int32";
+
+/// 出售方法的返回类型全名（空类型）。
+pub const TYPE_VOID: &str = "System.Void";
+
+/// 分解条目 `args` 的个数（分解面板四个按钮）。
+pub const SALVAGE_ARG_COUNT: usize = 4;
+
+/// 分解条目 `args` 的最大值。
+pub const SALVAGE_ARG_MAX: u32 = 3;
+
+/// 执行器条目的逻辑名。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionKey {
+    /// `salvage_all_by_rarity`：按品质全部分解。
+    SalvageAllByRarity,
+    /// `merchant_sell_all`：商人全部出售。
+    MerchantSellAll,
+    /// `storage_deposit_all`：仓库全部存入。
+    StorageDepositAll,
+}
+
+impl ActionKey {
+    /// 全部逻辑名。
+    pub const ALL: [ActionKey; 3] = [
+        Self::SalvageAllByRarity,
+        Self::MerchantSellAll,
+        Self::StorageDepositAll,
+    ];
+
+    /// JSON 中的文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SalvageAllByRarity => "salvage_all_by_rarity",
+            Self::MerchantSellAll => "merchant_sell_all",
+            Self::StorageDepositAll => "storage_deposit_all",
+        }
+    }
+
+    /// 从 JSON 文本解析。
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// 类型引用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassRef {
+    /// 程序集映像名。
+    pub image: String,
+    /// 命名空间，可为空。
+    pub namespace: String,
+    /// 类型名。
+    pub name: String,
+}
+
+/// 方法签名。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MethodSig {
+    /// metadata token。
+    pub token: u32,
+    /// 是否静态方法。
+    #[serde(rename = "static")]
+    pub is_static: bool,
+    /// 参数类型全名。
+    pub params: Vec<String>,
+    /// 返回类型全名。
+    pub returns: String,
+}
+
+/// 接收对象：声明类型上类型为自身的静态字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverRef {
+    /// 单例所在类型。
+    pub class: ClassRef,
+    /// 静态字段名。
+    pub static_field: String,
+}
+
+/// 一个执行器条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorEntry {
+    /// 逻辑名原文；校验通过后一定能由 [`ActionKey::parse`] 解析。
+    pub key: String,
+    /// 声明类型。
+    pub class: ClassRef,
+    /// 方法签名。
+    pub method: MethodSig,
+    /// 方法代码相对 `GameAssembly.dll` 基址的 RVA。
+    pub rva: u32,
+    /// 入口代码 SHA-256 的前 16 字节，32 个小写十六进制字符。
+    pub code_sha256_16: String,
+    /// 接收对象；静态方法为 `null`。
+    pub receiver: Option<ReceiverRef>,
+    /// 分解按钮的品质值；其他条目为空。
+    pub args: Vec<u32>,
+}
+
+impl ExecutorEntry {
+    /// 逻辑名；未知时为 `None`。
+    pub fn action(&self) -> Option<ActionKey> {
+        ActionKey::parse(&self.key)
+    }
+}
+
+/// `data/actions.json`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionsFile {
+    /// 版本，必须为 1。
+    pub schema: u32,
+    /// 三个执行器条目。
+    pub executor: Vec<ExecutorEntry>,
+}
+
+impl ActionsFile {
+    /// 解析并校验。
+    pub fn parse(bytes: &[u8]) -> Result<Self, ActionsError> {
+        let file: Self =
+            serde_json::from_slice(bytes).map_err(|e| ActionsError::Json(e.to_string()))?;
+        file.validate()?;
+        Ok(file)
+    }
+
+    /// 按第 3.5 节校验。
+    pub fn validate(&self) -> Result<(), ActionsError> {
+        if self.schema != ACTIONS_SCHEMA {
+            return Err(ActionsError::Schema(self.schema));
+        }
+        validate_entries(&self.executor)
+    }
+
+    /// 按逻辑名取条目。
+    pub fn entry(&self, key: ActionKey) -> Option<&ExecutorEntry> {
+        self.executor.iter().find(|e| e.action() == Some(key))
+    }
+
+    /// 序列化为带缩进的 JSON（先校验，不输出不合格的文件）。
+    pub fn to_json_pretty(&self) -> Result<String, ActionsError> {
+        self.validate()?;
+        serde_json::to_string_pretty(self).map_err(|e| ActionsError::Json(e.to_string()))
+    }
+}
+
+/// 校验执行器条目数组：恰好三个、key 各一次、每个条目按其 key 的规则合格。
+pub fn validate_entries(entries: &[ExecutorEntry]) -> Result<(), ActionsError> {
+    if entries.len() != ActionKey::ALL.len() {
+        return Err(ActionsError::EntryCount(entries.len()));
+    }
+    let mut seen = HashSet::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(key) = entry.action() else {
+            return Err(field_err(i, entry, "key", "不是已知的执行器逻辑名"));
+        };
+        if !seen.insert(key) {
+            return Err(ActionsError::DuplicateKey {
+                entry: i,
+                key: entry.key.clone(),
+            });
+        }
+        validate_entry(i, entry, key)?;
+    }
+    // 条目数等于 3 且 key 不重复时三者必然齐全；这里仍逐一核对，防止 ActionKey 以后增加成员时漏检。
+    for key in ActionKey::ALL {
+        if !seen.contains(&key) {
+            return Err(ActionsError::MissingKey(key.as_str()));
+        }
+    }
+    Ok(())
+}
+
+fn field_err(i: usize, entry: &ExecutorEntry, field: &'static str, msg: &str) -> ActionsError {
+    ActionsError::Field {
+        entry: i,
+        key: entry.key.clone(),
+        field,
+        message: msg.to_owned(),
+    }
+}
+
+/// 字符串的通用约束：长度上限，且不含 NUL（组件会把这些名称作为 C 字符串交给 IL2CPP 导出）。
+fn check_str(
+    i: usize,
+    entry: &ExecutorEntry,
+    field: &'static str,
+    value: &str,
+    required: bool,
+) -> Result<(), ActionsError> {
+    if required && value.is_empty() {
+        return Err(field_err(i, entry, field, "不能为空"));
+    }
+    if value.len() > MAX_STRING_LEN {
+        return Err(field_err(i, entry, field, "超过 256 字节"));
+    }
+    if value.contains('\0') {
+        return Err(field_err(i, entry, field, "不能含 NUL 字符"));
+    }
+    Ok(())
+}
+
+fn check_class(
+    i: usize,
+    entry: &ExecutorEntry,
+    class: &ClassRef,
+    fields: [&'static str; 3],
+) -> Result<(), ActionsError> {
+    check_str(i, entry, fields[0], &class.image, true)?;
+    check_str(i, entry, fields[1], &class.namespace, false)?;
+    check_str(i, entry, fields[2], &class.name, true)
+}
+
+fn validate_entry(i: usize, entry: &ExecutorEntry, key: ActionKey) -> Result<(), ActionsError> {
+    check_class(
+        i,
+        entry,
+        &entry.class,
+        ["class.image", "class.namespace", "class.name"],
+    )?;
+    if entry.method.token == 0 {
+        return Err(field_err(i, entry, "method.token", "不能为 0"));
+    }
+    for p in &entry.method.params {
+        check_str(i, entry, "method.params", p, true)?;
+    }
+    check_str(i, entry, "method.returns", &entry.method.returns, true)?;
+    if entry.rva == 0 {
+        return Err(field_err(i, entry, "rva", "不能为 0"));
+    }
+    let digest = &entry.code_sha256_16;
+    if digest.len() != 32
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(field_err(
+            i,
+            entry,
+            "code_sha256_16",
+            "必须是 32 个小写十六进制字符",
+        ));
+    }
+    if let Some(r) = &entry.receiver {
+        check_class(
+            i,
+            entry,
+            &r.class,
+            [
+                "receiver.class.image",
+                "receiver.class.namespace",
+                "receiver.class.name",
+            ],
+        )?;
+        check_str(i, entry, "receiver.static_field", &r.static_field, true)?;
+    }
+
+    let m = &entry.method;
+    match key {
+        ActionKey::SalvageAllByRarity => {
+            if !m.is_static {
+                return Err(field_err(
+                    i,
+                    entry,
+                    "method.static",
+                    "分解方法必须是静态方法",
+                ));
+            }
+            if entry.receiver.is_some() {
+                return Err(field_err(i, entry, "receiver", "静态方法不能有接收对象"));
+            }
+            // 参数必须恰好是一个品质枚举；枚举类型本身由组件在进程内按 metadata 核对。
+            if m.params.len() != 1 {
+                return Err(field_err(
+                    i,
+                    entry,
+                    "method.params",
+                    "分解方法必须恰好有 1 个品质枚举参数",
+                ));
+            }
+            if m.returns != TYPE_INT32 {
+                return Err(field_err(
+                    i,
+                    entry,
+                    "method.returns",
+                    "分解方法必须返回 System.Int32",
+                ));
+            }
+            if entry.args.len() != SALVAGE_ARG_COUNT {
+                return Err(field_err(i, entry, "args", "分解条目必须恰好有 4 个品质值"));
+            }
+            if entry.args.iter().any(|&a| a > SALVAGE_ARG_MAX) {
+                return Err(field_err(i, entry, "args", "品质值不得大于 3"));
+            }
+            let distinct: HashSet<u32> = entry.args.iter().copied().collect();
+            if distinct.len() != entry.args.len() {
+                return Err(field_err(i, entry, "args", "品质值不得重复"));
+            }
+        }
+        ActionKey::MerchantSellAll | ActionKey::StorageDepositAll => {
+            if m.is_static {
+                return Err(field_err(i, entry, "method.static", "必须是实例方法"));
+            }
+            if !m.params.is_empty() {
+                return Err(field_err(i, entry, "method.params", "必须没有参数"));
+            }
+            if key == ActionKey::MerchantSellAll && m.returns != TYPE_VOID {
+                return Err(field_err(
+                    i,
+                    entry,
+                    "method.returns",
+                    "出售方法必须返回 System.Void",
+                ));
+            }
+            if entry.receiver.is_none() {
+                return Err(field_err(i, entry, "receiver", "实例方法必须有接收对象"));
+            }
+            if !entry.args.is_empty() {
+                return Err(field_err(i, entry, "args", "必须为空"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验适配包标识：与 `gap-spec.md` 第 3 节 `id` 相同的 `^[a-z0-9][a-z0-9.-]{0,79}$`。
+pub fn validate_adapter_id(id: &str) -> Result<(), ProtoError> {
+    let bytes = id.as_bytes();
+    let ok = match bytes.split_first() {
+        Some((first, rest)) => {
+            matches!(first, b'a'..=b'z' | b'0'..=b'9')
+                && rest.len() <= 79
+                && rest
+                    .iter()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+        }
+        None => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(ProtoError::InvalidAdapterId(id.chars().take(96).collect()))
+    }
+}
+
+/// `Arm` 命令的载荷：组件启用时核对用的适配包标识、`GameAssembly.dll` 指纹与三个条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArmPayload {
+    /// 适配包标识（manifest 的 `id`）。
+    pub adapter_id: String,
+    /// `GameAssembly.dll` 的字节数。
+    pub assembly_size: u64,
+    /// `GameAssembly.dll` 的修改时间（Unix 秒）。
+    pub assembly_mtime_unix: i64,
+    /// `actions.json` 的三个执行器条目。
+    pub entries: Vec<ExecutorEntry>,
+}
+
+impl ArmPayload {
+    /// 由已解析的 `actions.json` 构造；先完整校验，不合格的文件不能用于启用。
+    pub fn from_actions(
+        adapter_id: &str,
+        assembly_size: u64,
+        assembly_mtime_unix: i64,
+        actions: &ActionsFile,
+    ) -> Result<Self, ProtoError> {
+        actions.validate()?;
+        let payload = Self {
+            adapter_id: adapter_id.to_owned(),
+            assembly_size,
+            assembly_mtime_unix,
+            entries: actions.executor.clone(),
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    /// 校验标识、大小与条目。
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        validate_adapter_id(&self.adapter_id)?;
+        if self.assembly_size == 0 {
+            return Err(ProtoError::InvalidAssemblySize);
+        }
+        validate_entries(&self.entries)?;
+        Ok(())
+    }
+
+    /// 编码为紧凑 JSON；超过载荷区容量返回 `PayloadTooLarge`。
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        self.validate()?;
+        let json = serde_json::to_vec(self).map_err(|e| ProtoError::PayloadJson(e.to_string()))?;
+        if json.len() > PAYLOAD_MAX_JSON {
+            return Err(ProtoError::PayloadTooLarge {
+                len: json.len(),
+                max: PAYLOAD_MAX_JSON,
+            });
+        }
+        Ok(json)
+    }
+
+    /// 从 JSON 解码并校验。
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() > PAYLOAD_MAX_JSON {
+            return Err(ProtoError::PayloadTooLarge {
+                len: bytes.len(),
+                max: PAYLOAD_MAX_JSON,
+            });
+        }
+        let payload: Self =
+            serde_json::from_slice(bytes).map_err(|e| ProtoError::PayloadJson(e.to_string()))?;
+        payload.validate()?;
+        Ok(payload)
+    }
+}
