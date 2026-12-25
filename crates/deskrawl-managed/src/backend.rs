@@ -1,6 +1,6 @@
 //! 后端抽象：状态机经它读取游戏、写入锁定与取得时间。
 
-use deskrawl_core::{EnumCatalog, RuleSet, Snapshot};
+use deskrawl_core::{EnumCatalog, ItemCatalog, RuleSet, Snapshot};
 use deskrawl_game::{GameStatus, SaveState};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,8 @@ pub struct Observation {
     pub rules: RuleSet,
     /// 枚举目录。
     pub catalog: EnumCatalog,
+    /// 可选物品目录（用于硬保护识别细分类，如金条、缰绳、符文）。
+    pub item_catalog: Option<ItemCatalog>,
     /// 写入锁定会被拒绝的原因：写入支持不可用，或在线角色且未允许对在线角色写入。
     pub write_refusal: Option<String>,
     /// 本数据目录中是否已有成功的锁定写入（首次只允许 1 件）。

@@ -12,6 +12,7 @@ mod backend;
 mod bulk;
 mod machine;
 mod plan;
+mod protection;
 mod round;
 mod settings;
 pub mod sim;
@@ -29,6 +30,7 @@ pub use plan::{
     ItemRef, LockStep, PLAYING_STATE, Plan, StepOutcome, TOWN_AREA, button_label, inventory,
     inventory_signature, make_plan, readiness, slot_locked, static_checks,
 };
+pub use protection::{action_requires_protection, hard_protection_reason, unprotected_hard_items};
 pub use round::{
     Commit, LockRecord, Note, ROUND_RECEIPT_SCHEMA, RollbackEntry, Round, RoundOutcome,
     RoundReceipt, Verification,

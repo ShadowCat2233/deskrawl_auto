@@ -15,6 +15,7 @@ use crate::plan::{
     StepOutcome, inventory, inventory_signature, make_plan, read_problem, readiness, slot_locked,
     static_checks,
 };
+use crate::protection::unprotected_hard_items;
 use crate::round::{
     Commit, LockRecord, Note, ROUND_RECEIPT_SCHEMA, RollbackEntry, Round, RoundOutcome,
     RoundReceipt, Verification,
@@ -141,6 +142,12 @@ pub struct MachineState {
     pub manual: Option<ManualReason>,
     /// 执行器连续“未开始执行”的次数；成功执行后清零。
     pub not_started: u32,
+    /// 运行中保存的待生效托管设置（M10b）：当前动作核验完成后自动切换。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_settings: Option<ManagedSettings>,
+    /// 运行中规则或设置已变更、待下一安全规划点重新规划（M10b）。
+    #[serde(default)]
+    pub pending_replan: bool,
     /// 最近一次改变的时间。
     pub updated_at: Option<String>,
 }
@@ -284,16 +291,56 @@ impl Machine {
         }
     }
 
-    /// 修改设置：运行中拒绝。
-    pub fn set_settings(&mut self, settings: ManagedSettings) -> Result<(), CommandError> {
-        if self.state.status.is_active() {
-            return Err(CommandError::Conflict(
-                "托管运行中不能修改设置，请先暂停".to_owned(),
-            ));
-        }
+    /// 修改设置（M10b）：
+    /// - 未运行、暂停或已停止时立即生效；
+    /// - 运行中时暂存为 `pending_settings`，绝不中途打断在途动作，待核验完成或回到
+    ///   `Observing`/`Planning` 安全点后自动切换并保留轮次与统计。
+    ///
+    /// 返回 `Ok(true)` 表示已立即生效，`Ok(false)` 表示已暂存等待当前动作核验完成后生效。
+    pub fn set_settings(&mut self, settings: ManagedSettings) -> Result<bool, CommandError> {
         settings.validate().map_err(CommandError::Invalid)?;
+        if self.state.status.is_active() {
+            self.state.pending_settings = Some(settings);
+            self.state.pending_replan = true;
+            return Ok(false);
+        }
         self.settings = settings;
-        Ok(())
+        self.state.pending_settings = None;
+        if self.state.status == Status::Paused {
+            self.state.pending_replan = true;
+        }
+        Ok(true)
+    }
+
+    /// 通知规则已变更（M10b）：运行中记录待重新规划标志，绝不打断在途动作。
+    pub fn notify_rules_changed(&mut self) {
+        if self.state.status.is_active() || self.state.status == Status::Paused {
+            self.state.pending_replan = true;
+        }
+    }
+
+    /// 在安全边界（`Checking`、`Observing`、`Planning` 或 `finish_round`）应用待生效设置，
+    /// 保留本轮运行时间、轮次计数与统计。
+    fn apply_pending_settings(&mut self, now: &Now, report: &mut Report) {
+        if let Some(next) = self.state.pending_settings.take() {
+            self.settings = next;
+            self.state.pending_replan = false;
+            self.state.updated_at = Some(now.text.clone());
+            report.note(
+                "settings_applied",
+                "待生效的托管设置已切换生效（已保留运行时间与轮次统计）".to_owned(),
+            );
+            report.changed = true;
+        } else if self.state.pending_replan
+            && matches!(self.state.status, Status::Observing | Status::Planning)
+        {
+            self.state.pending_replan = false;
+            report.note(
+                "rules_applied",
+                "新规则已生效，将按新规则重新规划（已保留运行时间与轮次统计）".to_owned(),
+            );
+            report.changed = true;
+        }
     }
 
     // ---- 状态转换的公共部分 ----
@@ -391,6 +438,7 @@ impl Machine {
         self.state.step = None;
         self.state.reason = None;
         self.set(Status::Observing, now, report);
+        self.apply_pending_settings(now, report);
         self.emit_receipt(now, report);
         if let Some(receipt) = report.receipts.last() {
             report.note("round", receipt.summary_text());
@@ -650,6 +698,7 @@ impl Machine {
         now: &Now,
         report: &mut Report,
     ) {
+        self.apply_pending_settings(now, report);
         if let Err(reason) = static_checks(obs, &self.settings) {
             self.pause(reason, now, report);
             return;
@@ -763,6 +812,7 @@ impl Machine {
         now: &Now,
         report: &mut Report,
     ) {
+        self.apply_pending_settings(now, report);
         if let Some(problem) = read_problem(obs) {
             self.hold_or_pause(problem, now, report);
             return;
@@ -812,6 +862,7 @@ impl Machine {
         now: &Now,
         report: &mut Report,
     ) {
+        self.apply_pending_settings(now, report);
         let signature = match readiness(obs) {
             Ok(inventory) => inventory_signature(inventory),
             Err(reason) => {
@@ -1152,6 +1203,32 @@ impl Machine {
                 RoundOutcome::Critical,
                 format!(
                     "严重错误：执行前发现 {unlocked_count} 件托管锁定的保留物品已不在原位或已解锁，已中止批量执行"
+                ),
+                now,
+                report,
+            );
+            return;
+        }
+        // M10b 硬保护复核：出售/分解前再次确认背包中没有未锁定的受保护高阶或不完整物品。
+        let salvage_val = rarity
+            .as_deref()
+            .and_then(|name| obs.catalog.value_of(deskrawl_core::EnumKind::Rarity, name));
+        let exposed = unprotected_hard_items(
+            inventory,
+            commit.action,
+            salvage_val,
+            &obs.catalog,
+            obs.item_catalog.as_ref(),
+        );
+        if !exposed.is_empty() {
+            let (first_idx, first_reason) = exposed[0];
+            self.pause(
+                format!(
+                    "硬保护拦截：背包中仍有 {} 件未锁定的受保护物品（如第 {} 格：{}）可能被{}触及，已拒绝执行并暂停",
+                    exposed.len(),
+                    first_idx + 1,
+                    first_reason,
+                    commit.action.label()
                 ),
                 now,
                 report,

@@ -463,9 +463,13 @@ fn commands_are_checked_against_the_state() {
     }
     m.command(Command::Run, &now).unwrap();
     assert!(m.command(Command::Run, &now).is_err());
-    assert!(m.set_settings(ManagedSettings::default()).is_err());
+    // M10b：运行中修改设置不再报错，而是暂存为 pending_settings，待核验完成后生效。
+    assert!(!m.set_settings(ManagedSettings::default()).unwrap());
+    assert!(m.state.pending_settings.is_some());
+    assert!(m.state.pending_replan);
     m.command(Command::Pause, &now).unwrap();
-    m.set_settings(settings(BulkAction::Sell, 3)).unwrap();
+    assert!(m.set_settings(settings(BulkAction::Sell, 3)).unwrap());
+    assert!(m.state.pending_settings.is_none());
     assert!(
         m.set_settings(ManagedSettings {
             await_timeout_minutes: 0,
@@ -695,4 +699,151 @@ fn snapshot_failure_while_awaiting_user_pauses_after_grace() {
     let (m, _, _, _) = inject(Status::AwaitingUser, Fault::SnapshotFailure);
     assert_eq!(m.state.status, Status::Paused);
     assert!(m.state.reason.as_deref().unwrap().contains("模拟快照失败"));
+}
+
+#[test]
+fn hot_reload_in_active_states_preserves_round_and_switches_after_verify() {
+    for target in [
+        Status::Executing,
+        Status::AwaitingUser,
+        Status::ExecutingBulk,
+        Status::Verifying,
+    ] {
+        let mut game = SimGame::standard();
+        game.executor = deskrawl_managed::ExecutorStatus::Available;
+        game.drag_confirmed = true;
+        game.bulk_applied_before = true;
+        let initial = ManagedSettings {
+            action: BulkAction::Deposit,
+            auto_execute: matches!(target, Status::ExecutingBulk | Status::Verifying),
+            max_cycles: 2,
+            ..ManagedSettings::default()
+        };
+        let mut m = Machine::new(initial.clone(), MachineState::default());
+        m.command(Command::Run, &game.now()).unwrap();
+        drive_until(&mut m, &mut game, |m| m.state.status == target);
+        assert_eq!(m.state.status, target, "{target:?}");
+        let started_ms = m.state.run_started_ms;
+        let round_num = m.state.rounds;
+
+        // 在途状态下修改设置：必须暂存，不能立即篡改当前 settings。
+        let updated = ManagedSettings {
+            action: BulkAction::Sell,
+            max_cycles: 5,
+            ..initial.clone()
+        };
+        assert!(!m.set_settings(updated.clone()).unwrap());
+        assert_eq!(m.settings.action, BulkAction::Deposit, "{target:?}");
+        assert_eq!(m.state.pending_settings.as_ref(), Some(&updated));
+        m.notify_rules_changed();
+
+        if target == Status::AwaitingUser {
+            game.bulk(BulkAction::Deposit, None);
+        }
+        // 推进直到离开当前轮并切换生效。
+        for _ in 0..40 {
+            m.tick(&mut game);
+            if m.state.pending_settings.is_none() {
+                break;
+            }
+            if m.state.status == Status::AwaitingUser {
+                game.bulk(BulkAction::Deposit, None);
+            }
+        }
+        assert_eq!(m.settings.action, BulkAction::Sell, "{target:?}");
+        assert_eq!(m.settings.max_cycles, 5, "{target:?}");
+        assert_eq!(m.state.run_started_ms, started_ms, "{target:?}");
+        assert!(m.state.rounds >= round_num, "{target:?}");
+    }
+}
+
+#[test]
+fn hard_protection_blocks_unprotected_items_before_executing_bulk() {
+    use deskrawl_core::{EnumCatalog, EnumKind, Instance, InstanceState, ItemDef, Slot};
+    let mut game = SimGame::standard();
+    game.executor = deskrawl_managed::ExecutorStatus::Available;
+    game.drag_confirmed = true;
+    game.bulk_applied_before = true;
+    let mut m = Machine::new(
+        ManagedSettings {
+            action: BulkAction::Sell,
+            auto_execute: true,
+            max_cycles: 1,
+            ..ManagedSettings::default()
+        },
+        MachineState::default(),
+    );
+    m.command(Command::Run, &game.now()).unwrap();
+    // 使用纯硬保护测试夹具：构建含神圣/黑雾/损坏格子的观察验证 pre-flight 拦截。
+    let mut catalog = EnumCatalog::new();
+    catalog.insert(
+        EnumKind::ItemType,
+        vec![("Equipment".to_owned(), 3), ("Rune".to_owned(), 5)],
+    );
+    catalog.insert(
+        EnumKind::Rarity,
+        vec![
+            ("Common".to_owned(), 0),
+            ("Divine".to_owned(), 4),
+            ("RuneSet".to_owned(), 5),
+        ],
+    );
+    let mut s = Slot {
+        index: 0,
+        count: 1,
+        uid: Some("u-divine".to_owned()),
+        slot_locked: false,
+        item: Some(ItemDef {
+            asset: Some("FakeDivine".to_owned()),
+            item_type: 3,
+            equip_slot: 0,
+            base_rarity: 4,
+            class_mask: 0,
+            max_stack: 1,
+        }),
+        instance: InstanceState::Present(Instance {
+            item_level: 60,
+            rarity: 4,
+            locked: false,
+            affixes: vec![],
+            upgrade_level: None,
+            is_ancient: Some(false),
+            is_black_mist: Some(false),
+        }),
+        issues: vec![],
+    };
+    let inv = deskrawl_core::Container {
+        kind: deskrawl_core::ContainerKind::Inventory,
+        available: true,
+        slot_count: 10,
+        slots: vec![s.clone()],
+    };
+    assert_eq!(
+        deskrawl_managed::unprotected_hard_items(&inv, BulkAction::Sell, None, &catalog, None)
+            .len(),
+        1
+    );
+    assert!(
+        deskrawl_managed::unprotected_hard_items(&inv, BulkAction::Deposit, None, &catalog, None)
+            .is_empty()
+    );
+    if let InstanceState::Present(ref mut inst) = s.instance {
+        inst.locked = true;
+    }
+    let locked_inv = deskrawl_core::Container {
+        kind: deskrawl_core::ContainerKind::Inventory,
+        available: true,
+        slot_count: 10,
+        slots: vec![s],
+    };
+    assert!(
+        deskrawl_managed::unprotected_hard_items(
+            &locked_inv,
+            BulkAction::Sell,
+            None,
+            &catalog,
+            None
+        )
+        .is_empty()
+    );
 }

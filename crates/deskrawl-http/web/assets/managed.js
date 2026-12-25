@@ -115,7 +115,9 @@ export function managedActions(state) {
     canStop: stoppable,
     canRollback: stoppable && Boolean(round) && !round.commit && (round.locked?.length ?? 0) > 0,
     canReset: status === "paused" || status === "stopped",
-    canEdit: !isActive(status),
+    // M10b：运行中允许编辑保存设置（原子落盘，待当前动作核验后生效）。
+    canEdit: true,
+    hotReload: isActive(status),
   };
 }
 
@@ -180,6 +182,12 @@ export function previewLines(preview) {
   }
   if (preview.summary) {
     lines.push({ kind: "info", text: preview.summary });
+  }
+  if (preview.plan?.hard_protected_count > 0) {
+    lines.push({
+      kind: "info",
+      text: `硬保护生效：${preview.plan.hard_protected_count} 件（不可关闭；出售/分解时优先保留）`,
+    });
   }
   if (preview.plan?.limit) {
     lines.push({ kind: "info", text: preview.plan.limit });

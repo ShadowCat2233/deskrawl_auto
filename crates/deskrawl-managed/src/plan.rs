@@ -13,6 +13,7 @@ use deskrawl_game::uid_digest;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::Observation;
+use crate::protection::{action_requires_protection, hard_protection_reason};
 use crate::settings::{BulkAction, ManagedSettings};
 
 /// 城镇区域的枚举常量名。
@@ -106,6 +107,12 @@ pub struct LockStep {
     pub rule_id: Option<String>,
     /// 判定结果是否为 `Unknown`。
     pub unknown: bool,
+    /// 是否由不可关闭的高阶物品硬保护强制保留（M10b）。
+    #[serde(default)]
+    pub hard_protected: bool,
+    /// 硬保护原因（仅 `hard_protected == true` 时有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_reason: Option<String>,
     /// 结果。
     pub outcome: StepOutcome,
     /// M7 写入回执 ID。
@@ -135,6 +142,9 @@ pub struct Plan {
     pub keep: u32,
     /// 其中已经锁定的件数。
     pub already_locked: u32,
+    /// 硬保护生效的物品总数（出售/分解时强制保留，不可关闭；含已锁定与待锁定）。
+    #[serde(default)]
+    pub hard_protected_count: u32,
     /// 锁定步骤。
     pub locks: Vec<LockStep>,
     /// 因限额推迟、本计划未包含的锁定件数。
@@ -161,6 +171,9 @@ impl Plan {
             self.locks.len(),
             self.affected.len()
         );
+        if self.hard_protected_count > 0 {
+            text.push_str(&format!("（含硬保护 {} 件）", self.hard_protected_count));
+        }
         if self.deferred > 0 {
             text.push_str(&format!("，推迟 {} 件", self.deferred));
         }
@@ -325,8 +338,10 @@ pub fn make_plan(
     let rules_enabled = obs.rules.rules.iter().filter(|r| r.enabled).count();
     let rarity = salvage_rarity(obs, settings)?;
     let result = preview(snapshot, &compiled, &obs.catalog);
+    let protect_enabled = action_requires_protection(settings.action);
     let mut keep = 0u32;
     let mut already_locked = 0u32;
+    let mut hard_protected_count = 0u32;
     let mut wanted = Vec::new();
     let mut affected = Vec::new();
     for preview in result
@@ -340,8 +355,17 @@ pub fn make_plan(
         if !at_risk(slot, rarity, settings.action) {
             continue;
         }
-        let keeper = matches!(preview.outcome, Outcome::Match | Outcome::Unknown);
+        let protection_reason = if protect_enabled {
+            hard_protection_reason(slot, &obs.catalog, obs.item_catalog.as_ref())
+        } else {
+            None
+        };
+        let hard_protected = protection_reason.is_some();
+        let keeper = hard_protected || matches!(preview.outcome, Outcome::Match | Outcome::Unknown);
         let locked = slot_locked(slot);
+        if hard_protected {
+            hard_protected_count += 1;
+        }
         if keeper {
             keep += 1;
             if locked {
@@ -351,6 +375,8 @@ pub fn make_plan(
                     item: ItemRef::of(slot, obs, names),
                     rule_id: preview.rule_id.clone(),
                     unknown: preview.outcome == Outcome::Unknown,
+                    hard_protected,
+                    protection_reason: protection_reason.map(str::to_owned),
                     outcome: StepOutcome::Pending,
                     receipt: None,
                     detail: None,
@@ -360,6 +386,8 @@ pub fn make_plan(
             affected.push(ItemRef::of(slot, obs, names));
         }
     }
+    // 硬保护物品优先锁定，确保在单轮上限截断时仍优先受到保护。
+    wanted.sort_by_key(|step| (!step.hard_protected, step.item.index));
     let deferred = wanted.len().saturating_sub(capacity);
     wanted.truncate(capacity);
     let limit = (deferred > 0).then(|| {
@@ -379,6 +407,7 @@ pub fn make_plan(
         inventory_items: u32::try_from(inventory.slots.len()).unwrap_or(u32::MAX),
         keep,
         already_locked,
+        hard_protected_count,
         locks: wanted,
         deferred: u32::try_from(deferred).unwrap_or(u32::MAX),
         limit,

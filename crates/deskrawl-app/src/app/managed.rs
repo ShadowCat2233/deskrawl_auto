@@ -360,7 +360,7 @@ impl App {
         self.managed_json().await
     }
 
-    /// 修改托管设置（运行中拒绝）并保存。将 `auto_execute` 从 `false` 改为 `true` 时，
+    /// 修改托管设置（M10b 支持运行中热更新）并立即原子落盘。将 `auto_execute` 从 `false` 改为 `true` 时，
     /// 强制要求 `confirm_risk == true`。
     pub async fn managed_set_settings(
         self: &Arc<Self>,
@@ -372,13 +372,20 @@ impl App {
         let app = Arc::clone(self);
         blocking(move || {
             let mut slot = lock(&app.managed);
-            let enabling_auto = !slot.machine.settings.auto_execute && settings.auto_execute;
+            let effective_auto = slot
+                .machine
+                .state
+                .pending_settings
+                .as_ref()
+                .map_or(slot.machine.settings.auto_execute, |s| s.auto_execute);
+            let enabling_auto = !effective_auto && settings.auto_execute;
             if enabling_auto && !confirm_risk {
                 return Err(AppError::InvalidRequest(
                     "开启自动执行需要确认风险（confirm_risk: true）".to_owned(),
                 ));
             }
-            slot.machine
+            let applied_now = slot
+                .machine
                 .set_settings(settings.clone())
                 .map_err(command_error)?;
             slot.command_gen = slot.command_gen.wrapping_add(1);
@@ -390,23 +397,46 @@ impl App {
                     json!({ "confirm_risk": true }),
                 );
             }
+            let suffix = if applied_now {
+                ""
+            } else {
+                "（已暂存，待当前动作核验完成后生效）"
+            };
             app.log(
                 "managed",
                 "settings_changed",
                 format!(
-                    "托管设置：{}，自动执行={}，等待超时 {} 分钟，最多 {} 轮，运行时间上限 {} 分钟",
+                    "托管设置：{}，自动执行={}，等待超时 {} 分钟，最多 {} 轮，运行时间上限 {} 分钟{suffix}",
                     settings.action.label(),
                     settings.auto_execute,
                     settings.await_timeout_minutes,
                     settings.max_cycles,
                     settings.time_budget_minutes
                 ),
-                json!({ "settings": settings }),
+                json!({ "settings": settings, "applied_now": applied_now }),
             );
             app.apply_managed_report(&mut slot, Report::default(), true)
         })
         .await?;
         self.managed_json().await
+    }
+
+    /// 规则更新后通知托管状态机在下一安全规划点生效（不打断在途动作）。
+    pub(super) fn notify_managed_rules_changed(&self) {
+        let mut slot = lock(&self.managed);
+        if slot.machine.state.status.is_active() || slot.machine.state.status == Status::Paused {
+            slot.machine.notify_rules_changed();
+            slot.command_gen = slot.command_gen.wrapping_add(1);
+            let summary = summary(&slot.machine);
+            *lock(&self.managed_summary) = summary.clone();
+            self.emit("managed", summary.to_string());
+            self.log(
+                "managed",
+                "rules_queued",
+                "规则已更新，将在当前动作核验完成后按新规则重新规划".to_owned(),
+                json!({ "status": slot.machine.state.status }),
+            );
+        }
     }
 
     /// `GET /api/v1/managed` 的内容：设置、状态、执行器状态、只读预览与最近的轮次回执。
@@ -425,6 +455,8 @@ impl App {
                 slot.machine.step_text(),
             )
         };
+        let settings_pending = state.pending_settings.is_some();
+        let replan_pending = state.pending_replan;
         let preview = self.managed_preview(&settings);
         let executor_status = self.executor_status();
         let drag_confirmed = self.drag_confirmed.load(Ordering::SeqCst);
@@ -438,6 +470,8 @@ impl App {
         Ok(json!({
             "document_status": status,
             "settings": settings,
+            "settings_pending": settings_pending,
+            "replan_pending": replan_pending,
             "state": state,
             "step": step,
             "executor_status": executor_status,
@@ -1337,6 +1371,7 @@ impl App {
             GameState::Connected { game_build, .. } => game_build.clone(),
             _ => None,
         };
+        let item_catalog = inner.item_catalog.clone();
         Ok(Observation {
             game_build,
             save,
@@ -1344,6 +1379,7 @@ impl App {
             snapshot,
             rules: inner.rules.clone(),
             catalog,
+            item_catalog,
             write_refusal,
             applied_before,
         })

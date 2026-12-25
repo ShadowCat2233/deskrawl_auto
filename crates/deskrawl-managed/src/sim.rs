@@ -660,6 +660,7 @@ impl ManagedBackend for SimGame {
             },
             rules: self.rules.clone(),
             catalog: sim_catalog(),
+            item_catalog: None,
             write_refusal: self.write_refusal(),
             applied_before: self.applied_before,
         })

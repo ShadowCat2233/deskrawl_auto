@@ -1100,6 +1100,7 @@ impl App {
             inner.rules = next;
             inner.rules_status = DocStatus::Ok;
         }
+        self.notify_managed_rules_changed();
         self.publish_state();
         Ok((revision, extra))
     }

@@ -168,8 +168,11 @@ export function createManaged(ctx, root) {
   }
 
   function renderSettings() {
-    const settings = view.settings;
-    const editable = managedActions(view.state).canEdit;
+    const actions = managedActions(view.state);
+    const settings = view.state?.pending_settings ?? view.settings;
+    const editable = actions.canEdit;
+    const hotReload = actions.hotReload;
+    const pendingBanner = view.settings_pending || view.replan_pending || view.state?.pending_settings || view.state?.pending_replan;
     const rarities = store.catalog?.enums?.rarity ?? [];
     const action = select(BULK_ACTIONS, settings.action, () => syncRarity());
     const rarityOptions = rarities.map((r) => ({ value: r.name, label: r.label || r.name }));
@@ -249,7 +252,9 @@ export function createManaged(ctx, root) {
       field("运行时间上限（分钟）", budget, "0 表示不限"),
       errors,
       el("button", { type: "submit", class: "btn btn-primary", text: "保存设置", disabled: !editable }),
-      editable ? null : el("p", { class: "muted small", text: "托管运行中不能修改设置，请先暂停。" }),
+      hotReload
+        ? el("p", { class: "muted small", text: "运行中修改将立即落盘，待当前动作核验完成后自动切换并保留轮次与统计。" })
+        : null,
     );
     for (const control of [action, rarity, autoExec, timeout, cycles, budget]) {
       control.disabled = !editable;
@@ -257,6 +262,9 @@ export function createManaged(ctx, root) {
     replace(
       settingsCard,
       el("h2", { text: "设置" }),
+      pendingBanner
+        ? el("p", { class: "banner banner-warn small", text: "新配置已保存，待当前动作核验后生效（不打断在途动作，保留轮次与统计）。" })
+        : null,
       view.document_status !== "ok"
         ? el("p", { class: "banner banner-warn small", text: "托管设置文件无法读取，正在使用默认值；保存设置会先备份原文件再覆盖。" })
         : null,
@@ -282,8 +290,21 @@ export function createManaged(ctx, root) {
         ? el(
             "div",
             {},
-            el("h3", { text: `将锁定（${plan.locks.length}）` }),
-            el("ul", { class: "preview-list" }, ...plan.locks.map((step) => el("li", { text: `${itemText(step.item)}${step.unknown ? "（判定未知，按保留处理）" : ""}` }))),
+            el("h3", {
+              text: `将锁定（${plan.locks.length}${plan.hard_protected_count ? `，含硬保护 ${plan.hard_protected_count}` : ""}）`,
+            }),
+            el(
+              "ul",
+              { class: "preview-list" },
+              ...plan.locks.map((step) => {
+                const tag = step.hard_protected
+                  ? `（硬保护：${step.protection_reason || "高阶/不完整"}）`
+                  : step.unknown
+                    ? "（判定未知，按保留处理）"
+                    : "（规则命中）";
+                return el("li", { text: `${itemText(step.item)}${tag}` });
+              }),
+            ),
           )
         : null,
       plan?.affected?.length

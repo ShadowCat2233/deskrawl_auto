@@ -32,7 +32,8 @@ describe("managedActions", () => {
     const running = managedActions({ status: "awaiting_user" });
     assert.equal(running.canPause, true);
     assert.equal(running.canStop, true);
-    assert.equal(running.canEdit, false);
+    assert.equal(running.canEdit, true);
+    assert.equal(running.hotReload, true);
     assert.equal(running.canReset, false);
     const rolling = managedActions({ status: "rolling_back" });
     assert.equal(rolling.canPause, false);
@@ -42,6 +43,7 @@ describe("managedActions", () => {
     assert.equal(paused.canStop, true);
     assert.equal(paused.canReset, true);
     assert.equal(paused.canEdit, true);
+    assert.equal(paused.hotReload, false);
     assert.equal(managedActions({ status: "stopped" }).canStop, false);
   });
 
@@ -126,6 +128,12 @@ describe("previewLines", () => {
       ["warn", "info"],
     );
     assert.ok(lines[1].text.startsWith("若允许"));
+    const withProtected = previewLines({
+      available: true,
+      summary: "全部出售：保留 2 件",
+      plan: { hard_protected_count: 2 },
+    });
+    assert.ok(withProtected.some((l) => l.text.includes("硬保护生效：2 件")));
     const blocked = previewLines({ available: true, readiness: "不在城镇", plan_error: "没有启用的规则" });
     assert.deepEqual(
       blocked.map((l) => l.kind),

@@ -141,7 +141,14 @@ fn settings_are_validated_saved_and_locked_while_running() {
     *h.backend.area.lock().unwrap() = Some("Combat".to_owned());
     command(&h, "run", &json!({}));
     wait_status(&h, "observing");
-    set_settings(&h, &json!({})).assert_error(409, "conflict");
+    // M10b：运行中保存设置会原子落盘并暂存为待生效配置，不再返回 409。
+    let hot = set_settings(&h, &json!({"action": "sell", "max_cycles": 4}));
+    assert_eq!(hot.status, 200, "{}", hot.text());
+    let body = hot.json();
+    assert!(
+        body["settings_pending"] == true || body["settings"]["max_cycles"] == 4,
+        "{body}"
+    );
 }
 
 #[test]
