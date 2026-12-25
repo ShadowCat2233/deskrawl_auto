@@ -1,7 +1,8 @@
 //! deskrawl_auto 的规则引擎。
 //!
 //! 本 crate 实现 `docs/core-spec.md`：物品模型、枚举目录、规则文档的解析与校验（含可达性）、
-//! 规则编译、三值判定与预览，以及物品目录与预览显示名（`docs/catalog-spec.md`）。
+//! 规则编译、三值判定与预览，物品目录与预览显示名（`docs/catalog-spec.md`），以及 Steam 社区市场的
+//! 费用换算（[`market`]，`docs/steam-spec.md` 第 5.1 节）。
 //! 纯计算：无 I/O、无异步运行时、无平台 API。
 //!
 //! ```
@@ -28,6 +29,7 @@ mod compile;
 mod error;
 mod eval;
 mod item_catalog;
+pub mod market;
 mod model;
 mod preview;
 mod reach;
