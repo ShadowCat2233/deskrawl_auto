@@ -23,7 +23,7 @@ use deskrawl_core::{
 };
 use deskrawl_game::{
     ByteOutcome, ByteWrite, CharacterEquipment, GameStatus, LockField, LockSlot, SaveState,
-    uid_digest,
+    StoragePage, StorageState, uid_digest,
 };
 use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
 use deskrawl_steam::{SteamConfig, TlsRoots as SteamRoots};
@@ -315,6 +315,12 @@ pub struct FakeBackend {
     pub inventory_slots: Mutex<Option<Vec<Slot>>>,
     /// 覆盖快照中的仓库非空格子（`Some` 时替换默认空仓库；M11b 测试用）。
     pub storage_slots: Mutex<Option<Vec<Slot>>>,
+    /// 覆盖快照中的背包格位数（M11b 搬运测试用）。
+    pub inventory_capacity: Mutex<Option<u32>>,
+    /// 覆盖快照中的仓库格位数（M11b 搬运测试用）。
+    pub storage_capacity: Mutex<Option<u32>>,
+    /// 覆盖 `storage_state()` 返回的仓库页布局（M11b 测试用）。
+    pub storage_state: Mutex<Option<StorageState>>,
 }
 
 impl FakeBackend {
@@ -453,6 +459,12 @@ impl GameBackend for FakeBackend {
         }
         if let Some(slots) = self.storage_slots.lock().unwrap().clone() {
             snapshot.containers[1].slots = slots;
+        }
+        if let Some(capacity) = *self.inventory_capacity.lock().unwrap() {
+            snapshot.containers[0].slot_count = capacity;
+        }
+        if let Some(capacity) = *self.storage_capacity.lock().unwrap() {
+            snapshot.containers[1].slot_count = capacity;
         }
         if self.unknown_slot.load(Ordering::SeqCst) {
             let mut unknown = snapshot.containers[0].slots[0].clone();
@@ -665,7 +677,70 @@ impl GameBackend for FakeBackend {
     }
 
     fn save_directories(&self) -> Result<Vec<PathBuf>, AppError> {
+        self.require()?;
         Ok(self.save_dirs.lock().unwrap().clone())
+    }
+
+    fn storage_state(&self) -> Result<StorageState, AppError> {
+        self.require()?;
+        if let Some(mut state) = self.storage_state.lock().unwrap().clone() {
+            let slots = self
+                .storage_slots
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default();
+            for page in &mut state.pages {
+                let start = page.index * state.page_size;
+                let used = slots
+                    .iter()
+                    .filter(|slot| slot.index >= start && slot.index < start + state.page_size)
+                    .count() as u32;
+                page.used = used;
+                page.free = if page.unlocked {
+                    state.page_size.saturating_sub(used)
+                } else {
+                    0
+                };
+            }
+            return Ok(state);
+        }
+        let slots = self
+            .storage_slots
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        let capacity = self
+            .storage_capacity
+            .lock()
+            .unwrap()
+            .unwrap_or(deskrawl_game::storage::PAGE_SIZE * 8);
+        let page_size = deskrawl_game::storage::PAGE_SIZE;
+        let page_count = capacity / page_size;
+        let pages = (0..page_count)
+            .map(|index| {
+                let start = index * page_size;
+                let used = slots
+                    .iter()
+                    .filter(|slot| slot.index >= start && slot.index < start + page_size)
+                    .count() as u32;
+                StoragePage {
+                    index,
+                    unlocked: index == 0,
+                    used,
+                    free: if index == 0 { page_size - used } else { 0 },
+                }
+            })
+            .collect();
+        Ok(StorageState {
+            capacity,
+            page_size,
+            page_count,
+            selected_page: 0,
+            pages,
+            issues: Vec::new(),
+        })
     }
 }
 

@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M11b-3 剩余步骤（分区配置、预演/批量执行、备份回执与“仓库”页）**：
+  - settings 文档（schema 1）新增 `storage.zones`（六类物品 → 目标页，默认全为第 0 页），支持乐观并发 `expected_revision` 与区块重置 `storage`。
+  - 新接口：`GET /api/v1/storage`、`PUT /api/v1/storage/zones`、`POST /api/v1/storage/transfer/preview`（调用 `plan_transfer`，含 `plan_hash`）、`POST /api/v1/storage/transfer/execute`（确认与哈希门禁 → 首次单步限制 `first_transfer_single` → 完整存档目录备份（失败即 `cancelled`）→ 单任务内逐条复用单步 `MoveSlot` 与读回核对 → 任一步异常立即停止 → 写 `storage_transfer` 回执与 `receipt` 事件；满页剩余返回 `paused` 并提示暂停等待）与 `GET /api/v1/storage/receipts`；错误码新增 `first_transfer_single`（400）。`GameBackend` 新增只读 `storage_state()`。
+  - 前端新增“仓库”页（页卡片、分区下拉、拖拽确认、源格选择与锁定过滤、预演对比、确认执行与回执详情/列表），全局回执页支持展示 `storage_transfer` 回执；`api.js` 新增 `put`。
+  - 边界保护：不可堆叠源格若格内 `count > 1`（如实机符文静态 `max_stack=1` 而格内 `count=2`），在计划阶段直接返回 `400 invalid_request`（避免整格计划与单步每次 1 件限制冲突导致中途 `partial`），仅检查所选源格不影响目标容器已有此类格子。
+  - 测试：新增 `tests/storage_transfer.rs` 11 项与 `web-tests/storage.test.mjs` 7 项（node 测试累计 70 项通过）。单人角色 `M11aProbe` 实机批量验收通过：首次多步 `400 first_transfer_single` 未搬运、首次单步批量成功并落完整备份与回执、成功后两步取出（含合并）与两步按分区存入均 `ok` 且逐步读回一致、未解锁分区运行期 400 拒绝；验收后夹具精确复原，游戏进程正常响应（详见 `docs/m11b-spec.md` 第 5.3 节）。
 - **M11b-3 第一步（宿主接入 `MoveSlot`）**：
   - `deskrawl-app`：新模块 `app/storage.rs`（`StorageMoveSpec`、`App::storage_move`）经执行器客户端投递 `Arm`（携带 `moves`）与 `MoveSlot`：前置检查（存档状态、在线角色、执行器就绪、`moves`、拖拽确认、鼠标左键、执行前快照与单步校验）→ `Arm` 后只读复核 → 投递 `MoveSlot`（`expected_signature = 0`）→ 始终 `Unload` → 读回快照核对（变化格按物品/数量/实例比较、其余格完全一致；`no_op` 要求未变化；不一致报告 `mismatch`）并刷新缓存快照；日志类别 `storage`、事件 `move`。新接口 `POST /api/v1/storage/move`（`docs/api.md` 第 15 节）；集成测试 `tests/storage.rs` 15 项与 `FakeBackend` 槽位覆盖/搬运模拟。
   - 实机验证（单人角色 `M11aProbe`，真实执行器组件 0.2.0）：`storage-to-inventory 6→0 ×1`、`inventory-to-storage 0→6 ×1`、`storage-to-storage 6→7 ×1` 与 `7→6 ×1` 全部 `outcome = ok` 且读回 `verified.state = ok`，夹具复原；撤销拖拽确认后返回 `refused` 且未打开会话。

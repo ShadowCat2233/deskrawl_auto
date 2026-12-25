@@ -37,7 +37,10 @@ mod writes;
 pub use steam::{
     CookieSource, INVENTORY_TTL, LoginPoll, MAX_STEAM_ITEMS, QUOTE_TTL, SaleItem, parse_sale_items,
 };
-pub use storage::{StorageMoveSpec, parse_direction};
+pub use storage::{
+    StorageMoveSpec, TransferSpec, parse_direction, parse_transfer_direction,
+    parse_transfer_indices,
+};
 pub use update::{AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, UpdateStatus};
 pub use writes::{
     BatchOutcome, BatchReceipt, ItemOutcome, MAX_BATCH, Persistence, RECEIPT_SCHEMA, WriteMode,

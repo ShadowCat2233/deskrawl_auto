@@ -1418,3 +1418,51 @@ details.card > summary {
 .kv dd {
   margin: 0;
 }
+
+.storage-pages {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 0.6rem;
+  margin: 0.5rem 0;
+}
+
+.storage-page-card.is-locked {
+  opacity: 0.7;
+}
+
+.storage-page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.storage-zone-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 0.5rem 1rem;
+}
+
+.storage-zone-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.storage-zone-label {
+  min-width: 4em;
+}
+
+.storage-transfer .table-wrap,
+.storage-preview .table-wrap {
+  overflow-x: auto;
+}
+
+.storage-receipt-item {
+  border-top: 1px solid var(--line);
+  padding: 0.4rem 0;
+}
+
+.storage-receipt-item p {
+  margin: 0.15rem 0;
+}

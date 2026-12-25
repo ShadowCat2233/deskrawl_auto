@@ -5,6 +5,7 @@ import { confirmDialog, el, toast } from "./dom.js";
 import {
   errorSummary,
   formatTime,
+  pauseReasonText,
   persistenceText,
   plannedCount,
   receiptItemText,
@@ -43,8 +44,38 @@ export async function submit(api, path, body) {
   throw new Error("等待回执超时，请稍后在“回执”页查看。");
 }
 
-// 回执详情（逐项列出结果与前置检查；支持 M7/Steam 回执与 M8c 执行器回执）。
+// 回执详情（逐项列出结果与前置检查；支持 M7/Steam 回执、M8c 执行器回执与 M11b 搬运回执）。
 export function receiptView(receipt, { compact = false } = {}) {
+  if (receipt?.kind === "storage_transfer") {
+    const facts = [
+      `时间 ${formatTime(receipt.finished_at ?? receipt.created_at)}`,
+      `计划 ${receipt.planned_steps ?? 0} 步，完成 ${receipt.completed_steps ?? 0} 步，已搬 ${receipt.moved_count ?? 0} 件`,
+    ];
+    if (!compact && receipt.backup) {
+      facts.push(`已备份存档 ${receipt.backup.files} 个文件（${receipt.backup.id}）`);
+    }
+    const steps = el("ol", { class: "receipt-items" });
+    for (const step of receipt.steps ?? []) {
+      steps.append(
+        el("li", {
+          data: { outcome: step.ok ? "ok" : "refused" },
+          text: `第 ${(step.step ?? 0) + 1} 步：格 ${step.from} → 格 ${step.to} ×${step.count}（${step.merge ? "合并" : "新格"}，第 ${(step.page ?? 0) + 1} 页）：${step.ok ? "成功且读回一致" : `未成功（${step.outcome} / 读回 ${step.verified}）`}`,
+        }),
+      );
+    }
+    return el(
+      "div",
+      { class: "receipt" },
+      el("p", { class: "receipt-title", data: { outcome: receipt.outcome }, text: receiptTitle(receipt) }),
+      receipt.check_game
+        ? el("p", { class: "banner banner-error", text: "结果未知：请立即在游戏中检查背包与仓库。" })
+        : null,
+      el("p", { class: "muted small", text: facts.join(" · ") }),
+      receipt.pause_reason ? el("p", { class: "banner banner-warn", text: pauseReasonText(receipt.pause_reason) }) : null,
+      receipt.detail ? el("p", { class: "banner banner-warn", text: receipt.detail }) : null,
+      steps,
+    );
+  }
   if (receipt?.kind === "executor" || receipt?.source === "executor") {
     const facts = [];
     if (!compact) {

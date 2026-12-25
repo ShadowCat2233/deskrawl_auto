@@ -9,7 +9,7 @@
 | M11b-1 | 仓库页与容量只读（`deskrawl-game`）、格到格搬运计划（`deskrawl-core`） | 已实现（本文第 2、3 节） |
 | M11b-2a | `actions.json` 可选搬运条目（`deskrawl-exec-proto`）与三个搬运入口的结构识别（`deskrawl-game`） | 已实现（本文第 4.1、4.2 节） |
 | M11b-2b | 执行器单件搬运命令（共享内存协议 v2、`deskrawl-executor` 调用与保存忙检查） | 已实现并完成实机单件验收（第 4.3、4.4 节） |
-| M11b-3 | 应用层编排（预演 → 确认 → 备份 → 执行 → 读回核验 → 回执）、分区配置、接口与前端 | 进行中：第一步（宿主接入 `MoveSlot` 与单步读回核对）已实现（第 5.1 节）；其余待做（第 5.2 节） |
+| M11b-3 | 应用层编排（预演 → 确认 → 备份 → 执行 → 读回核验 → 回执）、分区配置、接口与前端 | 已实现（第 5.1、5.2 节；离线门禁与测试通过，批量实机验收结果记录于第 5.3 节） |
 
 ## 2. `deskrawl-game`：仓库页与容量只读（M11b-1）
 
@@ -168,10 +168,55 @@ cargo run -p deskrawl-app --example move_acceptance -- \
   - `storage-to-storage 6→7 ×1` 与 `7→6 ×1`：`ok` / 读回 `ok`，仓库 idx6/idx7 3/0 → 2/1 → 3/0（复原）；
   - 每步 `component.version = 0.2.0`、`main_thread_ok = true`、`close.unload_ok = true`、`close.module_gone = true`，`preconditions` 全部通过；撤销拖拽确认后调用返回 `refused`（`drag_confirmed = false`）且未打开会话；夹具最终状态与验收前一致。
 
-### 5.2 其余步骤（待做）
+### 5.2 分区、预演/批量执行、备份回执与前端（已实现）
 
-- 设置文档新增 `storage`（schema 1）：`zones`（`SlotCategory` → 页号）；保存时校验页号存在，运行期按 `StorageState` 校验已解锁；未解锁页的分区在预演与执行前拒绝。
-- `GET /api/v1/storage`：页布局（`StorageState`）与分区配置；`PUT /api/v1/storage/zones`：更新分区配置（校验、日志）。
-- `POST /api/v1/storage/transfer/preview`：按方向与选择生成计划（不写游戏）；`POST /api/v1/storage/transfer/execute`：预演 → 确认 → 完整备份存档目录 → 按计划逐步调用 5.1 的单步执行（每次调用前后只读核对）→ 落 `TransferReceipt` 回执（`<数据目录>\receipts\`）与日志。目标页满导致剩余时在回执中如实列出并提示“暂停等待”；执行中任一步读回不一致立即停止。
-- 首次使用只允许单件搬运；按 5.1 已有前置（存档系统不忙、城镇、拖拽确认、在线角色遵循 `writes.allow_online`）。
-- 前端新增“仓库”页：页卡片（解锁、占用/空闲）、分区下拉、背包/仓库选择与预演对比（合并、占位、剩余）、确认与回执列表；模拟后端测试覆盖分区、满页剩余、锁定跳过与读回失败中止。
+- 分区持久化：settings 文档（schema 1）新增 `storage` 字段（`StorageSettings`），含 `zones`（`BTreeMap<SlotCategory, u32>`，类别名 `material`/`consumable`/`equipment`/`rune`/`gem`/`commodity` → 页号 0 起）。默认全部指向第 0 页（恒解锁）；静态校验页号 `< 8`；支持 `reset_section("storage")` 与“设置”页区块重置（前端重置列表已加入“仓库分区”）。旧 settings 文件无 `storage` 字段时经 `serde(default)` 取默认分区，不判为损坏。
+- 接口（详见 `docs/api.md` 第 15.2–15.6 节）：
+  - `GET /api/v1/storage`：`{layout: StorageState, zones, revision, online, allow_online, drag_confirmed}`；
+  - `PUT /api/v1/storage/zones`：`{zones, expected_revision?}` 合并更新（未提交的类别保持原值），保存时校验页号在实时 `StorageState.pages` 中存在（未解锁页允许保存，运行期预演/执行前按 `PageLocked` 拒绝）；写日志 `storage/zones_updated`；`expected_revision` 不符返回 `409 conflict`；
+  - `POST /api/v1/storage/transfer/preview`：`{direction: deposit|withdraw|reshelve, indices, include_locked=true}`。从后端读取**实时只读快照**与（非 `withdraw` 时的）实时 `StorageState`，调用 `deskrawl_core::transfer::plan_transfer`。手动选择默认包含锁定格，`include_locked=false` 时跳过锁定格并返回 `skipped_locked`；所选格为空、重复、越界，或 `ZoneMissing`/`PageUnknown`/`PageLocked` 均返回 `400 invalid_request`（带具体原因）。不可堆叠源格若格内 `count > 1`（实机符文静态 `max_stack=1` 但格内 `count=2`），也在计划阶段返回 `400 invalid_request`（`plan_transfer` 会生成整格多于一堆的单步，而 5.1 单步校验仅允许每次 1 件，提前拒绝避免执行中途 `partial`）。返回 `{direction, move_direction, captured_at, zones, plan, skipped_locked, plan_hash}`；预演不写游戏、不打开执行器会话。`plan_hash` 为 `{direction, moves, leftovers}` 序列化后的 SHA-256 十六进制。
+  - `POST /api/v1/storage/transfer/execute`：`{direction, indices, include_locked?, confirm, plan_hash}`。`confirm != true` 或哈希格式错误 `400`；在单一阻塞任务内持有 `managed_tick_lock` 并复用操作槽（不在步骤间重入 `storage_move` 的公开加锁入口），按顺序逐条调用 5.1 的 `storage_move_blocking`（每条各自 `Arm`（带 `moves`）→ `unchanged_after_arm` 复核 → `MoveSlot`（`expected_signature = 0`）→ `Unload` → 读回快照核对并刷新缓存快照）。
+    - 同步门禁（不写回执）：未连接 `409 not_connected`、操作冲突 `409 busy`、在线未允许 `403 online_character`、计划不合法或计划步骤为空 `400 invalid_request`、当前计划哈希与请求不符 `409 stale_preview`、首次使用限制（本数据目录无任一 `completed_steps > 0` 的 `storage_transfer` 回执且 `plan.move_steps > 1`）`400 first_transfer_single`。
+    - 备份与执行：先检查全局执行前提（`check_executor_ready`、`drag_confirmed`、`mouse_left_up`），不通过时不建备份、不开会话，写出 `refused` 回执并返回 `200`。随后 `backend.save_directories()` + `store.backup_game_saves` 完整备份存档目录（含 `manifest.json` 与逐文件 SHA-256）；备份失败不投递任何搬运，写 `cancelled` 回执。执行中任一步不满足 `outcome == "ok" && verified.state == "ok"` 立即停止，记录已完成步骤与剩余未执行步骤（`skipped_steps`）。
+    - 回执 `TransferReceipt`（`schema: 1`、`kind: "storage_transfer"`）经 `store.write_receipt` 原子写入既有回执存储目录（`data/logs/receipts/<标准回执 id>.json`，与存储层其它回执同目录；同时可通过既有 `GET /api/v1/receipts` 与 `/api/v1/receipts/{id}` 访问），不含 `mode: "apply"` 字段因此不触发 M7 `applied_before`。回执含 `planned_steps`、`completed_steps`、`planned_count`、`moved_count`、`skipped_steps`、`moves`、`leftovers`、`steps[]`、`backup {id, path, files, bytes}`、`outcome`、`pause_reason`、`detail`、`check_game`。`outcome`：`ok` / `paused`（全部计划步骤完成但目标页满有剩余，`pause_reason = target_page_full`，`detail` 明确提示“暂停等待”）/ `partial`（部分完成后停止）/ `refused`（备份后首步未完成或未开始前的全局拒绝）/ `cancelled`（备份失败）/ `unknown`（`check_game = true`）。写出 `receipt` SSE 事件，日志类别 `storage`（`transfer`、`transfer_refused`、`transfer_cancelled`）。
+    - 另有 `GET /api/v1/storage/receipts?limit=`（默认 20，1–100）只列最近搬运回执。持久化落盘观察不纳入本轮（与 5.1 一致，只核对内存只读快照，落盘由游戏自身保存机制完成）。
+- 前端“仓库”页（`view-storage.js`，位于“背包”与“角色”之间）：
+  - 页卡片显示解锁状态、占用/空闲格数与当前分区类别；分区下拉未解锁页禁选，保存调 `PUT /storage/zones`（携带 `expected_revision`）并同步刷新 settings 缓存避免后续整份设置保存回写旧分区；提供“确认未在拖拽物品 / 撤销拖拽确认”按钮。
+  - 方向选择（存入、取出、重分区）、包含锁定格开关、源格多选（支持全选未锁定/清空）、生成预演展示步骤数（合并/新格）、剩余件数与逐行预演表；选择变化即作废旧预演并禁用执行按钮。
+  - 执行前弹确认框（说明步数、件数、剩余与备份保证），调 `execute` 后展示 `receiptView` 回执（含 `receiptTitle`/`receiptView` 对 `storage_transfer` 的专门分支，全局“回执”页也可正常查看），刷新快照、页布局与最近 10 条搬运回执列表。`api.js` 新增 `put`。
+- 离线测试：
+  - `crates/deskrawl-app/tests/storage_transfer.rs` 11 项（布局/分区读取与未连接、分区校验合并与持久化/日志/revision 冲突、deposit 分区合并与预演只读、withdraw 忽略分区合并入背包、未解锁分区保存后运行期拒绝与 `include_locked=false` 锁定跳过及缺失分区/空索引/重复索引、首次单步限制与 confirm/plan_hash 门禁及成功后放开多步与备份清单/回执读取、未确认拖拽写 `refused` 回执不备份不执行、满页 `paused` 剩余、读回不一致立即中止后续步骤与备份失败 `cancelled`、reshelve 跳过已在目标页格子与在线门禁、不可堆叠 `count>1` 源格计划阶段 400 且目标容器存在该格不阻塞）。
+  - `crates/deskrawl-http/web-tests/storage.test.mjs` 7 项（类别映射、方向与源容器、分区下拉禁选锁定页、快照格子整理排序与页号、计划摘要统计、回执标题与暂停原因文案）；连同既有 node 测试共 70 项通过。
+  - `settings.rs` 单测覆盖 `storage` 默认 JSON、部分分区、非法类别/页号拒绝与区块重置；`error.rs` 单测覆盖 `first_transfer_single`（400）。
+
+### 5.3 实机批量验收
+
+环境：运行中的真实游戏（`Deskrawl.exe` PID 114220，窗口响应正常），单人离线角色 `M11aProbe`（`online = false`）。临时助手实例以 `--no-window --offline --port 38420 --data-dir <绝对路径>/target/m11b3-batch-live/data3` 启动（数据目录全新，确保首次单步门禁从未触发过的初始状态验证）；本地构建 debug 版 `deskrawl_app` 与 `deskrawl_executor.dll` 0.2.0（含 `moves` 的 `actions.json`）。写入前已手动复制游戏 `data` 目录到 `target/m11b3-batch-live/backup-before-live-data`，并由每次批量执行前的自动备份兜底。
+
+验收基线（只读快照 `complete` 正常）：
+
+- 背包：60 格全空；
+- 仓库：idx0 `GemAmethyst1`×25、idx5 `GemAmethyst1`×22、idx6 `GemAmethyst1`×3、idx51 `GemAmethyst2`×5（锁定，位于未解锁的第 1 页）、idx200 `GemAmethyst2`×5（第 4 页）、idx250 `HunterSetRune1_1`×2（第 5 页）、idx399 `GemAmethyst1`×10（第 7 页）；页布局共 8 页（每页 50 格），解锁页为 0/4/5/6/7，页 1–3 未解锁（第 1 页内有原锁定夹具 idx51）。
+
+验收步骤与结果（全部经新批量接口 `/storage/transfer/preview` → `/storage/transfer/execute` 与 `/storage/zones` 执行）：
+
+| 步骤 | 操作 | 结果 |
+| --- | --- | --- |
+| 0 静态资源 | 读取 `GET /` 与 `GET /assets/view-storage.js` | HTML 含 `tab-storage`/`panel-storage`，`view-storage.js` 200 返回（17326 字节，含 `createStorage`） |
+| 1 分区配置与并发 | 确认拖拽 `POST /managed/drag-confirm {confirmed:true}`；`PUT /storage/zones {zones:{gem:4}, expected_revision}`；再用旧 `expected_revision` 改 `gem:5`；再设 `gem:8` | 首次 PUT 200，`gem` 更新为 4 其余保持 0；过期 revision 返回 `409 conflict`（`detail` 带当前 revision）；不存在页 8 返回 `400 invalid_request` |
+| 2 首次多步门禁 | 预演 `withdraw indices=[5,200]`（2 步，`plan_hash` 正常生成）；随后直接 `execute` | 预演 200（`moves` 2 条）；`execute` 返回 **`400 first_transfer_single`**（`detail`：“首次仓库搬运只允许单步搬运（本次计划 2 个搬运步骤）”）；`GET /storage/receipts` 仍为空，快照与基线完全一致（未搬运） |
+| 3 参数门禁 | `confirm:false`；伪造 64 位 `plan_hash`（`"0"*64`） | 分别返回 `400` 与 `409`（`stale_preview`），未打开执行会话 |
+| 4 首次单步批量 | 预演 `withdraw indices=[6], include_locked=false` → `execute` | 预演 1 步（`from=6 → to=0`，`count=3`，`merge=false`，`category=gem`）；执行 `outcome=ok`、`completed_steps=1/1`、`moved_count=3`，`steps[0]` 为 `outcome=ok, verified=ok`。仓库 idx6 清空，背包 idx0 变为 `GemAmethyst1`×3。回执 `20261225T144045974Z-53f62d5e`；自动备份 `20261225T144047Z-cb9a01ab`（5 个文件、33812 字节，含 `manifest.json`，路径 `<data3>/backups/game-saves/...`） |
+| 5 回执检索 | `GET /storage/receipts?limit=20`、`GET /receipts/{id}`、`GET /receipts?limit=20` | `/storage/receipts` 精确返回该 1 条 `storage_transfer` 回执；全局回执详情与列表均可查到同一 `id` |
+| 6 未解锁分区运行期拦截 | `PUT /storage/zones {zones:{gem:1}}`（页 1 锁定）→ 预演 `deposit indices=[背包0]` | 保存成功；预演返回 **`400 invalid_request`**（`detail`：“类别 gem 配置的目标页 1 未解锁”）。随后恢复 `gem:4` |
+| 7 符文多于一堆前置拒绝 | 预演 `withdraw indices=[250]`（`HunterSetRune1_1` 静态 `max_stack=1` 但格内 `count=2`） | 返回 `400 invalid_request`（提示改用单步接口每次 1 件），不进入执行、不产生中途 `partial`（见下方发现） |
+| 8 两步取出批量（含合并） | 首次成功后再预演 `withdraw indices=[200,399]` → `execute` | 不再触发 `first_transfer_single`。2 步计划：idx200 `GemAmethyst2`×5 → 背包 idx1（`merge=false`），idx399 `GemAmethyst1`×10 → 背包 idx0（与已有 ×3 **合并**为 ×13，`merge=true`）。执行 `outcome=ok`、`completed_steps=2/2`，两步均 `outcome=ok, verified=ok`。回执 `20261225T144048016Z-24bce5a6`，备份 `20261225T144048Z-f57c074a`（5 文件 / 33812 字节） |
+| 9 两步按分区存入 | 预演 `deposit indices=[背包1, 背包0]`（`zones.gem=4`）→ `execute` | 预演两步均指向第 4 页：背包 idx1 `GemAmethyst2`×5 → 仓库 idx200，背包 idx0 `GemAmethyst1`×13 → 仓库 idx201。执行 `outcome=ok`、`completed_steps=2/2`，两步均 `verified=ok`，精确落入第 4 页目标格。回执 `20261225T144048692Z-31101127`，备份 `20261225T144048Z-3d292956`（5 文件 / 33812 字节） |
+| 10 夹具精确复原与收尾 | 经 5.1 单步 `POST /storage/move` 做两次 `storage-to-storage`（idx201 → idx399 ×10、idx201 → idx6 ×3），恢复 `zones` 全部回 0、撤销拖拽确认 | 两次复原均 `outcome=ok`、`verified.state=ok`、`close.unload_ok=true`、`close.module_gone=true`；最终背包与仓库全部非空格子的 `index/asset/item_type/count/slot_locked/has_uid` **与验收前基线逐项相等**；`GET /storage/receipts` 恰有 3 条 `storage_transfer` 回执 |
+
+补充观察与验收结论：
+
+- **发现并已修复一处预演与单步校验口径冲突**：符文 `HunterSetRune1_1` 在游戏静态 `ItemDef` 中 `max_stack=1`（`uid` 为空 → `stackable=false`），但仓库格内实际堆叠数量为 `2`。`plan_transfer` 对不可堆叠物品按“整格数量一步”生成 `count=2` 的搬运，而 5.1 的 `plan_single_move` 对不可堆叠物品要求 `count == 1`，导致首轮试跑时第二步被拒、批次提前停止并如实返回 `outcome=partial, completed_steps=1`（第一步 `200 → 背包` 已正确完成并落备份/回执，中止保护符合设计）。该中途状态随即用单步接口精确复原并核对与基线一致。修复方式：在 `build_transfer_plan` 中仅对**所选源格**做 `!stackable && count > 1` 前置检查（目标容器里存在此类格子不影响其它格子的计划），预演与执行计划阶段直接返回 `400 invalid_request`，并在 `tests/storage_transfer.rs` 增加回归测试 `preview_rejects_non_stackable_multi_count_slot`（连同目标容器含该格不阻塞的断言，共 11 项测试通过）。修复后全流程在全新数据目录 `data3` 上一次性通过。
+- **卸载与模块移除**：所有成功搬运步骤完成后游戏窗口保持 `Responding = True`，无残留执行器模块；`Unload` 与 `module_gone` 在单步返回中均为 `true`。
+- **存档落盘观察**：验收窗口约 3 秒内 `save.json` mtime 未变化（`1798209635.9927213` → 不变），符合“搬运只改内存，由游戏自身存档机制落盘”的预期；验收窗口外游戏后台自动保存曾正常更新 `save.json`（如 `1798208351` → `1798209493`），且三次自动备份均成功复制到存档文件（每份 5 个文件、含 `manifest.json` 与逐文件 SHA-256）。
+- **回执兼容性**：3 条 `storage_transfer` 回执写入 `<数据目录>/logs/receipts/<id>.json`，同时出现在 `GET /api/v1/storage/receipts` 与既有 `GET /api/v1/receipts`、`GET /api/v1/receipts/{id}` 中；回执不含 `mode: "apply"`，不影响 M7 `applied_before`。验收完成后已通过 `POST /api/v1/shutdown` 关闭临时助手实例。

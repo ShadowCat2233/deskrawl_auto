@@ -79,6 +79,10 @@ export async function post(path, body = {}) {
   return parse(await request("POST", path, body));
 }
 
+export async function put(path, body = {}) {
+  return parse(await request("PUT", path, body));
+}
+
 // 取文件（规则导出），返回 Blob。
 export async function download(path) {
   const response = await request("GET", path);

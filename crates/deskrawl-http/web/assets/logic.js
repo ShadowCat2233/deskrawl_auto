@@ -740,7 +740,133 @@ const EXEC_OUTCOME_TEXT = {
 };
 
 // 回执标题，例如“应用锁定 1 项 · 成功”“Steam 上架出售 1 项 · 成功”“执行器 · 全部存入（应用）· 成功”。
+export const STORAGE_ZONE_CATEGORIES = [
+  { key: "material", label: "材料" },
+  { key: "consumable", label: "消耗品" },
+  { key: "equipment", label: "装备" },
+  { key: "rune", label: "符文" },
+  { key: "gem", label: "宝石" },
+  { key: "commodity", label: "商品" },
+];
+
+// 与 deskrawl-core `SlotCategory::from_item_type` 一致：1 材料、2 消耗品、3/4 装备、5 符文、6 宝石、7 商品。
+export function zoneCategoryForItemType(itemType) {
+  switch (itemType) {
+    case 1:
+      return "material";
+    case 2:
+      return "consumable";
+    case 3:
+    case 4:
+      return "equipment";
+    case 5:
+      return "rune";
+    case 6:
+      return "gem";
+    case 7:
+      return "commodity";
+    default:
+      return null;
+  }
+}
+
+export function zoneCategoryText(category) {
+  return STORAGE_ZONE_CATEGORIES.find((item) => item.key === category)?.label ?? String(category ?? "未分类");
+}
+
+export function transferDirectionText(direction) {
+  switch (direction) {
+    case "deposit":
+      return "存入仓库（背包 → 仓库）";
+    case "withdraw":
+      return "取出仓库（仓库 → 背包）";
+    case "reshelve":
+      return "仓库内重分区（仓库 → 仓库）";
+    default:
+      return String(direction ?? "未知方向");
+  }
+}
+
+// 源容器：deposit 从背包选，withdraw 与 reshelve 从仓库选。
+export function transferSourceKind(direction) {
+  return direction === "deposit" ? "inventory" : "storage";
+}
+
+export function transferOutcomeText(outcome) {
+  const map = {
+    ok: "成功",
+    paused: "已完成计划步骤，剩余待处理（暂停）",
+    partial: "部分完成后停止",
+    refused: "已拒绝（未搬动）",
+    cancelled: "已取消（备份失败）",
+    unknown: "结果未知（请检查游戏）",
+  };
+  return map[outcome] ?? String(outcome ?? "未知");
+}
+
+export function pauseReasonText(reason) {
+  const map = {
+    target_page_full: "目标页已满，剩余物品留在源格",
+    readback_mismatch: "读回与计划不一致，已停止后续步骤",
+    step_failed: "某一步未完成，已停止后续步骤",
+  };
+  return map[reason] ?? "";
+}
+
+// 分区下拉选项：未解锁页禁选并标明锁定，避免误把分区指向未解锁页。
+export function zoneSelectOptions(pages) {
+  return (pages ?? []).map((page) => ({
+    value: String(page.index),
+    label: page.unlocked
+      ? `第 ${page.index + 1} 页（空闲 ${page.free} / ${page.free + page.used}）`
+      : `第 ${page.index + 1} 页（未解锁）`,
+    disabled: !page.unlocked,
+  }));
+}
+
+// 从快照原始容器与预览名称整理出仓库页可选的格子视图（含分区类别、锁定与堆叠上限）。
+export function warehouseContainerSlots(snapshot, previewSlots, kind, pageSize = 50) {
+  const block = snapshot?.containers?.find((c) => c.kind === kind && c.available);
+  if (!block) return [];
+  return (block.slots ?? [])
+    .map((slot) => {
+      const prev = (previewSlots ?? []).find((p) => p.container === kind && p.index === slot.index);
+      const itemType = slot.item?.item_type ?? prev?.item?.definition?.item_type?.value ?? null;
+      const category = zoneCategoryForItemType(itemType);
+      return {
+        index: slot.index,
+        count: slot.count,
+        name: prev?.name || slot.item?.asset || prev?.asset || "未知物品",
+        asset: slot.item?.asset || prev?.asset || null,
+        category,
+        categoryText: category ? zoneCategoryText(category) : `类型 ${itemType ?? "?"}`,
+        locked: Boolean(slot.slot_locked || slot.instance?.locked || slot.item?.slot_locked),
+        maxStack: slot.item?.max_stack ?? prev?.item?.definition?.max_stack ?? 1,
+        page: Math.floor(slot.index / (pageSize > 0 ? pageSize : 50)),
+      };
+    })
+    .sort((a, b) => a.index - b.index);
+}
+
+export function transferPlanSummary(plan) {
+  const moves = plan?.moves ?? [];
+  const leftovers = plan?.leftovers ?? [];
+  const pages = [...new Set(moves.map((m) => m.page))].sort((a, b) => a - b);
+  return {
+    steps: moves.length,
+    movedCount: plan?.moved_count ?? 0,
+    leftoverCount: leftovers.reduce((sum, item) => sum + (item.count ?? 0), 0),
+    leftoverStacks: leftovers.length,
+    mergeSteps: moves.filter((m) => m.merge).length,
+    placeSteps: moves.filter((m) => !m.merge).length,
+    pages,
+  };
+}
+
 export function receiptTitle(receipt) {
+  if (receipt?.kind === "storage_transfer") {
+    return `仓库搬运 · ${transferDirectionText(receipt.direction)} · 已搬 ${receipt.moved_count ?? 0} 件 · ${transferOutcomeText(receipt.outcome)}`;
+  }
   if (receipt?.kind === "executor" || receipt?.source === "executor") {
     const action = EXEC_ACTION_TEXT[receipt.action] ?? receipt.action ?? "";
     const mode = EXEC_MODE_TEXT[receipt.mode] ?? receipt.mode ?? "";

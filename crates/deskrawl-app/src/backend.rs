@@ -9,7 +9,7 @@ use deskrawl_core::{ContainerKind, EnumCatalog, ItemCatalog, Snapshot};
 use deskrawl_exec_proto::ActionsFile;
 use deskrawl_game::{
     ByteWrite, CharacterEquipment, GameConnection, GameError, GameInstall, GameModel, GameStatus,
-    LockSlot, SaveState, discover_executor_entries, steam_build_id,
+    LockSlot, SaveState, StorageState, discover_executor_entries, steam_build_id,
 };
 
 use crate::error::AppError;
@@ -51,6 +51,11 @@ pub trait GameBackend: Send + Sync {
     /// 角色已穿戴装备与基础信息（M11a，只读）。
     fn character_equipment(&self) -> Result<CharacterEquipment, AppError> {
         Err(AppError::Game("当前后端不支持角色装备读取".to_owned()))
+    }
+
+    /// 仓库页布局与各页解锁/占用状态（M11b，只读）。
+    fn storage_state(&self) -> Result<StorageState, AppError> {
+        Err(AppError::Game("当前后端不支持仓库页状态读取".to_owned()))
     }
 
     // ---- 写操作（`docs/write-spec.md`；编排在 `writes` 模块） ----
@@ -191,6 +196,10 @@ impl GameBackend for GameReader {
 
     fn character_equipment(&self) -> Result<CharacterEquipment, AppError> {
         self.with_connection(GameConnection::character_equipment)
+    }
+
+    fn storage_state(&self) -> Result<StorageState, AppError> {
+        self.with_connection(GameConnection::storage_state)
     }
 
     fn write_blocker(&self) -> Option<String> {

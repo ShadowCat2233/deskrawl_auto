@@ -8,8 +8,9 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use deskrawl_adapt::{PackageSource, TrustedKey};
+use deskrawl_core::transfer::SlotCategory;
 use deskrawl_http::json_value_response;
 use deskrawl_managed::{BulkAction, BulkMode, Command};
 use serde_json::{Map, Value, json};
@@ -17,8 +18,8 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::HOTKEY_CAPTURE_TIMEOUT;
 use crate::app::{
-    App, StorageMoveSpec, WriteMode, WriteRequest, WriteSource, parse_direction, parse_items,
-    parse_sale_items, receipt_entry,
+    App, StorageMoveSpec, TransferSpec, WriteMode, WriteRequest, WriteSource, parse_direction,
+    parse_items, parse_sale_items, parse_transfer_direction, parse_transfer_indices, receipt_entry,
 };
 use crate::error::AppError;
 use crate::hotkey::HotkeyCapture;
@@ -80,6 +81,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/managed/reset", post(managed_reset))
         .route("/managed/drag-confirm", post(managed_drag_confirm))
         .route("/managed/executor", post(managed_executor))
+        .route("/storage", get(storage_get))
+        .route("/storage/zones", put(storage_zones_put))
+        .route("/storage/receipts", get(storage_receipts))
+        .route("/storage/transfer/preview", post(storage_transfer_preview))
+        .route("/storage/transfer/execute", post(storage_transfer_execute))
         .route("/storage/move", post(storage_move))
         .route("/steam/state", get(steam_state))
         .route("/steam/login", post(steam_login))
@@ -767,6 +773,114 @@ async fn managed_executor(State(app): AppState, body: Bytes) -> ApiResult {
         }
     };
     ok(&app.run_executor_action(action, rarity, mode).await?)
+}
+
+async fn storage_get(State(app): AppState) -> ApiResult {
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.storage_json())
+        .await
+        .map_err(|err| AppError::Internal(format!("后台任务异常结束：{err}")))??;
+    ok(&value)
+}
+
+async fn storage_zones_put(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let zones_value = required(&map, "zones")?;
+    let zones_map = zones_value
+        .as_object()
+        .ok_or_else(|| AppError::InvalidRequest("zones 应为对象".to_owned()))?;
+    if zones_map.is_empty() {
+        return Err(AppError::InvalidRequest("zones 不能为空".to_owned()));
+    }
+    let mut zones = std::collections::BTreeMap::new();
+    for (key, value) in zones_map {
+        let category = SlotCategory::parse(key).ok_or_else(|| {
+            AppError::InvalidRequest(format!(
+                "未知物品类别 {key}，可选 material、consumable、equipment、rune、gem、commodity"
+            ))
+        })?;
+        let page = value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| AppError::InvalidRequest(format!("zones.{key} 应为非负整数页号")))?;
+        zones.insert(category, page);
+    }
+    let expected = optional_string(&map, "expected_revision")?.map(str::to_owned);
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || {
+        worker.update_storage_zones(zones, expected.as_deref())
+    })
+    .await
+    .map_err(|err| AppError::Internal(format!("后台任务异常结束：{err}")))??;
+    ok(&value)
+}
+
+async fn storage_receipts(State(app): AppState, uri: Uri) -> ApiResult {
+    let mut limit = 20usize;
+    for pair in uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| AppError::InvalidRequest("查询参数应为 key=value".to_owned()))?;
+        if key != "limit" {
+            return Err(AppError::InvalidRequest(format!("未知参数 {key}")));
+        }
+        limit = value
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .ok_or_else(|| AppError::InvalidRequest("limit 必须在 1–100 之间".to_owned()))?;
+    }
+    let worker = Arc::clone(&app);
+    let receipts = tokio::task::spawn_blocking(move || worker.storage_transfer_receipts(limit))
+        .await
+        .map_err(|err| AppError::Internal(format!("后台任务异常结束：{err}")))??;
+    ok(&json!({ "receipts": receipts }))
+}
+
+fn parse_transfer_spec(map: &Map<String, Value>) -> Result<TransferSpec, AppError> {
+    let direction = parse_transfer_direction(string(map, "direction")?).ok_or_else(|| {
+        AppError::InvalidRequest("direction 应为 deposit、withdraw 或 reshelve".to_owned())
+    })?;
+    let indices = parse_transfer_indices(required(map, "indices")?)?;
+    let include_locked = match map.get("include_locked") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(AppError::InvalidRequest(
+                "include_locked 应为布尔值".to_owned(),
+            ));
+        }
+    };
+    Ok(TransferSpec {
+        direction,
+        indices,
+        include_locked,
+    })
+}
+
+async fn storage_transfer_preview(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let spec = parse_transfer_spec(&map)?;
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.storage_transfer_preview(&spec))
+        .await
+        .map_err(|err| AppError::Internal(format!("后台任务异常结束：{err}")))??;
+    ok(&value)
+}
+
+async fn storage_transfer_execute(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let spec = parse_transfer_spec(&map)?;
+    let plan_hash = string(&map, "plan_hash")?.to_owned();
+    let confirm = boolean(&map, "confirm")?;
+    ok(&app
+        .storage_transfer_execute(spec, plan_hash, confirm)
+        .await?)
 }
 
 /// `POST /api/v1/storage/move`：单步搬运（宿主接入 `MoveSlot`，M11b-3 第一步）。

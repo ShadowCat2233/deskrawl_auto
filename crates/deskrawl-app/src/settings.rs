@@ -1,9 +1,11 @@
 //! settings 文档（`docs/app-spec.md` 第 3.3 节，schema 1）。
 
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use deskrawl_adapt::PackageSource;
 use deskrawl_core::market::FeeRates;
+use deskrawl_core::transfer::SlotCategory;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -31,10 +33,12 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_LANGUAGE_CHARS: usize = 64;
 
 /// 可以单独重置的区块。
-pub const SECTIONS: [&str; 10] = [
+pub const SECTIONS: [&str; 11] = [
     "language", "monitor", "network", "adapt", "window", "writes", "update", "hotkeys", "market",
-    "all",
+    "storage", "all",
 ];
+/// 仓库分区目标页号上限（与 `deskrawl-game` 的 `MAX_PAGES = 8` 一致）。
+pub const MAX_STORAGE_PAGE: u32 = 8;
 /// Steam 货币代码的允许范围。
 pub const MARKET_CURRENCY: RangeInclusive<u32> = 1..=255;
 /// 默认货币：23（人民币）。
@@ -64,6 +68,40 @@ pub struct Settings {
     pub hotkeys: HotkeySettings,
     /// Steam 社区市场（`docs/steam-spec.md` 第 4–5 节）。
     pub market: MarketSettings,
+    /// 仓库分区（`docs/m11b-spec.md` 第 5.2 节）：物品类别 → 仓库页号。
+    pub storage: StorageSettings,
+}
+
+/// 仓库分区设置（保存在 settings 文档 `storage` 字段，schema 随 settings 为 1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageSettings {
+    /// 各类别的目标仓库页（0 起）。默认全部归入第 0 页（恒解锁）。
+    pub zones: BTreeMap<SlotCategory, u32>,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        let zones = SlotCategory::ALL.into_iter().map(|cat| (cat, 0)).collect();
+        Self { zones }
+    }
+}
+
+impl StorageSettings {
+    /// 静态校验：页号在 0–7 范围内。页是否存在及是否解锁在读写接口按实时 `StorageState` 检查。
+    pub fn validate(&self) -> Result<(), String> {
+        for (category, page) in &self.zones {
+            if *page >= MAX_STORAGE_PAGE {
+                return Err(format!(
+                    "storage.zones.{} 的页号 {} 超出 0–{}",
+                    category.as_str(),
+                    page,
+                    MAX_STORAGE_PAGE - 1
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Steam 社区市场设置。
@@ -190,6 +228,7 @@ impl Default for Settings {
             update: UpdateSettings::default(),
             hotkeys: HotkeySettings::default(),
             market: MarketSettings::default(),
+            storage: StorageSettings::default(),
         }
     }
 }
@@ -288,7 +327,8 @@ impl Settings {
         if let Some(text) = &self.hotkeys.toggle_window {
             Hotkey::parse(text).map_err(|e| format!("hotkeys.toggle_window：{e}"))?;
         }
-        self.market.validate()
+        self.market.validate()?;
+        self.storage.validate()
     }
 
     /// 把一个区块恢复为默认值；`all` 恢复整份文档。
@@ -304,6 +344,7 @@ impl Settings {
             "update" => self.update = defaults.update,
             "hotkeys" => self.hotkeys = defaults.hotkeys,
             "market" => self.market = defaults.market,
+            "storage" => self.storage = defaults.storage,
             "all" => *self = defaults,
             other => {
                 return Err(format!("未知区块 {other:?}，可选：{}", SECTIONS.join("、")));
@@ -346,7 +387,8 @@ mod tests {
                 "writes": {"allow_online": false},
                 "update": {"repository": "", "auto_check": false},
                 "hotkeys": {"toggle_window": null},
-                "market": {"currency": 23, "steam_fee": 0.05, "publisher_fee": 0.1}
+                "market": {"currency": 23, "steam_fee": 0.05, "publisher_fee": 0.1},
+                "storage": {"zones": {"material": 0, "consumable": 0, "equipment": 0, "rune": 0, "gem": 0, "commodity": 0}}
             })
         );
     }
@@ -427,6 +469,25 @@ mod tests {
             assert!(Settings::from_value(&bad).is_err(), "{bad}");
         }
         assert!(Settings::from_value(&json!({"adapt": {"sources": ["dir:C:\\packs\\a"]}})).is_ok());
+    }
+
+    #[test]
+    fn storage_zones_are_validated_and_reset() {
+        let parsed =
+            Settings::from_value(&json!({"storage": {"zones": {"gem": 4, "rune": 7}}})).unwrap();
+        assert_eq!(parsed.storage.zones.get(&SlotCategory::Gem), Some(&4));
+        assert_eq!(parsed.storage.zones.get(&SlotCategory::Material), None);
+        for bad in [
+            json!({"storage": {"zones": {"gem": 8}}}),
+            json!({"storage": {"zones": {"gem": "0"}}}),
+            json!({"storage": {"zones": {"unknown_cat": 0}}}),
+            json!({"storage": {"extra": 1}}),
+        ] {
+            assert!(Settings::from_value(&bad).is_err(), "{bad}");
+        }
+        let mut settings = parsed;
+        settings.reset_section("storage").unwrap();
+        assert_eq!(settings.storage, StorageSettings::default());
     }
 
     #[test]

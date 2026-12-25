@@ -22,6 +22,7 @@ const SECTIONS = [
   { value: "hotkeys", label: "老板键" },
   { value: "writes", label: "写操作" },
   { value: "update", label: "更新" },
+  { value: "storage", label: "仓库分区" },
   { value: "all", label: "全部设置" },
 ];
 

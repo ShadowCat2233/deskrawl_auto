@@ -56,8 +56,9 @@ pub use app::{
     AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, App, AppParts, BatchOutcome, BatchReceipt, CookieSource,
     Event, INVENTORY_TTL, ItemOutcome, LoginPoll, MAX_BATCH, MAX_STEAM_ITEMS, OperationRecord,
     OperationStatus, Persistence, QUOTE_TTL, RECEIPT_SCHEMA, SaleItem, ShellStatus, StepView,
-    UpdateStatus, WriteMode, WriteRequest, WriteSource, WriteTarget, new_operation_id,
-    parse_sale_items,
+    StorageMoveSpec, TransferSpec, UpdateStatus, WriteMode, WriteRequest, WriteSource, WriteTarget,
+    new_operation_id, parse_direction, parse_sale_items, parse_transfer_direction,
+    parse_transfer_indices,
 };
 pub use backend::{
     ConnectInfo, Desktop, GameBackend, GameReader, open_in_explorer, runtime_types_of,
@@ -69,7 +70,9 @@ pub use executor::{
     SendOutcome, Win32Executor, verify_dll_sha256,
 };
 pub use revision::DocStatus;
-pub use settings::{HotkeySettings, MarketSettings, Settings, UpdateSettings, WindowSettings};
+pub use settings::{
+    HotkeySettings, MarketSettings, Settings, StorageSettings, UpdateSettings, WindowSettings,
+};
 
 /// 组合键捕获的最长等待时间（`POST /api/v1/window/hotkey-capture`）。
 pub const HOTKEY_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

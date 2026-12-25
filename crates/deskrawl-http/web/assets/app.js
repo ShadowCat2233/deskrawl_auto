@@ -4,6 +4,7 @@ import * as api from "./api.js";
 import { button, confirmDialog, el, icon, replace, toast } from "./dom.js";
 import { documentWarnings, errorSummary, gameStatusText } from "./logic.js";
 import { createInventory } from "./view-inventory.js";
+import { createStorage } from "./view-storage.js";
 import { createCharacter } from "./view-character.js";
 import { createRules } from "./view-rules.js";
 import { createAdapt } from "./view-adapt.js";
@@ -13,7 +14,7 @@ import { createSettings } from "./view-settings.js";
 import { createManaged } from "./view-managed.js";
 import { createSteam } from "./view-steam.js";
 
-const TABS = ["inventory", "character", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
+const TABS = ["inventory", "storage", "character", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
@@ -22,6 +23,8 @@ const store = {
   snapshotError: null,
   character: null,
   characterError: null,
+  storage: null,
+  storageError: null,
   rules: null,
   settings: null,
   update: null,
@@ -101,6 +104,19 @@ const ctx = {
       }
     }
     notify("character");
+  },
+  async loadStorage() {
+    try {
+      store.storage = await api.get("/storage");
+      store.storageError = null;
+    } catch (err) {
+      store.storage = null;
+      store.storageError = err instanceof api.ApiError ? err.info : null;
+      if (!(err instanceof api.ApiError && err.info.code === "not_connected")) {
+        reportError(err, "读取仓库信息失败：");
+      }
+    }
+    notify("storage");
   },
   async loadRules() {
     try {
@@ -317,9 +333,11 @@ function applyState(state) {
       store.catalog = null;
       store.snapshot = null;
       store.character = null;
+      store.storage = null;
       notify("catalog");
       notify("snapshot");
       notify("character");
+      notify("storage");
     }
   }
   if (status === "connected" && (snapshotAt !== lastSnapshotAt || language !== lastLanguage)) {
@@ -376,6 +394,9 @@ function handleEvent(name, data) {
     if (data.captured_at !== store.snapshot?.snapshot?.captured_at) {
       ctx.loadSnapshot();
     }
+    if (activeTab === "storage" && ctx.connected()) {
+      ctx.loadStorage();
+    }
   }
 }
 
@@ -392,6 +413,7 @@ async function start() {
   }
   setupTabs();
   views.inventory = createInventory(ctx, document.getElementById("panel-inventory"));
+  views.storage = createStorage(ctx, document.getElementById("panel-storage"));
   views.character = createCharacter(ctx, document.getElementById("panel-character"));
   views.rules = createRules(ctx, document.getElementById("panel-rules"));
   views.managed = createManaged(ctx, document.getElementById("panel-managed"));

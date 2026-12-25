@@ -3,16 +3,23 @@
 //!
 //! 本模块只做单步搬运与读回核对；分区配置、搬运计划接口、确认、备份、回执与前端在后续步骤接入。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use deskrawl_core::{ContainerKind, Slot, Snapshot};
+use deskrawl_core::transfer::{
+    Direction as TransferDirection, PageInfo, PlanRequest, SlotCategory, SlotItem, TransferPlan,
+    plan_transfer,
+};
+use deskrawl_core::{Container, ContainerKind, Slot, Snapshot};
 use deskrawl_exec_proto::{
     ArmPayload, Command as ExecCommand, MoveDirection, Outcome as ProtoOutcome,
     Request as ExecRequest, Response as ExecResponse, adapter_digest,
 };
+use deskrawl_game::StorageState;
+use deskrawl_store::MAX_RECEIPT_LIMIT;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::managed::{ARM_TIMEOUT, ReadyExecutor};
 use super::{App, blocking, lock};
@@ -998,5 +1005,758 @@ impl App {
                 (MoveOutcome::Unknown, Some(detail))
             }
         }
+    }
+}
+
+// ---- 分区配置、预演与批量执行（M11b-3 第 5.2 节） ----
+
+/// 单次搬运计划允许的最大选中源格数（格下标仍须小于容器格数）。
+pub const MAX_TRANSFER_INDICES: usize = 4096;
+/// 搬运回执 schema。
+pub const TRANSFER_RECEIPT_SCHEMA: u32 = 1;
+/// 搬运回执种类标记（区别于 M7 锁定与托管执行器回执）。
+pub const TRANSFER_RECEIPT_KIND: &str = "storage_transfer";
+
+/// 一次批量搬运请求（方向、选中的源格下标、是否包含锁定格）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferSpec {
+    /// 计划方向（`deposit`、`withdraw`、`reshelve`）。
+    pub direction: TransferDirection,
+    /// 选中的源格下标（顺序即处理顺序，不重复）。
+    pub indices: Vec<u32>,
+    /// 手动选择是否允许包含锁定格（`false` 时锁定格被跳过并列入 `skipped_locked`）。
+    pub include_locked: bool,
+}
+
+/// 解析批量搬运方向字符串。
+pub fn parse_transfer_direction(text: &str) -> Option<TransferDirection> {
+    match text {
+        "deposit" => Some(TransferDirection::Deposit),
+        "withdraw" => Some(TransferDirection::Withdraw),
+        "reshelve" => Some(TransferDirection::Reshelve),
+        _ => None,
+    }
+}
+
+/// 解析 `indices` 数组（1–[`MAX_TRANSFER_INDICES`] 个非负整数且互不重复）。
+pub fn parse_transfer_indices(value: &Value) -> Result<Vec<u32>, AppError> {
+    let list = value
+        .as_array()
+        .ok_or_else(|| AppError::InvalidRequest("indices 应为数组".to_owned()))?;
+    if list.is_empty() || list.len() > MAX_TRANSFER_INDICES {
+        return Err(AppError::InvalidRequest(format!(
+            "indices 应为 1–{MAX_TRANSFER_INDICES} 项，实际 {} 项",
+            list.len()
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let index = item
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| AppError::InvalidRequest("indices 元素应为非负整数".to_owned()))?;
+        if !seen.insert(index) {
+            return Err(AppError::InvalidRequest(format!(
+                "indices 中格子序号 {index} 重复"
+            )));
+        }
+        out.push(index);
+    }
+    Ok(out)
+}
+
+/// 计划方向对应的 `MoveSlot` 协议方向。
+pub fn move_direction_for(direction: TransferDirection) -> MoveDirection {
+    match direction {
+        TransferDirection::Deposit => MoveDirection::InventoryToStorage,
+        TransferDirection::Withdraw => MoveDirection::StorageToInventory,
+        TransferDirection::Reshelve => MoveDirection::StorageToStorage,
+    }
+}
+
+fn snapshot_container(snapshot: &Snapshot, kind: ContainerKind) -> Result<&Container, AppError> {
+    snapshot
+        .containers
+        .iter()
+        .find(|container| container.kind == kind && container.available)
+        .ok_or_else(|| AppError::Game(format!("{}不可读", kind_name(kind))))
+}
+
+fn slot_plan_item(slot: &Slot) -> Result<SlotItem, AppError> {
+    let item = slot
+        .item
+        .as_ref()
+        .ok_or_else(|| AppError::InvalidRequest(format!("格子 {} 缺少物品定义", slot.index)))?;
+    let count = u32::try_from(slot.count)
+        .ok()
+        .filter(|count| *count > 0)
+        .ok_or_else(|| {
+            AppError::InvalidRequest(format!("格子 {} 数量无效（{}）", slot.index, slot.count))
+        })?;
+    let max_stack = u32::try_from(item.max_stack)
+        .ok()
+        .filter(|max| *max > 0)
+        .ok_or_else(|| AppError::InvalidRequest(format!("格子 {} 堆叠上限无效", slot.index)))?;
+    let category = SlotCategory::from_item_type(item.item_type).ok_or_else(|| {
+        AppError::InvalidRequest(format!(
+            "格子 {} 的物品类型 {} 不属于可分区搬运的类别",
+            slot.index, item.item_type
+        ))
+    })?;
+    let stackable = max_stack > 1 && slot.uid.is_none();
+    let base_key = item.asset.clone().unwrap_or_else(|| {
+        format!(
+            "t{}:s{}:r{}",
+            item.item_type, item.equip_slot, item.base_rarity
+        )
+    });
+    let key = if stackable {
+        base_key
+    } else {
+        format!("{base_key}@{}", slot.index)
+    };
+    Ok(SlotItem {
+        index: slot.index,
+        count,
+        max_stack,
+        stackable,
+        key,
+        category,
+    })
+}
+
+struct BuiltPlan {
+    plan: TransferPlan,
+    skipped_locked: Vec<u32>,
+    zones_used: BTreeMap<SlotCategory, u32>,
+}
+
+/// 由实时快照与仓库页布局组装 `plan_transfer` 输入；不写游戏。
+fn build_transfer_plan(
+    spec: &TransferSpec,
+    snapshot: &Snapshot,
+    layout: Option<&StorageState>,
+    zones: &BTreeMap<SlotCategory, u32>,
+) -> Result<BuiltPlan, AppError> {
+    if spec.indices.is_empty() {
+        return Err(AppError::InvalidRequest("indices 不能为空".to_owned()));
+    }
+    let source_kind = match spec.direction {
+        TransferDirection::Deposit => ContainerKind::Inventory,
+        TransferDirection::Withdraw | TransferDirection::Reshelve => ContainerKind::Storage,
+    };
+    let source_container = snapshot_container(snapshot, source_kind)?;
+    let mut source = Vec::with_capacity(spec.indices.len());
+    let mut skipped_locked = Vec::new();
+    for index in &spec.indices {
+        if *index >= source_container.slot_count {
+            return Err(AppError::InvalidRequest(format!(
+                "源格 {index} 超出{}格位范围（容量 {}）",
+                kind_name(source_kind),
+                source_container.slot_count
+            )));
+        }
+        let slot = source_container
+            .slots
+            .iter()
+            .find(|slot| slot.index == *index)
+            .ok_or_else(|| {
+                AppError::InvalidRequest(format!(
+                    "{}格 {index} 为空或不存在",
+                    kind_name(source_kind)
+                ))
+            })?;
+        if !spec.include_locked && slot.slot_locked {
+            skipped_locked.push(*index);
+            continue;
+        }
+        let source_item = slot_plan_item(slot)?;
+        // `plan_transfer` 对不可堆叠物品按整格数量生成单步，而 `plan_single_move` 仅允许每次 1 件；
+        // 实机符文存在静态 max_stack=1 但格内 count=2 的情况，选为源格时必须提前拒绝以免中途 partial。
+        // 仅检查所选源格，目标容器中已有此类格子不影响搬运到空格或合并。
+        if !source_item.stackable && source_item.count > 1 {
+            return Err(AppError::InvalidRequest(format!(
+                "格子 {} 的物品定义不可堆叠（max_stack={}）但格内数量为 {}，单步执行仅允许每次 1 件；请用单步接口按每次 1 件处理该格",
+                slot.index, source_item.max_stack, source_item.count
+            )));
+        }
+        source.push(source_item);
+    }
+    if source.is_empty() {
+        return Err(AppError::InvalidRequest(
+            "所选格子全部被锁定跳过，没有可搬运的物品".to_owned(),
+        ));
+    }
+
+    let (destination_capacity, page_size, destination_slots, pages, zones_used) =
+        if spec.direction == TransferDirection::Withdraw {
+            let target = snapshot_container(snapshot, ContainerKind::Inventory)?;
+            if target.slot_count == 0 {
+                return Err(AppError::Game("背包容量为 0，无法取出物品".to_owned()));
+            }
+            let items = target
+                .slots
+                .iter()
+                .map(slot_plan_item)
+                .collect::<Result<Vec<_>, _>>()?;
+            (
+                target.slot_count,
+                target.slot_count,
+                items,
+                vec![PageInfo {
+                    index: 0,
+                    unlocked: true,
+                }],
+                BTreeMap::new(),
+            )
+        } else {
+            let layout = layout
+                .ok_or_else(|| AppError::Game("缺少仓库页布局，无法生成仓库方向计划".to_owned()))?;
+            if layout.capacity == 0 || layout.pages.is_empty() {
+                return Err(AppError::Game(format!(
+                    "仓库页布局不可用：{}",
+                    layout.issues.join("；")
+                )));
+            }
+            let target = snapshot_container(snapshot, ContainerKind::Storage)?;
+            if target.slot_count != layout.capacity {
+                return Err(AppError::InvalidRequest(
+                    "仓库页布局容量与快照不一致，请刷新快照后重试".to_owned(),
+                ));
+            }
+            let items = target
+                .slots
+                .iter()
+                .map(slot_plan_item)
+                .collect::<Result<Vec<_>, _>>()?;
+            let pages = layout
+                .pages
+                .iter()
+                .map(|page| PageInfo {
+                    index: page.index,
+                    unlocked: page.unlocked,
+                })
+                .collect();
+            (
+                layout.capacity,
+                layout.page_size,
+                items,
+                pages,
+                zones.clone(),
+            )
+        };
+
+    let request = PlanRequest {
+        direction: spec.direction,
+        source,
+        destination_capacity,
+        page_size,
+        destination_slots,
+        pages,
+        zones: zones_used.clone(),
+    };
+    let plan = plan_transfer(&request)
+        .map_err(|error| AppError::InvalidRequest(format!("无法生成搬运计划：{error}")))?;
+    Ok(BuiltPlan {
+        plan,
+        skipped_locked,
+        zones_used,
+    })
+}
+
+fn plan_hash(plan: &TransferPlan) -> String {
+    let bytes = serde_json::to_vec(&json!({
+        "direction": plan.direction,
+        "moves": plan.moves,
+        "leftovers": plan.leftovers,
+    }))
+    .unwrap_or_default();
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn plan_json(plan: &TransferPlan) -> Value {
+    json!({
+        "direction": plan.direction,
+        "moves": plan.moves,
+        "leftovers": plan.leftovers,
+        "moved_count": plan.moved_count,
+        "move_steps": plan.moves.len(),
+    })
+}
+
+fn refused_transfer_receipt(
+    receipt_id: String,
+    spec: &TransferSpec,
+    zones: &BTreeMap<SlotCategory, u32>,
+    detail: String,
+) -> Value {
+    let now = deskrawl_adapt::time::now_rfc3339();
+    json!({
+        "schema": TRANSFER_RECEIPT_SCHEMA,
+        "kind": TRANSFER_RECEIPT_KIND,
+        "id": receipt_id,
+        "created_at": now,
+        "finished_at": now,
+        "direction": spec.direction,
+        "move_direction": direction_label(move_direction_for(spec.direction)),
+        "zones": zones,
+        "plan_hash": Value::Null,
+        "planned_steps": 0,
+        "completed_steps": 0,
+        "planned_count": 0,
+        "moved_count": 0,
+        "skipped_steps": 0,
+        "moves": [],
+        "leftovers": [],
+        "steps": [],
+        "backup": Value::Null,
+        "outcome": "refused",
+        "pause_reason": Value::Null,
+        "detail": detail,
+        "check_game": false,
+    })
+}
+
+impl App {
+    /// `GET /api/v1/storage`：仓库页布局、分区配置与当前搬运门禁状态。
+    pub fn storage_json(&self) -> Result<Value, AppError> {
+        if self.connected_session().is_none() {
+            return Err(AppError::NotConnected);
+        }
+        let layout = self.backend.storage_state()?;
+        let revision =
+            crate::revision::current_revision(&self.store, deskrawl_store::DocumentKind::Settings)?;
+        let inner = self.inner();
+        let online = inner
+            .save_state
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|state| state.online);
+        Ok(json!({
+            "layout": layout,
+            "zones": inner.settings.storage.zones,
+            "revision": revision,
+            "online": online,
+            "allow_online": inner.settings.writes.allow_online,
+            "drag_confirmed": self.drag_confirmed.load(Ordering::SeqCst),
+        }))
+    }
+
+    /// `PUT /api/v1/storage/zones`：校验页号存在后合并更新分区配置并持久化。
+    pub fn update_storage_zones(
+        &self,
+        zones: BTreeMap<SlotCategory, u32>,
+        expected_revision: Option<&str>,
+    ) -> Result<Value, AppError> {
+        if self.connected_session().is_none() {
+            return Err(AppError::NotConnected);
+        }
+        if zones.is_empty() {
+            return Err(AppError::InvalidRequest("zones 不能为空".to_owned()));
+        }
+        let layout = self.backend.storage_state()?;
+        if layout.page_count == 0 || layout.pages.is_empty() {
+            return Err(AppError::Game(
+                "无法读取仓库页布局，不能校验分区页号".to_owned(),
+            ));
+        }
+        for (category, page) in &zones {
+            if !layout.pages.iter().any(|info| info.index == *page) {
+                return Err(AppError::InvalidRequest(format!(
+                    "类别 {} 的目标页 {} 不存在（当前共 {} 页）",
+                    category.as_str(),
+                    page,
+                    layout.page_count
+                )));
+            }
+        }
+        let (settings, revision) = self.update_settings(expected_revision, true, |settings| {
+            for (category, page) in &zones {
+                settings.storage.zones.insert(*category, *page);
+            }
+            Ok(())
+        })?;
+        self.log(
+            "storage",
+            "zones_updated",
+            format!("已更新 {} 项仓库分区配置", zones.len()),
+            json!({ "zones": settings.storage.zones }),
+        );
+        Ok(json!({
+            "zones": settings.storage.zones,
+            "revision": revision,
+        }))
+    }
+
+    /// `POST /api/v1/storage/transfer/preview`：读取实时快照生成搬运计划（不写游戏）。
+    pub fn storage_transfer_preview(&self, spec: &TransferSpec) -> Result<Value, AppError> {
+        if self.connected_session().is_none() {
+            return Err(AppError::NotConnected);
+        }
+        let snapshot = self.backend.snapshot()?;
+        let layout = if spec.direction == TransferDirection::Withdraw {
+            None
+        } else {
+            Some(self.backend.storage_state()?)
+        };
+        let zones = self.inner().settings.storage.zones.clone();
+        let built = build_transfer_plan(spec, &snapshot, layout.as_ref(), &zones)?;
+        Ok(json!({
+            "direction": spec.direction,
+            "move_direction": direction_label(move_direction_for(spec.direction)),
+            "captured_at": snapshot.captured_at,
+            "zones": built.zones_used,
+            "plan": plan_json(&built.plan),
+            "skipped_locked": built.skipped_locked,
+            "plan_hash": plan_hash(&built.plan),
+        }))
+    }
+
+    /// `GET /api/v1/storage/receipts`：最近的搬运回执（新到旧，只含 `storage_transfer`）。
+    pub fn storage_transfer_receipts(&self, limit: usize) -> Result<Vec<Value>, AppError> {
+        let mut out = Vec::with_capacity(limit.min(50));
+        let mut before: Option<String> = None;
+        while out.len() < limit {
+            let page = self
+                .store
+                .list_receipts(MAX_RECEIPT_LIMIT, before.as_deref())?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            for file in &page {
+                let is_transfer = file
+                    .content
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|value| value["kind"] == TRANSFER_RECEIPT_KIND);
+                if is_transfer {
+                    out.push(super::writes::receipt_entry(file));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            before = Some(last.id.clone());
+        }
+        Ok(out)
+    }
+
+    /// 本数据目录中是否已有一步以上成功并核对一致的仓库搬运（未缓存，直接查回执）。
+    fn transfer_done_before(&self) -> Result<bool, AppError> {
+        let mut before: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .list_receipts(MAX_RECEIPT_LIMIT, before.as_deref())?;
+            let Some(last) = page.last() else {
+                return Ok(false);
+            };
+            for file in &page {
+                let Ok(value) = &file.content else {
+                    continue;
+                };
+                if value["kind"] == TRANSFER_RECEIPT_KIND
+                    && value["completed_steps"].as_u64().unwrap_or(0) > 0
+                {
+                    return Ok(true);
+                }
+            }
+            before = Some(last.id.clone());
+        }
+    }
+
+    /// `POST /api/v1/storage/transfer/execute`：预演复核 → 确认 → 存档备份 → 逐步搬运并核对 → 回执。
+    pub async fn storage_transfer_execute(
+        self: &Arc<Self>,
+        spec: TransferSpec,
+        expected_plan_hash: String,
+        confirm: bool,
+    ) -> Result<Value, AppError> {
+        if !confirm {
+            return Err(AppError::InvalidRequest("必须传 confirm: true".to_owned()));
+        }
+        if expected_plan_hash.len() != 64
+            || !expected_plan_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(AppError::InvalidRequest(
+                "plan_hash 应为 64 位十六进制".to_owned(),
+            ));
+        }
+        if self.connected_session().is_none() {
+            return Err(AppError::NotConnected);
+        }
+        let app = Arc::clone(self);
+        blocking(move || {
+            let _tick_guard = lock(&app.managed_tick_lock);
+            if lock(&app.managed).machine().state.status.is_active() {
+                return Err(AppError::Busy);
+            }
+            app.storage_transfer_execute_blocking(spec, &expected_plan_hash)
+        })
+        .await
+    }
+
+    fn storage_transfer_execute_blocking(
+        &self,
+        spec: TransferSpec,
+        expected_plan_hash: &str,
+    ) -> Result<Value, AppError> {
+        let save = self.backend.save_state()?;
+        let allow_online = self.inner().settings.writes.allow_online;
+        if save.online && !allow_online {
+            return Err(AppError::OnlineCharacter);
+        }
+
+        // 全局执行前提在备份前检查；不通过时写一份 refused 回执（不动游戏、不建备份）。
+        let refusal_reason = if let Err(reason) = self.check_executor_ready() {
+            Some(reason)
+        } else if !self.drag_confirmed.load(Ordering::SeqCst) {
+            Some("本次会话尚未确认“没有在拖拽物品”（D-023）".to_owned())
+        } else if self.executor.mouse_left_down() {
+            Some("检测到鼠标左键正在按下，已取消搬运".to_owned())
+        } else {
+            None
+        };
+        let zones = self.inner().settings.storage.zones.clone();
+        if let Some(reason) = refusal_reason {
+            let id = self.store.new_receipt_id()?;
+            let receipt = refused_transfer_receipt(id.clone(), &spec, &zones, reason.clone());
+            self.store.write_receipt(&id, &receipt)?;
+            self.emit("receipt", json!({ "id": id }).to_string());
+            self.log(
+                "storage",
+                "transfer_refused",
+                format!("仓库批量搬运被拒绝：{reason}"),
+                json!({ "receipt": id, "detail": reason }),
+            );
+            return Ok(receipt);
+        }
+
+        let snapshot = self.backend.snapshot()?;
+        let layout = if spec.direction == TransferDirection::Withdraw {
+            None
+        } else {
+            Some(self.backend.storage_state()?)
+        };
+        let built = build_transfer_plan(&spec, &snapshot, layout.as_ref(), &zones)?;
+        let plan = built.plan;
+        if plan.moves.is_empty() {
+            return Err(AppError::InvalidRequest(
+                "计划没有需要执行的搬运步骤（所选格子已在目标页）".to_owned(),
+            ));
+        }
+        if !self.transfer_done_before()? && plan.moves.len() > 1 {
+            return Err(AppError::FirstTransferSingle(plan.moves.len()));
+        }
+        let computed_hash = plan_hash(&plan);
+        if computed_hash != expected_plan_hash {
+            return Err(AppError::StalePreview(
+                "当前快照或分区配置算出的计划与预演不一致，请重新预演后再确认".to_owned(),
+            ));
+        }
+
+        let receipt_id = self.store.new_receipt_id()?;
+        let op = self.begin_with_receipt("storage", &receipt_id)?;
+        let result = self.run_storage_transfer(&spec, &zones, &plan, &computed_hash, &receipt_id);
+        match &result {
+            Ok(value) => {
+                let summary = value["detail"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "仓库搬运已完成".to_owned());
+                self.finish(&op.id, Ok(summary));
+            }
+            Err(err) => self.finish(&op.id, Err(err.to_string())),
+        }
+        result
+    }
+
+    fn run_storage_transfer(
+        &self,
+        spec: &TransferSpec,
+        zones: &BTreeMap<SlotCategory, u32>,
+        plan: &TransferPlan,
+        plan_hash_hex: &str,
+        receipt_id: &str,
+    ) -> Result<Value, AppError> {
+        let mut receipt =
+            refused_transfer_receipt(receipt_id.to_owned(), spec, zones, String::new());
+        receipt["plan_hash"] = json!(plan_hash_hex);
+        receipt["planned_steps"] = json!(plan.moves.len());
+        receipt["planned_count"] = json!(plan.moved_count);
+        receipt["moves"] = serde_json::to_value(&plan.moves).unwrap_or(Value::Array(Vec::new()));
+        receipt["leftovers"] =
+            serde_json::to_value(&plan.leftovers).unwrap_or(Value::Array(Vec::new()));
+
+        // 完整备份存档目录；备份失败整批取消并落回执。
+        let backup_result = self.backend.save_directories().and_then(|dirs| {
+            self.store
+                .backup_game_saves(
+                    &dirs,
+                    &json!({
+                        "receipt": receipt_id,
+                        "kind": TRANSFER_RECEIPT_KIND,
+                        "direction": spec.direction,
+                    }),
+                )
+                .map_err(AppError::from)
+        });
+        let backup = match backup_result {
+            Ok(backup) => json!({
+                "id": backup.id,
+                "path": backup.path.display().to_string(),
+                "files": backup.files,
+                "bytes": backup.bytes,
+            }),
+            Err(error) => {
+                let detail = format!("存档备份失败，整批已取消：{error}");
+                receipt["outcome"] = json!("cancelled");
+                receipt["detail"] = json!(detail);
+                self.store.write_receipt(receipt_id, &receipt)?;
+                self.emit("receipt", json!({ "id": receipt_id }).to_string());
+                self.log(
+                    "storage",
+                    "transfer_cancelled",
+                    format!("仓库搬运取消：{detail}"),
+                    json!({ "receipt": receipt_id }),
+                );
+                return Ok(receipt);
+            }
+        };
+        receipt["backup"] = backup;
+
+        let proto_direction = move_direction_for(spec.direction);
+        let mut steps = Vec::new();
+        let mut completed_steps = 0usize;
+        let mut moved_count = 0u32;
+        let mut stop_detail: Option<String> = None;
+        let mut pause_reason: Option<&'static str> = None;
+        let mut check_game = false;
+
+        for (index, planned) in plan.moves.iter().enumerate() {
+            let move_spec = StorageMoveSpec {
+                direction: proto_direction,
+                from: planned.from,
+                to: planned.to,
+                count: planned.count,
+            };
+            let result = self.storage_move_blocking(move_spec);
+            let (outcome, verified, detail, step_ok) = match &result {
+                Ok(value) => {
+                    let outcome = value["outcome"].as_str().unwrap_or("unknown").to_owned();
+                    let verified = value["verified"]["state"]
+                        .as_str()
+                        .unwrap_or("unavailable")
+                        .to_owned();
+                    let detail = value["detail"]
+                        .as_str()
+                        .or_else(|| value["verified"]["detail"].as_str())
+                        .map(str::to_owned);
+                    let ok = outcome == "ok" && verified == "ok";
+                    (outcome, verified, detail, ok)
+                }
+                Err(err) => (
+                    "failed".to_owned(),
+                    "unavailable".to_owned(),
+                    Some(format!("单步执行失败：{err}")),
+                    false,
+                ),
+            };
+            if step_ok {
+                completed_steps += 1;
+                moved_count = moved_count.saturating_add(planned.count);
+            }
+            steps.push(json!({
+                "step": index,
+                "from": planned.from,
+                "to": planned.to,
+                "count": planned.count,
+                "page": planned.page,
+                "merge": planned.merge,
+                "outcome": outcome,
+                "verified": verified,
+                "detail": detail,
+                "ok": step_ok,
+            }));
+            if !step_ok {
+                check_game = outcome == "unknown" || verified == "unavailable";
+                pause_reason = Some(if verified == "mismatch" {
+                    "readback_mismatch"
+                } else {
+                    "step_failed"
+                });
+                let reason =
+                    detail.unwrap_or_else(|| format!("步骤 {} 未成功（{outcome}）", index + 1));
+                stop_detail = Some(if completed_steps > 0 {
+                    format!(
+                        "第 {} 步（{} → {} ×{}）未完成，已停止后续步骤：{reason}",
+                        index + 1,
+                        planned.from,
+                        planned.to,
+                        planned.count
+                    )
+                } else {
+                    format!("首个搬运步骤未完成，未搬动任何计划物品：{reason}")
+                });
+                break;
+            }
+        }
+
+        let remaining_steps = plan.moves.len().saturating_sub(steps.len());
+        let outcome = if check_game {
+            "unknown"
+        } else if stop_detail.is_some() {
+            if completed_steps > 0 {
+                "partial"
+            } else {
+                "refused"
+            }
+        } else if !plan.leftovers.is_empty() {
+            "paused"
+        } else {
+            "ok"
+        };
+        if stop_detail.is_none() && !plan.leftovers.is_empty() {
+            let left_count: u32 = plan.leftovers.iter().map(|left| left.count).sum();
+            pause_reason = Some("target_page_full");
+            stop_detail = Some(format!(
+                "计划内步骤已全部完成；目标页已满，{left_count} 件物品留在源格，已暂停等待处理"
+            ));
+        }
+
+        receipt["outcome"] = json!(outcome);
+        receipt["pause_reason"] = json!(pause_reason);
+        receipt["completed_steps"] = json!(completed_steps);
+        receipt["moved_count"] = json!(moved_count);
+        receipt["skipped_steps"] = json!(remaining_steps);
+        receipt["steps"] = json!(steps);
+        receipt["detail"] = json!(stop_detail);
+        receipt["check_game"] = json!(check_game);
+        receipt["finished_at"] = json!(deskrawl_adapt::time::now_rfc3339());
+
+        self.store.write_receipt(receipt_id, &receipt)?;
+        self.emit("receipt", json!({ "id": receipt_id }).to_string());
+        self.log(
+            "storage",
+            "transfer",
+            format!(
+                "仓库批量搬运（{}）：{}，完成 {completed_steps}/{} 步、共 {moved_count} 件",
+                direction_label(proto_direction),
+                outcome,
+                plan.moves.len()
+            ),
+            json!({
+                "receipt": receipt_id,
+                "outcome": outcome,
+                "completed_steps": completed_steps,
+                "moved_count": moved_count,
+                "pause_reason": pause_reason,
+            }),
+        );
+        Ok(receipt)
     }
 }

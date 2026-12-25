@@ -408,9 +408,9 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 
 请求 `{rule_id, equip_slot, name?, expected_revision}`，响应 `{rule, revision}`：复制来源规则追加到末尾，新 id 依次为 `<来源 id>-copy`、`-copy2`…；`filter.equip_slots` 设为 `[equip_slot]`，`filter.equip_owner` 为 `character`（`Minion` 时为 `minion`）；`name` 缺省为 `来源名称（equip_slot）`。找不到来源规则 `400 invalid_request`；校验失败 `400 rule_invalid`；`expected_revision` 不匹配 `409 conflict`。日志类别 `rules`，事件 `rule_copied`。
 
-## 15. M11b（第一步）：单件搬运宿主接入
+## 15. M11b：搬运、仓库分区与批量执行
 
-行为以 `m11b-spec.md` 第 5.1 节为准。其余仓库接口（页布局/分区、预演、批量执行、回执）在 M11b-3 后续步骤加入，本节只描述已实现的单步搬运。
+行为以 `m11b-spec.md` 第 5 节为准。分区配置保存在 settings 文档的 `storage.zones`（schema 1）；也可通过 `GET/POST /settings` 读写，设置页按区块重置支持 `storage`。
 
 ### 15.1 `POST /api/v1/storage/move`
 
@@ -430,3 +430,59 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
   - `check_game`：`outcome` 为 `unknown` 时为 `true`。
 
 - 日志：类别 `storage`，事件 `move`。
+
+### 15.2 `GET /api/v1/storage`
+
+只读返回仓库页布局与分区配置。
+
+- 未连接返回 `409 not_connected`；读取仓库页失败返回 `500 internal`（`detail` 说明原因）。
+- 响应（`200`）：`{layout, zones, revision, online, allow_online, drag_confirmed}`。
+  - `layout`：`StorageState` `{capacity, page_size, page_count, selected_page, pages[{index, unlocked, used, free}], issues}`；
+  - `zones`：`SlotCategory` 名称（`material`、`consumable`、`equipment`、`rune`、`gem`、`commodity`）到页号（0 起）的映射；默认全部指向第 0 页；
+  - `revision`：settings 文档当前修订号（供 `PUT /storage/zones` 乐观并发控制）；
+  - `online`：缓存中的角色在线标记（未知时为 `null`）；`allow_online`、`drag_confirmed` 为当前设置/会话标记。
+
+### 15.3 `PUT /api/v1/storage/zones`
+
+合并更新分区配置并持久化到 settings 文档（未提交的类别保持原值）。
+
+- 请求：`{zones, expected_revision?}`。`zones` 必须是非空对象，键为合法 `SlotCategory` 名称、值为非负整数页号。
+- 保存时校验页号在实时 `StorageState.pages` 中存在；未解锁页不在保存时拦截，而在预演与执行前按 `PageLocked` 拒绝。无法读取页布局时返回 `500 internal`；页不存在或参数错误返回 `400 invalid_request`；`expected_revision` 不符返回 `409 conflict`。
+- 响应（`200`）：`{zones, revision}`（合并后的完整 `zones` 与新修订号）。
+- 日志：类别 `storage`，事件 `zones_updated`。
+
+### 15.4 `POST /api/v1/storage/transfer/preview`
+
+按方向与所选源格生成搬运计划（只读实时快照，不写游戏、不打开执行器会话）。
+
+- 请求：`{direction, indices, include_locked?}`。
+  - `direction`：`deposit`（背包 → 仓库，按 `zones` 分区）、`withdraw`（仓库 → 背包，忽略 `zones`）、`reshelve`（仓库 → 仓库重分区）；
+  - `indices`：源格下标数组（1–4096 个、互不重复，必须指向当前非空格子，否则 `400 invalid_request`）；
+  - `include_locked`：可选布尔值，默认 `true`（手动选择允许锁定格）；为 `false` 时锁定源格被跳过并列入 `skipped_locked`，全部被跳过返回 `400`。
+- 分区校验由 `plan_transfer` 完成：所选类别未配置分区、目标页不存在或未解锁（`ZoneMissing` / `PageUnknown` / `PageLocked`）均返回 `400 invalid_request` 并在 `detail` 写明原因。
+- 不可堆叠口径一致性：静态定义 `max_stack = 1` 或无 uid（不可合并）但格内 `count > 1` 的源格，因 `plan_transfer` 会生成整格多于一堆的单步而单步校验仅允许每次 1 件，在预演与执行计划阶段直接返回 `400 invalid_request`，提示改用单步接口按每次 1 件处理（实机符文存在静态 `max_stack=1` 而格内数量为 2 的情况）。
+- 响应（`200`）：`{direction, move_direction, captured_at, zones, plan, skipped_locked, plan_hash}`。
+  - `move_direction`：协议方向（`inventory-to-storage`、`storage-to-inventory`、`storage-to-storage`）；
+  - `plan`：`{direction, moves[{from, to, count, key, category, page, merge}], leftovers[{from, count, reason}], moved_count, move_steps}`；`moves` 顺序即建议执行顺序；目标页满不借用其它页，剩余写入 `leftovers`（`reason = target_page_full`）；`reshelve` 已在目标页的源格自动跳过；
+  - `zones`：本次计划实际使用的分区映射（`withdraw` 为空对象）；
+  - `plan_hash`：对 `{direction, moves, leftovers}` 规范序列化后的 SHA-256（64 位小写十六进制），供 `execute` 核对预演未过期。
+
+### 15.5 `POST /api/v1/storage/transfer/execute`
+
+按预演计划执行批量搬运：预演复核 → 确认 → 完整备份存档目录 → 逐条执行 15.1 的单步流程（每步 `Arm` + `MoveSlot` + `Unload` + 前后只读快照核对）→ 写出回执与日志。整个过程持托管驱动锁与单一操作槽，步骤之间不再重抢锁。
+
+- 请求：`{direction, indices, include_locked?, confirm, plan_hash}`。`confirm` 必须为 `true`，`plan_hash` 为预演返回的 64 位十六进制哈希；否则 `400 invalid_request`。
+- 同步错误（不写回执）：未连接 `409 not_connected`；托管运行中或操作槽占用 `409 busy`；在线角色未允许 `403 online_character`；计划参数/分区不合法或计划步骤为空 `400 invalid_request`；本数据目录此前没有已成功并读回一致的搬运步骤且 `plan.move_steps > 1` 时 `400 first_transfer_single`（首次单步限制）；当前快照或分区算出的 `plan_hash` 与请求不一致 `409 stale_preview`（`detail` 说明需重新预演）。
+- 正常与业务中止均返回 `200` 回执 JSON（`TransferReceipt`）：
+  - 全局前提（执行器就绪含城镇/非保存中、拖拽确认、鼠标左键松开）在备份前检查：不通过时不建备份、不打开会话，写出 `outcome: "refused"` 回执并返回。
+  - 完整备份使用存储层 `backup_game_saves`（复制全部存档目录、写入带 SHA-256 的 `manifest.json`）；备份失败时不执行任何搬运，回执 `outcome: "cancelled"`、`backup: null`。
+  - 回执字段：`{schema: 1, kind: "storage_transfer", id, created_at, finished_at, direction, move_direction, zones, plan_hash, planned_steps, completed_steps, planned_count, moved_count, skipped_steps, moves, leftovers, steps[{step, from, to, count, page, merge, outcome, verified, detail, ok}], backup: {id, path, files, bytes}|null, outcome, pause_reason, detail, check_game}`。
+  - `outcome` 取值：`ok`（全部计划步骤成功且读回一致、无剩余）、`paused`（计划步骤全部成功，但目标页满有 `leftovers`；`pause_reason = "target_page_full"`，`detail` 提示“暂停等待”）、`partial`（完成部分步骤后因失败/读回不一致停止，未执行的 `skipped_steps` 如实记录）、`refused`（备份后第 0 步即被拒绝或未完成）、`cancelled`（备份失败取消）、`unknown`（任一步结果未知或读回不可用，`check_game = true`）。`pause_reason` 还可能是 `step_failed` 或 `readback_mismatch`。
+  - 执行中任一步不满足 `outcome == "ok" && verified.state == "ok"` 立即停止，后续步骤不再投递。
+  - 回执保存到数据目录的存储回执目录（`logs/receipts/<id>.json`，与既有回执同一存储位置），因此也可经 `GET /api/v1/receipts` 与 `GET /api/v1/receipts/{id}` 读取（`kind = "storage_transfer"`，不影响 M7 `applied_before` 统计）。
+- 日志：类别 `storage`；单步事件 `move`，整体事件 `transfer` / `transfer_refused` / `transfer_cancelled`；写出 `receipt` SSE 事件并发布快照与操作状态事件。
+- 持久化边界：与 15.1 相同，只核对游戏内存只读快照；不主动改写存档落盘文件，存档落盘由游戏自身保存机制完成。
+
+### 15.6 `GET /api/v1/storage/receipts`
+
+返回最近的仓库搬运回执（`kind == "storage_transfer"`，新到旧）。查询参数仅接受可选 `limit`（1–100，默认 20）；非法参数 `400 invalid_request`。响应 `{receipts: [...]}`（内容损坏的回执不会列入）。

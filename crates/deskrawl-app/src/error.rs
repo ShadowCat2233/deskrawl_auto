@@ -55,6 +55,9 @@ pub enum AppError {
     /// 本数据目录中第一次 `apply` 必须恰好一项。
     #[error("第一次应用只允许一项（实际 {0} 项）")]
     FirstApplySingle(usize),
+    /// 本数据目录中第一次仓库搬运必须只含一个搬运步骤。
+    #[error("首次仓库搬运只允许单步搬运（本次计划 {0} 个搬运步骤）")]
+    FirstTransferSingle(usize),
     /// 没有可安装的新版本（尚未检查、已是最新或最新版本不可安装）。
     #[error("没有可安装的更新：{0}")]
     NoUpdate(String),
@@ -79,9 +82,10 @@ impl AppError {
     /// HTTP 状态码。
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::InvalidRequest(_) | Self::RuleInvalid(_) | Self::FirstApplySingle(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::InvalidRequest(_)
+            | Self::RuleInvalid(_)
+            | Self::FirstApplySingle(_)
+            | Self::FirstTransferSingle(_) => StatusCode::BAD_REQUEST,
             Self::OnlineCharacter => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_)
@@ -116,6 +120,7 @@ impl AppError {
             Self::StaleSnapshot(_) => "stale_snapshot",
             Self::WriteFailed(_) => "write_failed",
             Self::FirstApplySingle(_) => "first_apply_single",
+            Self::FirstTransferSingle(_) => "first_transfer_single",
             Self::NoUpdate(_) => "no_update",
             Self::SteamLoginRequired(_) => "steam_login_required",
             Self::StalePreview(_) => "stale_preview",
@@ -140,6 +145,9 @@ impl AppError {
             Self::StaleSnapshot(_) => "快照已更新，请先查看最新的预览。",
             Self::WriteFailed(_) => "写操作失败。",
             Self::FirstApplySingle(_) => "第一次应用只允许一项，成功后才允许批量。",
+            Self::FirstTransferSingle(_) => {
+                "首次仓库搬运只允许单步搬运，成功一次后才允许批量搬运。"
+            }
             Self::NoUpdate(_) => "没有可安装的更新。",
             Self::SteamLoginRequired(_) => "需要登录 Steam。",
             Self::StalePreview(_) => "预览已过期，请重新预览后再确认。",
@@ -156,7 +164,7 @@ impl AppError {
                 extra.insert("errors".to_owned(), json!(errors));
             }
             Self::Busy | Self::NotConnected | Self::OnlineCharacter => {}
-            Self::GameLost { .. } | Self::FirstApplySingle(_) => {
+            Self::GameLost { .. } | Self::FirstApplySingle(_) | Self::FirstTransferSingle(_) => {
                 extra.insert("detail".to_owned(), Value::String(self.to_string()));
             }
             Self::SteamRateLimited(secs) => {
@@ -245,6 +253,11 @@ mod tests {
             ),
             (AppError::WriteFailed(String::new()), 500, "write_failed"),
             (AppError::FirstApplySingle(2), 400, "first_apply_single"),
+            (
+                AppError::FirstTransferSingle(3),
+                400,
+                "first_transfer_single",
+            ),
             (AppError::NoUpdate(String::new()), 409, "no_update"),
             (
                 AppError::SteamLoginRequired(String::new()),
