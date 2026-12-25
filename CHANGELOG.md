@@ -73,6 +73,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - M9b Steam 公开行情预研（`docs/steam-spike.md`）：规范指定的物品定义映射接口需要密钥，社区市场接口在本机持续限流，因此只交付预研结论与游戏侧的编号读取，行情功能待维护者决定路线（P-008）：
   - `deskrawl-game`：`steam_app_id` 从应用清单读取 AppID（`installdir` 与目录名一致、`appid` 与文件名一致，否则不猜测）；物品目录新增 `steam_item_defs`（`SteamItemDefId`、`BlackMistSteamItemDefId`、`SteamRetired`，缓存 schema 升为 3）；序列化布局新增“不透明数组”（元素形状无法推导、元素数为 0 时可越过）；`steam_probe` 探针（文件路线与内存路线逐项核对）。
   - `deskrawl-core`：`SteamItemDefs` 与 `ItemCatalog::steam_item_def`（黑雾物品只取黑雾编号，不回退）。
+- M8 托管模式预研（`docs/managed-spike.md`）：游戏自带自动重跑与马车自动处理，批量分解、出售、存入都跳过锁定物品；推荐“原生循环 + 规则锁定 + 人工批量步骤”，执行器推迟（P-009、P-010）。`write_probe` 新增 `disasm`、`calls` 子命令；新增只读探针 `state_probe`。
 
 ### Changed
 
