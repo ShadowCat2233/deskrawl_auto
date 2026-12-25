@@ -1,11 +1,17 @@
 //! 窗口外壳（`docs/app-spec.md` 第 1.4 节）：tao 窗口 + wry（WebView2）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use deskrawl_app::hotkey::HotkeyCapture;
 use deskrawl_app::settings::{MAX_WINDOW_EDGE, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
-use deskrawl_app::{App, Desktop, WindowSettings, open_in_explorer};
+use deskrawl_app::{
+    App, AppError, Desktop, Settings, ShellStatus, WindowSettings, open_in_explorer,
+};
 use deskrawl_http::ShutdownHandle;
+use serde_json::json;
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopProxy};
@@ -14,6 +20,7 @@ use tao::window::{Icon, Window, WindowBuilder};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 use crate::icon;
+use crate::shell::{Capture, Hotkeys, TrayAction, create_tray};
 
 /// 窗口标题。
 pub const TITLE: &str = "deskrawl_auto";
@@ -30,6 +37,12 @@ pub enum UserEvent {
     Activate,
     /// 本机服务已停止（例如收到 `POST /api/v1/shutdown`），窗口随之关闭。
     ServerStopped,
+    /// 托盘菜单项或托盘图标单击。
+    Tray(TrayAction),
+    /// 全局热键按下（热键 ID）。
+    Hotkey(u32),
+    /// settings 已改变，重新注册老板键。
+    SettingsChanged,
 }
 
 /// WebView2 运行时是否可用。
@@ -37,20 +50,27 @@ pub fn webview2_available() -> bool {
     wry::webview_version().is_ok()
 }
 
-/// 桌面集成：窗口模式下可以把窗口置前；无窗口模式下不可以。
+/// 桌面集成：窗口模式下可以把窗口置前、捕获组合键；无窗口模式下都不可以。
 pub struct ShellDesktop {
     proxy: Option<EventLoopProxy<UserEvent>>,
+    capture: Arc<Capture>,
 }
 
 impl ShellDesktop {
     /// 窗口模式。
-    pub fn windowed(proxy: EventLoopProxy<UserEvent>) -> Self {
-        Self { proxy: Some(proxy) }
+    pub fn windowed(proxy: EventLoopProxy<UserEvent>, capture: Arc<Capture>) -> Self {
+        Self {
+            proxy: Some(proxy),
+            capture,
+        }
     }
 
-    /// `--no-window` 模式。
+    /// `--no-window` 模式：没有托盘，不注册热键。
     pub fn headless() -> Self {
-        Self { proxy: None }
+        Self {
+            proxy: None,
+            capture: Arc::default(),
+        }
     }
 }
 
@@ -64,6 +84,19 @@ impl Desktop for ShellDesktop {
             .as_ref()
             .is_some_and(|proxy| proxy.send_event(UserEvent::Activate).is_ok())
     }
+
+    fn settings_changed(&self, _settings: &Settings) {
+        if let Some(proxy) = &self.proxy {
+            let _ = proxy.send_event(UserEvent::SettingsChanged);
+        }
+    }
+
+    fn capture_hotkey(&self, timeout: Duration) -> HotkeyCapture {
+        if self.proxy.is_none() {
+            return HotkeyCapture::NoWindow;
+        }
+        self.capture.run(timeout)
+    }
 }
 
 /// 窗口参数。
@@ -74,6 +107,45 @@ pub struct WindowOptions {
     pub saved: WindowSettings,
     /// WebView2 用户数据目录。
     pub webview_data: PathBuf,
+    /// 本机服务的异步运行时（托盘菜单发起连接、刷新等操作时使用）。
+    pub runtime: tokio::runtime::Handle,
+    /// 组合键捕获状态（捕获时忽略老板键）。
+    pub capture: Arc<Capture>,
+}
+
+fn show(window: &Window) {
+    window.set_visible(true);
+    if window.is_minimized() {
+        window.set_minimized(false);
+    }
+    window.set_focus();
+}
+
+fn toggle(window: &Window) {
+    if window.is_visible() && !window.is_minimized() {
+        window.set_visible(false);
+    } else {
+        show(window);
+    }
+}
+
+/// 执行托盘菜单中的游戏操作；失败（例如有操作进行中）时记一条操作日志。
+fn tray_operation(app: &Arc<App>, runtime: &tokio::runtime::Handle, action: TrayAction) {
+    let _guard = runtime.enter();
+    let (name, result): (&str, Result<(), AppError>) = match action {
+        TrayAction::Connect => ("连接游戏", app.start_connect(None).map(drop)),
+        TrayAction::Disconnect => ("断开", app.disconnect()),
+        TrayAction::Refresh => ("刷新快照", app.start_refresh().map(drop)),
+        TrayAction::Toggle | TrayAction::Quit => return,
+    };
+    if let Err(error) = result {
+        app.log(
+            "shell",
+            "tray_action_failed",
+            format!("托盘菜单“{name}”未执行：{error}"),
+            json!({ "action": name }),
+        );
+    }
 }
 
 /// 最近一次“正常”（非最大化、非最小化）状态下的位置与大小，用于关闭时保存。
@@ -133,7 +205,7 @@ fn position_visible(event_loop: &EventLoop<UserEvent>, x: i32, y: i32) -> bool {
 pub fn run(
     mut event_loop: EventLoop<UserEvent>,
     options: WindowOptions,
-    app: &App,
+    app: &Arc<App>,
     shutdown: &ShutdownHandle,
 ) -> Result<()> {
     let saved = options.saved;
@@ -176,32 +248,80 @@ pub fn run(
         }
     };
 
+    let (tray, tray_error) = match create_tray(event_loop.create_proxy()) {
+        Ok(tray) => (Some(tray), None),
+        Err(reason) => {
+            app.log("shell", "tray_failed", reason.clone(), json!({}));
+            (None, Some(reason))
+        }
+    };
+    let mut hotkeys = Hotkeys::new(event_loop.create_proxy());
+    let report = |hotkeys: &Hotkeys| {
+        app.set_shell_status(ShellStatus {
+            window: true,
+            tray: tray.is_some(),
+            tray_error: tray_error.clone(),
+            hotkey: hotkeys.binding(),
+            hotkey_registered: hotkeys.registered(),
+            hotkey_error: hotkeys.error(),
+        });
+    };
+    let register = |hotkeys: &mut Hotkeys| {
+        let before = hotkeys.error();
+        hotkeys.apply(app.settings().toggle_hotkey());
+        if let Some(reason) = hotkeys.error().filter(|e| before.as_ref() != Some(e)) {
+            app.log(
+                "shell",
+                "hotkey_failed",
+                reason,
+                json!({ "hotkey": hotkeys.binding() }),
+            );
+        }
+        report(hotkeys);
+    };
+    register(&mut hotkeys);
+
     event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
                     save(&geometry, &window);
-                    shutdown.trigger();
-                    *control_flow = ControlFlow::Exit;
+                    if tray.is_some() && app.settings().window.close_to_tray {
+                        window.set_visible(false);
+                    } else {
+                        shutdown.trigger();
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => geometry.observe(&window),
                 _ => {}
             },
-            Event::UserEvent(UserEvent::Activate) => {
-                window.set_visible(true);
-                if window.is_minimized() {
-                    window.set_minimized(false);
-                }
-                window.set_focus();
-            }
+            Event::UserEvent(UserEvent::Activate) => show(&window),
             Event::UserEvent(UserEvent::ServerStopped) => {
                 save(&geometry, &window);
                 *control_flow = ControlFlow::Exit;
             }
+            Event::UserEvent(UserEvent::Tray(TrayAction::Toggle)) => toggle(&window),
+            Event::UserEvent(UserEvent::Tray(TrayAction::Quit)) => {
+                save(&geometry, &window);
+                shutdown.trigger();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::Tray(action)) => {
+                tray_operation(app, &options.runtime, action);
+            }
+            Event::UserEvent(UserEvent::Hotkey(id)) => {
+                if !options.capture.active() && hotkeys.is_toggle(id) {
+                    toggle(&window);
+                }
+            }
+            Event::UserEvent(UserEvent::SettingsChanged) => register(&mut hotkeys),
             _ => {}
         }
     });
+    hotkeys.clear();
+    drop(tray);
     drop(webview);
     Ok(())
 }

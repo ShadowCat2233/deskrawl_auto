@@ -4,6 +4,7 @@
 mod cli;
 mod icon;
 mod instance;
+mod shell;
 mod sys;
 mod window;
 
@@ -24,6 +25,7 @@ use deskrawl_updater::{Network, Updater, UpdaterConfig};
 use tao::event_loop::{EventLoop, EventLoopBuilder};
 
 use crate::cli::Cli;
+use crate::shell::Capture;
 use crate::window::{ShellDesktop, UserEvent, WindowOptions};
 
 /// 用法错误的退出码（与 clap 一致）。
@@ -112,8 +114,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let server = bind(cli.port)?;
     let port = server.local_port();
     let shutdown = server.shutdown_handle();
+    let capture = Arc::new(Capture::default());
     let desktop: Arc<dyn Desktop> = Arc::new(match &proxy {
-        Some(proxy) => ShellDesktop::windowed(proxy.clone()),
+        Some(proxy) => ShellDesktop::windowed(proxy.clone(), Arc::clone(&capture)),
         None => ShellDesktop::headless(),
     });
     let backend = GameReader::new(
@@ -149,6 +152,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(event_loop) => {
             let stopped = proxy;
             let server_app = Arc::clone(&app);
+            let handle = runtime.handle().clone();
             let server_thread = thread::Builder::new()
                 .name("http-server".to_owned())
                 .spawn(move || {
@@ -163,6 +167,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 port,
                 saved: app.settings().window,
                 webview_data: data_dir.runtime_dir().join(WEBVIEW2_DIR),
+                runtime: handle,
+                capture,
             };
             let shown = window::run(event_loop, options, &app, &shutdown);
             shutdown.trigger();

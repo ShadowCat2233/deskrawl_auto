@@ -14,7 +14,15 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+/// 虚拟键当前是否按下（组合键捕获用；只读取状态，不拦截按键）。
+pub fn key_down(vk: u16) -> bool {
+    // SAFETY: GetAsyncKeyState 没有指针参数，任何虚拟键码都是合法输入；最高位表示当前按下。
+    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+    state < 0
+}
 
 /// 标准输出不可用时（Release 构建为 windows 子系统、由控制台直接启动）附着到父进程的控制台。
 /// 父进程没有控制台时什么也不做。

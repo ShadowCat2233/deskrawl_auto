@@ -32,10 +32,23 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | `tao` 0.34 | 原生窗口与事件循环 | Apache-2.0 |
 | `wry` 0.53（关闭默认特性，只启用 `os-webview`） | WebView2 视图、WebView2 运行时检测 | Apache-2.0 OR MIT |
 | `clap` 4 | 命令行参数 | MIT OR Apache-2.0 |
-| `windows-sys` 0.61 | 附着父进程控制台、命名事件（单实例）、`MessageBoxW` | MIT OR Apache-2.0 |
+| `windows-sys` 0.61 | 附着父进程控制台、命名事件（单实例）、`MessageBoxW`、`GetAsyncKeyState`（组合键捕获） | MIT OR Apache-2.0 |
+| `tray-icon` 0.29（关闭默认特性，Windows 上不需要 Linux 的 `libappindicator`） | 托盘图标与菜单（经 `muda` 0.22，Apache-2.0 OR MIT） | MIT OR Apache-2.0 |
+| `global-hotkey` 0.11 | 注册老板键（`RegisterHotKey`） | Apache-2.0 OR MIT |
 | `tokio`、`axum`、`serde`、`serde_json`、`sha2`、`getrandom`、`anyhow`（仅 bin） | 与其他 crate 相同 | 见 `deny.toml` |
 
-Win32 调用集中在 bin 的 `sys` 模块，是该 crate 唯一允许 `unsafe` 的位置。`tao`、`wry` 在 Linux、macOS、Android 上才引入的依赖不进入 Windows 构建，`deny.toml` 的 `[graph] targets` 因此只检查 `x86_64-pc-windows-msvc`。
+Win32 调用集中在 bin 的 `sys` 模块，是该 crate 唯一允许 `unsafe` 的位置。`tao`、`wry`、`tray-icon`、`global-hotkey` 在 Linux、macOS、Android 上才引入的依赖不进入 Windows 构建，`deny.toml` 的 `[graph] targets` 因此只检查 `x86_64-pc-windows-msvc`。`global-hotkey` 依赖 `windows-sys` 0.59，与工作区的 0.61 并存（`cargo deny` 的重复版本警告）。
+
+### `deskrawl-updater` 的外部依赖
+
+| 依赖 | 用途 | 许可证 |
+| --- | --- | --- |
+| `semver` 1 | 版本比较 | MIT OR Apache-2.0 |
+| `reqwest` 0.13（rustls、ring） | GitHub API 与资产下载，自定义重定向策略 | MIT OR Apache-2.0 |
+| `rustls`、`rustls-platform-verifier` | TLS 与系统证书验证 | Apache-2.0 OR ISC OR MIT / MIT OR Apache-2.0 |
+| `zip` 9 | 解压发布包 | MIT |
+| `ed25519-dalek`、`sha2`、`base64` | 发布签名与 SHA-256 | BSD-3-Clause / MIT OR Apache-2.0 |
+| `rcgen` 0.14、`tokio-rustls` 0.26（仅测试） | 自签名证书与本机 HTTPS 测试服务器 | MIT OR Apache-2.0 |
 
 ## 质量门槛
 

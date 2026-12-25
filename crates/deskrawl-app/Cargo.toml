@@ -21,6 +21,7 @@ deskrawl-http = { path = "../deskrawl-http" }
 deskrawl-store = { path = "../deskrawl-store" }
 deskrawl-updater = { path = "../deskrawl-updater" }
 getrandom.workspace = true
+global-hotkey.workspace = true
 http-body.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,11 +29,13 @@ sha2.workspace = true
 tao.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tray-icon.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 wry.workspace = true
@@ -41,7 +44,8 @@ wry.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 # 工作区对 unsafe_code 使用 forbid，无法在源码中局部放开；可执行文件需要在 `sys` 模块调用
-# AttachConsole、CreateEventW/OpenEventW/SetEvent/WaitForSingleObject 与 MessageBoxW，
+# AttachConsole、CreateEventW/OpenEventW/SetEvent/WaitForSingleObject、MessageBoxW 与
+# GetAsyncKeyState（老板键捕获），
 # 因此复制工作区 lint 并把 unsafe_code 降为 deny，仅在该模块内 allow。其余 lint 与工作区保持一致。
 [lints.rust]
 unsafe_code = "deny"
