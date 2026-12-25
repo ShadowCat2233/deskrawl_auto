@@ -1,0 +1,95 @@
+# M11b 规范：背包 ↔ 仓库双向搬运与多仓库页分区整理
+
+本规范依据 `docs/m11b-spike.md` 编写，实现 M11 的第二个子阶段。遵循 `clean-room.md`、`privacy.md` 与 `decisions.md`（D-009、D-010、D-016、D-020、D-022、D-023）。
+
+## 1. 分轮
+
+| 轮 | 内容 | 状态 |
+| --- | --- | --- |
+| M11b-1 | 仓库页与容量只读（`deskrawl-game`）、格到格搬运计划（`deskrawl-core`） | 已实现（本文第 2、3 节） |
+| M11b-2 | 执行器单件搬运命令（`deskrawl-exec-proto`、`deskrawl-executor`、`deskrawl-game` 条目生成）、模拟与实机单件验收 | 待做（第 4 节） |
+| M11b-3 | 应用层编排（预演 → 确认 → 备份 → 执行 → 读回核验 → 回执）、分区配置、接口与前端 | 待做（第 5 节） |
+
+## 2. `deskrawl-game`：仓库页与容量只读（M11b-1）
+
+### 2.1 类型与字段
+
+| 逻辑部分 | 类型（metadata 名称） | 读取内容 |
+| --- | --- | --- |
+| 仓库 | `Storage`（静态自身单例） | 唯一的 `Int32` 实例字段（当前选中页，0 起）、唯一的“格子类型数组”实例字段（全部格位） |
+| 玩家页数 | `GameManager`（静态单例）→ 三个玩家控制器字段（`PlayerCombatController`、`PlayerTownController`、`PlayerFishingController`）中非空者的 `Player` 字段 → `Player` | `Player` 上紧跟 `HashSet<LifeSkillFeature>` 实例字段之后的最近 `Int32` 实例字段（已解锁的额外仓库页数） |
+| DLC 权益 | 存档系统 `SaveSystem`（已有辅助类型） | `CharacterMode` 字段；类型为 `LocalDlcEntitlement` 的两个实例字段（按 metadata 偏移升序为第一、第二项）及其 `SharedRewardsClaimed` |
+
+- 格子类型取逻辑类型识别结果的 `slot`；仓库的“格子类型数组”字段名为 `格子类型全名 + "[]"`。
+- 运行时核对类名、命名空间、token 与上述字段的偏移，不一致则该部分失败并记入 `issues`。
+
+### 2.2 页布局与解锁
+
+- `PAGE_SIZE = 50`、`MAX_PAGES = 8`（来自 `docs/m11b-spike.md` 的分页方法与常量；格位总数必须能被 50 整除且不超过 8 页，否则仓库部分失败）。
+- `page_count = capacity / PAGE_SIZE`；`page_size` 恒为 50。
+- 第 0 页恒解锁；第 1–3 页：`page <= 已解锁页数`；第 4 页：第一项 DLC 权益；第 5–7 页：第二项 DLC 权益。
+- 在线角色（`CharacterMode = 1`）不读取 DLC 权益，第 4–7 页按未解锁处理并在 `issues` 中说明；存档系统不可用同样按未解锁处理。
+- 无法读取玩家对象或解锁页数时，第 1–3 页按未解锁处理并记入 `issues`。
+- `selected_page` 越界时按 0 输出并记入 `issues`。
+
+### 2.3 对外接口
+
+`GameConnection::storage_state(&mut self) -> Result<StorageState, GameError>`：
+
+```text
+StorageState {
+  capacity: u32, page_size: u32, page_count: u32, selected_page: u32,
+  pages: Vec<StoragePage>, issues: Vec<String>,
+}
+StoragePage { index: u32, unlocked: bool, used: u32, free: u32 }
+```
+
+- `used` 为该页非空格数（物品定义引用非空且数量大于 0），锁定页也如实统计；`free` 在未解锁页为 0，否则为 `page_size - used`。
+- 连接级错误返回 `Err`；各部分读取失败只记 `issues`（仓库部分失败时 `capacity = 0`、`pages` 为空）。
+
+## 3. `deskrawl-core`：搬运计划（M11b-1）
+
+纯计算模块 `transfer`，不接触游戏内存，不假设格子编号含义。
+
+### 3.1 类型
+
+- `SlotCategory`：`material`（物品类型 1）、`consumable`（2）、`equipment`（3、4）、`rune`（5）、`gem`（6）、`commodity`（7）；`from_item_type` 对其它值返回 `None`。
+- `Direction`：`deposit`（背包 → 仓库，按类别分区）、`withdraw`（仓库 → 背包，目标为整个背包）、`reshelve`（仓库 → 仓库，把已选格子搬到各自类别的目标页）。
+- `SlotItem { index, count, max_stack, stackable, key, category }`：`index` 为格子序号；`stackable` 由调用方按游戏口径给出（`max_stack > 1` 且无 uid）；`key` 为堆叠匹配键（同一定义同键，不可堆叠物品唯一）。
+- `PageInfo { index, unlocked }`、`PlanRequest { direction, source, destination_capacity, page_size, destination_slots, pages, zones }`。
+- `PlannedMove { from, to, count, key, category, page, merge }`、`Leftover { from, count, reason: target_page_full }`、`TransferPlan { direction, moves, leftovers, moved_count }`。
+- 错误 `TransferError`：`Invalid`（请求不合法）、`ZoneMissing`、`PageUnknown`、`PageLocked`。
+
+### 3.2 校验
+
+- `page_size > 0`、`destination_capacity > 0` 且能被 `page_size` 整除；`pages.len() * page_size == destination_capacity`；`pages[i].index == i`。
+- 源格子与目标格子的 `index` 在范围内、互不重复、`count > 0`、`max_stack > 0`（`reshelve` 的源格子还要求在目标容器范围内）。
+- `deposit` 与 `reshelve`：源格子出现的每个类别都必须在 `zones` 中配置目标页，目标页存在且已解锁；否则返回对应错误，不生成任何步骤。
+- `withdraw`：`zones` 忽略；目标容器以一页表示（`page_size = destination_capacity`，`pages = [{0, true}]`）。
+
+### 3.3 计划规则
+
+- 目标容器先按 `destination_slots` 建立占用模拟；`reshelve` 时把全部源格子标为占用且不可作为放置目标、不参与合并（避免覆盖尚未搬走的物品，代价是同一计划内不复用搬空后的源格）。
+- 每个源格子按给定顺序处理：
+  - `reshelve` 中源格子已在目标页时跳过（不产生步骤、不计剩余）。
+  - 可堆叠物品：先按目标页内格子序号升序并入同键且未满的已有堆叠（`merge = true`），剩余数量再依次放入目标页的空格（每格最多 `max_stack`，`merge = false`）。
+  - 不可堆叠物品：整个放入目标页的第一个空格（`count = 原数量`）。
+  - 只使用目标页（分区页）；目标页放不下的剩余写入 `leftovers`（`target_page_full`），不借用其它页。
+- 输出 `moves` 顺序即建议执行顺序；`moved_count` 为各步骤数量之和。
+- 计划不使用也不修改锁定标志；调用方按需在构造 `source` 时排除锁定格子（批量搬运）或允许（手动选择）。
+
+## 4. `deskrawl-exec-proto` / `deskrawl-executor`：单件搬运命令（M11b-2，待做）
+
+- 共享内存协议升级为版本 2：新增命令种类 `MoveSlot`，参数区（原保留区）携带方向（`inventory_to_storage` / `storage_to_inventory` / `storage_to_storage`）、源格子下标、目标格子下标、数量（均 32 位，数量为 0 视为 1）。
+- `actions.json` 升级为 `schema = 2`：原 3 个批量条目之外增加 3 个搬运条目——`move_inventory_to_storage`（`Storage.gku`）、`move_storage_to_inventory`（`Storage.gkv`）、`move_storage_to_storage`（`Storage.gkm`）；每个条目记录类、方法签名（3 个 `System.Int32` 参数）、RVA 与代码摘要，由 `deskrawl-game` 的条目生成按结构识别并输出。
+- 组件在主线程调用对应方法前读存档系统“忙”标志；返回成功但宿主读回不一致时宿主中止后续步骤并按既有流程处理。
+- 先实现模拟后端与离线测试，再按 D-016 在单人角色上从单件、单页、单类别开始实机验收，并核对 `docs/m11b-spike.md` 第 4 节的开放问题（`count` 语义、`fts` 合并规则、`gks` 的界面刷新）。
+
+## 5. `deskrawl-app` 与前端（M11b-3，待做）
+
+- 设置文档新增 `storage`（schema 1）：`zones`（`SlotCategory` → 页号）；保存时校验页号存在，运行期按 `StorageState` 校验已解锁；未解锁页的分区在预演与执行前拒绝。
+- `GET /api/v1/storage`：页布局（`StorageState`）与分区配置。
+- `PUT /api/v1/storage/zones`：更新分区配置（校验、日志）。
+- `POST /api/v1/storage/transfer/preview`：按方向与选择生成计划（不写游戏）；`POST /api/v1/storage/transfer/execute`：预演 → 确认 → 完整备份存档目录 → 逐件执行（每次调用前后只读核对）→ 落 `TransferReceipt` 回执（`<数据目录>\receipts\`）与日志。目标页满导致剩余时在回执中如实列出并提示“暂停等待”；执行中任一步读回不一致立即停止。
+- 在线角色遵循 `writes.allow_online`；首次使用只允许单件搬运；搬运前要求存档系统不忙且角色处于城镇。
+- 前端新增“仓库”页：页卡片（解锁、占用/空闲）、分区下拉、背包/仓库选择与预演对比（合并、占位、剩余）、确认与回执列表；模拟后端测试覆盖分区、满页剩余、锁定跳过与读回失败中止。

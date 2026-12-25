@@ -30,6 +30,7 @@ use crate::process::{MemoryWriter, ProcessWriter};
 use crate::runtime::RuntimeTypes;
 use crate::snapshot::lock_target;
 use crate::snapshot::{AssetSource, Snapshot, capture_with_assets};
+use crate::storage::{self, StorageRuntime, StorageState};
 use crate::write::{
     ByteWrite, LockField, LockSlot, SaveState, WriteRuntime, compare_and_write,
     identify_game_manager, identify_save_fields, save_directories, slot_identity, uid_digest,
@@ -92,6 +93,7 @@ struct Auxiliary {
     write: Result<WriteRuntime, String>,
     state: StateRuntime,
     character: CharacterRuntime,
+    storage: StorageRuntime,
 }
 
 /// 辅助类型错误只保留原因部分，其余错误保留完整文本。
@@ -151,11 +153,13 @@ fn locate(
     let manager = identify_game_manager(&model);
     let state = StateTypes::identify(&model);
     let character_types = character::identify(&model);
+    let storage_types = storage::identify(&model, logical.get(LogicalKey::Slot));
     let mut indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
     indices.extend(save.iter().chain(&localization).map(|t| t.index));
     indices.extend(manager.iter().map(|(t, _)| t.index));
     indices.extend(state.indices());
     indices.extend(character_types.indices());
+    indices.extend(storage_types.indices());
     let by_index = type_info_slots_for(model.pe(), &model, &indices)?;
     let addresses = |index: u32| -> Option<Vec<u64>> {
         by_index
@@ -195,6 +199,7 @@ fn locate(
         write: write.map_err(|r| format!("写入所需的游戏结构无法识别：{r}")),
         state: state.into_runtime(addresses),
         character: character_types.into_runtime(addresses),
+        storage: storage_types.into_runtime(addresses),
     };
     Ok((runtime, catalog, aux, layouts))
 }
@@ -489,6 +494,13 @@ impl GameConnection {
         self.refresh()?;
         let save = self.aux.save.as_ref().ok();
         Ok(self.aux.character.read(&self.process, &self.runtime, save))
+    }
+
+    /// 读取仓库页与格位布局（`docs/m11b-spec.md` 第 2 节，只读）。
+    pub fn storage_state(&mut self) -> Result<StorageState, GameError> {
+        self.refresh()?;
+        let save = self.aux.save.as_ref().ok();
+        Ok(self.aux.storage.read(&self.process, &self.runtime, save))
     }
 
     /// 读取快照，并经存档系统附上物品定义的资源名（存档系统不可用时记一条快照级问题）。

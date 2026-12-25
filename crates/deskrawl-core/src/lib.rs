@@ -35,6 +35,7 @@ pub mod power;
 mod preview;
 mod reach;
 mod rules;
+pub mod transfer;
 
 pub use catalog::{EnumCatalog, EnumKind};
 pub use compile::{CompiledCondition, CompiledEntry, CompiledRule, CompiledRuleSet, RuleStatus};
@@ -56,4 +57,8 @@ pub use reach::{max_hits, observed_capacity, rule_capacity, single_affix_masks};
 pub use rules::{
     Action, CAPACITY_RANGE, EquipOwner, Filter, LevelRange, MAX_ID_LEN, MAX_NAME_CHARS, MAX_RULES,
     MAX_STATS, Op, RULES_SCHEMA, Rule, RuleSet, StatCondition,
+};
+pub use transfer::{
+    Direction, Leftover, LeftoverReason, PageInfo, PlanRequest, PlannedMove, SlotCategory,
+    SlotItem, TransferError, TransferPlan, plan_transfer,
 };

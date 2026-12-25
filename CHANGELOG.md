@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M11b（第 1 轮：仓库页只读与搬运计划）**：预研 `docs/m11b-spike.md`、规范 `docs/m11b-spec.md`：
+  - `deskrawl-game`：新增 `storage` 模块与 `GameConnection::storage_state`：读取 `Storage` 选中页与 400 个格位（按 50 格分 8 页）并统计逐页占用；页解锁按第 0 页恒开、第 1–3 页读玩家对象上的解锁页数、第 4 页与第 5–7 页读存档系统两项 `LocalDlcEntitlement` 权益（在线角色或读取失败按未解锁并记 `issues`）；新增只读示例 `storage_live`。预研同时反汇编确认了仓库原生单件/按数量/批量搬运入口（`gkn`/`gkr`/`gks`/`gkt`/`gku`/`gkv`/`gkm`/`gko`/`gkp`/`gkx`）与锁定跳过规则，并用单人存档夹具复核分页占用与 DLC 页解锁。
+  - `deskrawl-core`：新增 `transfer` 模块（`SlotCategory` 按物品类型分类、`SlotItem`、`PageInfo`、`PlanRequest`、`plan_transfer`）：背包→仓库（按类别分区）、仓库→背包、仓库→仓库重分区的格到格搬运计划；同定义堆叠优先合并到目标页已有堆叠再放空格，只使用已解锁的分区页，满页剩余写回 `leftovers` 不借用其它页，重分区不使用已选源格作目标；14 项集成测试。
 - **M11a**：角色已穿戴装备只读与换装参考战力、仆从装备归属与规则复制（`docs/m11a-spec.md`，依据 `docs/m11a-spike.md`）：
   - `deskrawl-game`：`ObscuredInt` / `ObscuredLong` / `ObscuredDouble` 解码与完整性校验；`character` 模块读取 `EquipmentManager` 13 槽（`AllSlots` 与两个 `EquipSlotId` 键字典、uid → 物品注册表实例与词条）、当前 `HeroData` 的 `Class`/`PrimaryStat` 与 `PlayerData` 的 `Level`/生命/法力；新增 `GameConnection::character_equipment` 与只读示例 `character_live`。
   - `deskrawl-core`：规则筛选新增可选 `filter.equip_owner`（`character` / `minion` / 省略不限；按物品部位 `Minion` 判定，编译要求目录含 `Minion`，判定为 `Subject::EquipOwner`）；新增 `power` 模块（按属性常量名权重的换装参考战力 `score_affixes` / `compare_affixes`，百分比按百分点折算，未列出属性计入 `uncounted`，仅为参考、不模拟特殊装备效果）。
