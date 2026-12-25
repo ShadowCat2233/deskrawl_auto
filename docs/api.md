@@ -140,7 +140,8 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | POST | `/api/v1/game/connect`、`/game/disconnect` | M6 | `{pid?}` → 202 |
 | GET | `/api/v1/game/snapshot` | M6 | 背包、仓库、角色快照 |
 | POST | `/api/v1/game/launch`、`/game/close` | M7 | `{confirm:true}` → 202 |
-| GET | `/api/v1/catalog` | M5 | 装备、词条、部位、词条池 |
+| GET | `/api/v1/catalog` | M5 | 装备、词条、部位、词条池；M10a 增加 `rarity_colors`（品质配色）与 `categories`（非装备细分类列表） |
+| GET | `/api/v1/catalog/icon/{asset}` | M10a | 运行时提取的物品图标 PNG（需令牌，严格校验合法资源名并拒绝路径穿越，缺失返回 404） |
 | GET | `/api/v1/rules` | M5 | 规则列表 |
 | POST | `/api/v1/rules/save` | M5 | 规则对象 → `{rule}`；含命中门槛可达性校验 |
 | POST | `/api/v1/rules/delete` | M5 | `{ids, equipment_key}` → `{deleted}`，全部成功或全部不变 |

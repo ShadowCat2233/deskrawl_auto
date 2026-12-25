@@ -103,6 +103,8 @@ fn labeled_fixture_preview_matches_expected_output() {
     let mut stripped = labeled.clone();
     for slot in &mut stripped.slots {
         slot.name = None;
+        slot.asset = None;
+        slot.category = None;
         if let Some(definition) = &mut slot.item.definition {
             definition.item_type.label = None;
             definition.equip_slot.label = None;

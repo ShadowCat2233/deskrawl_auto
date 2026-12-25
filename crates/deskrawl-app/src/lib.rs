@@ -78,3 +78,5 @@ pub const UPDATE_DIR: &str = "update";
 
 /// 物品目录缓存在数据目录 `runtime` 下的文件名。
 pub const ITEM_CATALOG_CACHE: &str = "item-catalog.json";
+/// 物品图标缓存在数据目录 `runtime` 下的子目录名。
+pub const ITEM_ICONS_DIR: &str = "item-icons";

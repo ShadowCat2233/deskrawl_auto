@@ -14,6 +14,104 @@ pub type LocalizedText = BTreeMap<String, String>;
 /// 默认语言之后的回退语言列名。
 pub const ENGLISH: &str = "English";
 
+/// 物品细分类（M10a）：覆盖装备与常见非装备品类，供筛选与硬保护复用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemCategory {
+    /// 装备。
+    Equipment,
+    /// 随机装备 / 盲盒。
+    RandomEquipment,
+    /// 宝石。
+    Gem,
+    /// 符文。
+    Rune,
+    /// 宝箱。
+    Chest,
+    /// 缰绳（解锁随从）。
+    Rein,
+    /// 消耗品 / 药水。
+    Consumable,
+    /// 金条 / 商品。
+    GoldBar,
+    /// 开光石（保留变体，待结构规则唯一识别）。
+    RevealStone,
+    /// 鱼类。
+    Fish,
+    /// 合成 / 入场材料。
+    Material,
+    /// 其他。
+    Other,
+}
+
+impl ItemCategory {
+    /// 全部品类（按界面筛选推荐顺序）。
+    pub const ALL: [ItemCategory; 12] = [
+        ItemCategory::Equipment,
+        ItemCategory::RandomEquipment,
+        ItemCategory::Gem,
+        ItemCategory::Rune,
+        ItemCategory::Chest,
+        ItemCategory::Rein,
+        ItemCategory::Consumable,
+        ItemCategory::GoldBar,
+        ItemCategory::RevealStone,
+        ItemCategory::Fish,
+        ItemCategory::Material,
+        ItemCategory::Other,
+    ];
+
+    /// 序列化与接口使用的标识名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemCategory::Equipment => "equipment",
+            ItemCategory::RandomEquipment => "random_equipment",
+            ItemCategory::Gem => "gem",
+            ItemCategory::Rune => "rune",
+            ItemCategory::Chest => "chest",
+            ItemCategory::Rein => "rein",
+            ItemCategory::Consumable => "consumable",
+            ItemCategory::GoldBar => "gold_bar",
+            ItemCategory::RevealStone => "reveal_stone",
+            ItemCategory::Fish => "fish",
+            ItemCategory::Material => "material",
+            ItemCategory::Other => "other",
+        }
+    }
+
+    /// 简体中文显示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            ItemCategory::Equipment => "装备",
+            ItemCategory::RandomEquipment => "随机装备",
+            ItemCategory::Gem => "宝石",
+            ItemCategory::Rune => "符文",
+            ItemCategory::Chest => "宝箱",
+            ItemCategory::Rein => "缰绳",
+            ItemCategory::Consumable => "消耗品/药水",
+            ItemCategory::GoldBar => "金条",
+            ItemCategory::RevealStone => "开光石",
+            ItemCategory::Fish => "鱼类",
+            ItemCategory::Material => "材料",
+            ItemCategory::Other => "其他",
+        }
+    }
+
+    /// 仅凭 `ItemType` 枚举常量名做基础回退分类。
+    pub fn from_item_type_name(name: &str) -> Self {
+        match name {
+            "Equipment" => ItemCategory::Equipment,
+            "RandomEquipment" => ItemCategory::RandomEquipment,
+            "Gem" => ItemCategory::Gem,
+            "Rune" => ItemCategory::Rune,
+            "Consumable" => ItemCategory::Consumable,
+            "Commodity" => ItemCategory::GoldBar,
+            "Material" => ItemCategory::Material,
+            _ => ItemCategory::Other,
+        }
+    }
+}
+
 /// 物品目录。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemCatalog {
@@ -33,6 +131,12 @@ pub struct ItemCatalog {
     /// 界面文本：固定本地化键到各语言文本（托管模式提示的游戏按钮名称）；表中没有的键不出现。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ui_texts: BTreeMap<String, LocalizedText>,
+    /// 运行时从游戏配置读取的品质配色（常量名或 `BlackMist` → `#rrggbb`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rarity_colors: BTreeMap<String, String>,
+    /// 资源名到细分类（M10a）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_categories: BTreeMap<String, ItemCategory>,
     /// 构建来源指纹。
     pub source: CatalogSource,
 }
@@ -124,6 +228,16 @@ impl ItemCatalog {
         } else {
             defs.normal
         }
+    }
+
+    /// 品质配色（`#rrggbb`）；未从游戏读取到时为 `None`。
+    pub fn rarity_color(&self, constant: &str) -> Option<&str> {
+        self.rarity_colors.get(constant).map(String::as_str)
+    }
+
+    /// 物品细分类；目录未记录时为 `None`。
+    pub fn item_category(&self, asset: &str) -> Option<ItemCategory> {
+        self.item_categories.get(asset).copied()
     }
 }
 
@@ -311,6 +425,33 @@ mod tests {
             }],
         };
         let json = serde_json::to_string(&c).unwrap_or_default();
+        assert_eq!(serde_json::from_str::<ItemCatalog>(&json).ok(), Some(c));
+    }
+
+    #[test]
+    fn rarity_colors_and_categories_round_trip() {
+        let mut c = catalog(&["English"]);
+        assert!(!serde_json::to_string(&c).unwrap().contains("rarity_colors"));
+        assert!(
+            !serde_json::to_string(&c)
+                .unwrap()
+                .contains("item_categories")
+        );
+        c.rarity_colors
+            .insert("RarityRare".to_owned(), "#112233".to_owned());
+        c.item_categories
+            .insert("FakeGem".to_owned(), ItemCategory::Gem);
+        assert_eq!(c.rarity_color("RarityRare"), Some("#112233"));
+        assert_eq!(c.item_category("FakeGem"), Some(ItemCategory::Gem));
+        assert_eq!(
+            ItemCategory::from_item_type_name("Rune"),
+            ItemCategory::Rune
+        );
+        assert_eq!(
+            ItemCategory::from_item_type_name("UnknownType"),
+            ItemCategory::Other
+        );
+        let json = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<ItemCatalog>(&json).ok(), Some(c));
     }
 }

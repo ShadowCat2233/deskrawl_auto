@@ -40,7 +40,7 @@ pub use compile::{CompiledCondition, CompiledEntry, CompiledRule, CompiledRuleSe
 pub use error::RuleError;
 pub use eval::{Check, Evaluation, Outcome, Subject, Tri, Verdict, VerdictKind, combine, evaluate};
 pub use item_catalog::{
-    CatalogSource, ENGLISH, FileStamp, ItemCatalog, LocalizedText, SteamItemDefs,
+    CatalogSource, ENGLISH, FileStamp, ItemCatalog, ItemCategory, LocalizedText, SteamItemDefs,
     is_simplified_chinese,
 };
 pub use model::{

@@ -305,6 +305,14 @@
 - 快照中的物品按装备实例的 `IsBlackMist` 选择编号：黑雾物品只取黑雾版本的编号，其余只取普通版本，不在两者之间回退。
 - 本机版本上，文件路线与内存路线（按 M3a 偏移直接读取存档系统字典中的每个物品定义对象）逐项一致，没有无法定位的定义。
 
+## M10a：物品图标、非装备细分类与品质颜色
+
+预研记录见 `docs/m10a-spike.md`。本节不记录任何真实颜色值、图标字节、文本或偏移数值。
+
+- **物品图标**：`ItemData`（及其子类 `GemData`、`RandomEquipment`、`RuneData`）的公开字段 `Icon`（`UnityEngine.Sprite`）经 `Sprite`（类 ID 213）的 `m_RD.texture` 指向 `Texture2D`（类 ID 28）。Unity 6000.3 中像素数据多通过 `m_StreamData` 存放在同目录 `.resS` 文件中，解析器只允许按文件名读取 `.resS`。当前支持 `TextureFormat` 4（RGBA32）、10（DXT1/BC1）与 12（DXT5/BC3），未支持格式跳过并回退为前端占位徽标。
+- **品质颜色**：在 `UnityEngine.ScriptableObject` 派生类型中按结构查找同时包含 `ItemRarity` 对应的 6 个 `UnityEngine.Color` 字段（可选含 `BlackMistColor`）的配置类型，通过扩展后的 `script_layout`（`UnityEngine.Color` 视作 16 字节定长结构）读取 RGBA 浮点值，校验有限且在 `[0.0, 1.0]` 后写入 `ItemCatalog.rarity_colors`。
+- **非装备细分类**：结合物品定义的 `Type`（`ItemType`）、`Effect`（`ItemEffect`）、`BuffCategory` 与配置引用（如 `FishCatchEntry.Fish`）推导 `deskrawl_core::ItemCategory`，写入 `ItemCatalog.item_categories`；非装备固有品质保留 `ItemData.Rarity`，不缺省归为普通。
+
 ## 参考资料
 
 只参考了公开的格式说明，所有代码均为独立编写：

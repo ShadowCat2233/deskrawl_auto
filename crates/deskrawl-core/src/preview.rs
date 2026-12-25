@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::catalog::{EnumCatalog, EnumKind};
 use crate::compile::{CompiledRuleSet, RuleStatus};
 use crate::eval::{Check, Outcome, Verdict, VerdictKind, combine, evaluate};
-use crate::item_catalog::{ENGLISH, ItemCatalog};
+use crate::item_catalog::{ENGLISH, ItemCatalog, ItemCategory};
 use crate::model::{ContainerKind, InstanceState, Slot, Snapshot};
 use crate::rules::Action;
 
@@ -46,6 +46,12 @@ pub struct SlotPreview {
     /// 物品显示名（仅由 [`label_preview`] 附加）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// 物品资源名（仅由 [`label_preview`] 附加，供前端拉取运行时图标）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    /// 物品细分类（仅由 [`label_preview`] 附加）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<ItemCategory>,
     /// 物品数据（附枚举常量名）。
     pub item: ItemView,
     /// 每条参与判定的规则的结果与解释，按文档顺序。
@@ -340,6 +346,8 @@ pub fn preview(snapshot: &Snapshot, compiled: &CompiledRuleSet, catalog: &EnumCa
             action,
             planned,
             name: None,
+            asset: None,
+            category: None,
             item: item_view(slot, catalog),
             explanations,
         });
@@ -387,6 +395,24 @@ pub fn label_preview(
 ) -> Preview {
     let language = language.or(catalog.default_language()).unwrap_or(ENGLISH);
     for slot in &mut preview.slots {
+        slot.asset = slot
+            .item
+            .definition
+            .as_ref()
+            .and_then(|d| d.asset.clone())
+            .filter(|a| !a.is_empty());
+        slot.category = slot.item.definition.as_ref().map(|d| {
+            d.asset
+                .as_deref()
+                .and_then(|a| catalog.item_category(a))
+                .or_else(|| {
+                    d.item_type
+                        .name
+                        .as_deref()
+                        .map(ItemCategory::from_item_type_name)
+                })
+                .unwrap_or(ItemCategory::Other)
+        });
         slot.name = slot.item.definition.as_ref().and_then(|d| {
             let asset = d.asset.as_deref();
             asset

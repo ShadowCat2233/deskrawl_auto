@@ -338,6 +338,7 @@ fn inputs() -> CatalogInputs {
             black_mist: Some("Socket".to_owned()),
             retired: None,
         },
+        ..CatalogInputs::default()
     }
 }
 
@@ -561,6 +562,60 @@ fn builds_catalog_from_synthetic_install() {
     let build = build_from_files(&dir.0.join(DATA_DIR), &broken, None).unwrap();
     assert_eq!(build.stats.unresolved_links, 4);
     assert!(build.catalog.definitions["Rein_Fox"].is_empty());
+}
+
+#[test]
+fn classifies_non_equipment_and_converts_colors() {
+    assert_eq!(
+        classify_item(Some("Equipment"), Some("None"), false),
+        ItemCategory::Equipment
+    );
+    assert_eq!(
+        classify_item(Some("RandomEquipment"), Some("None"), false),
+        ItemCategory::RandomEquipment
+    );
+    assert_eq!(
+        classify_item(Some("Gem"), Some("None"), false),
+        ItemCategory::Gem
+    );
+    assert_eq!(
+        classify_item(Some("Rune"), Some("None"), false),
+        ItemCategory::Rune
+    );
+    assert_eq!(
+        classify_item(Some("Consumable"), Some("OpenChest"), false),
+        ItemCategory::Chest
+    );
+    assert_eq!(
+        classify_item(Some("Consumable"), Some("UnlockSlave"), false),
+        ItemCategory::Rein
+    );
+    assert_eq!(
+        classify_item(Some("Consumable"), Some("TempBuff"), false),
+        ItemCategory::Consumable
+    );
+    assert_eq!(
+        classify_item(Some("Commodity"), Some("None"), false),
+        ItemCategory::GoldBar
+    );
+    assert_eq!(
+        classify_item(Some("Material"), Some("None"), true),
+        ItemCategory::Fish
+    );
+    assert_eq!(
+        classify_item(Some("Material"), Some("None"), false),
+        ItemCategory::Material
+    );
+    assert_eq!(
+        classify_item(Some("OtherX"), None, false),
+        ItemCategory::Other
+    );
+    assert_eq!(
+        color_to_hex([1.0, 0.5, 0.0, 1.0]).as_deref(),
+        Some("#ff8000")
+    );
+    assert_eq!(color_to_hex([1.2, 0.0, 0.0, 1.0]), None);
+    assert_eq!(color_to_hex([f32::NAN, 0.0, 0.0, 1.0]), None);
 }
 
 #[test]

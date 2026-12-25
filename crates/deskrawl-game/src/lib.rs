@@ -24,6 +24,7 @@ mod convert;
 mod error;
 pub mod executor_entries;
 mod game_state;
+pub mod icons;
 pub mod identify;
 pub mod il2cpp;
 pub mod install;

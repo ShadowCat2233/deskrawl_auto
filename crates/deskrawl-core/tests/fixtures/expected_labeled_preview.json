@@ -10,6 +10,8 @@
       "action": "lock",
       "planned": true,
       "name": "夹具之刃",
+      "asset": "FixtureBlade",
+      "category": "other",
       "item": {
         "count": 1,
         "uid": "i0",
@@ -168,6 +170,8 @@
       "action": "lock",
       "planned": false,
       "name": "Fixture Axe",
+      "asset": "FixtureAxe",
+      "category": "other",
       "item": {
         "count": 1,
         "uid": "i1",
@@ -325,6 +329,8 @@
       "action": "mark",
       "planned": false,
       "name": "FixtureGem",
+      "asset": "FixtureGem",
+      "category": "other",
       "item": {
         "count": 5,
         "uid": null,
@@ -420,6 +426,8 @@
       "action": null,
       "planned": false,
       "name": "夹具斗篷",
+      "asset": "FixtureCloak",
+      "category": "other",
       "item": {
         "count": 1,
         "uid": "i5",
@@ -512,6 +520,8 @@
       "action": null,
       "planned": false,
       "name": "夹具之刃",
+      "asset": "FixtureBlade",
+      "category": "other",
       "item": {
         "count": 1,
         "uid": "s0",
@@ -669,6 +679,7 @@
       "action": "move_to_storage",
       "planned": false,
       "name": "TypeArmor",
+      "category": "other",
       "item": {
         "count": 1,
         "uid": "s3",
@@ -868,6 +879,8 @@
       "action": null,
       "planned": false,
       "name": "夹具斗篷",
+      "asset": "FixtureCloak",
+      "category": "other",
       "item": {
         "count": 1,
         "uid": "s7",

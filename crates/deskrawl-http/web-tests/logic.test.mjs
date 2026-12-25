@@ -43,6 +43,11 @@ import {
   plannedCount,
   receiptItemText,
   receiptTitle,
+  buildRarityThemeCss,
+  categoryText,
+  iconFallbackText,
+  isValidIconAsset,
+  slotCategory,
   writeItem,
   captureText,
   repositoryValid,
@@ -453,5 +458,43 @@ describe("更新与老板键", () => {
     assert.match(errorSummary(info), /请先检查更新/);
     assert.equal(errorFromResponse(409, {}).code, "http_409");
     assert.equal(errorFromResponse(409, { error: { code: "no_update" } }).message, "没有可安装的更新。");
+  });
+});
+
+describe("M10a 非装备品类、图标与运行时配色", () => {
+  it("按细分类筛选并回退物品类型", () => {
+    const slots = [
+      { category: "rune", outcome: "match", item: { definition: { item_type: { name: "Rune" } } } },
+      { outcome: "no_match", item: { definition: { item_type: { name: "Gem" } } } },
+      { category: "chest", outcome: "no_match", item: { definition: { item_type: { name: "Consumable" } } } },
+    ];
+    assert.equal(slotCategory(slots[0]), "rune");
+    assert.equal(slotCategory(slots[1]), "gem");
+    assert.equal(slotCategory(slots[2]), "chest");
+    assert.equal(categoryText("rein"), "缰绳");
+    assert.equal(filterActive({ outcome: "all", rarity: "", category: "chest", text: "" }), true);
+    assert.deepEqual(
+      filterSlots(slots, { outcome: "all", rarity: "", category: "chest", text: "" }),
+      [slots[2]],
+    );
+  });
+
+  it("图标资源名校验与占位首字", () => {
+    assert.equal(isValidIconAsset("FakeBlade_01"), true);
+    assert.equal(isValidIconAsset("../secret"), false);
+    assert.equal(isValidIconAsset(".hidden"), false);
+    assert.equal(isValidIconAsset("a/b"), false);
+    assert.equal(iconFallbackText({ name: "虚构符文" }), "虚");
+  });
+
+  it("运行时品质配色严格校验 #rrggbb", () => {
+    const css = buildRarityThemeCss({
+      enums: { rarity: [{ name: "Common", value: 0 }, { name: "Rare", value: 2 }] },
+      rarity_colors: { Common: "#AABBCC", Rare: "javascript:bad", BlackMist: "#112233" },
+    });
+    assert.match(css, /--tier-0: #aabbcc;/);
+    assert.doesNotMatch(css, /javascript/);
+    assert.match(css, /--black-mist: #112233;/);
+    assert.equal(buildRarityThemeCss({ enums: { rarity: [] }, rarity_colors: {} }), "");
   });
 });

@@ -48,6 +48,7 @@ sha2 = "0.11"
 subtle = "2"
 # 窗口外壳：tao 只保留默认的 rwh_06（wry 需要）。wry 不启用默认特性（拖放、自定义协议等均不需要），
 # 只启用 os-webview 以使用 `webview_version()` 检测 WebView2 运行时；该特性在 Windows 上不引入额外依赖。
+png = { version = "0.18", default-features = false }
 tao = "0.34"
 thiserror = "2"
 tokio = { version = "1", default-features = false }

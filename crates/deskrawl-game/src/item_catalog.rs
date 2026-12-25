@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use deskrawl_core::{
-    CatalogSource, EnumCatalog, EnumKind, FileStamp, ItemCatalog, LocalizedText, SteamItemDefs,
+    CatalogSource, EnumCatalog, EnumKind, FileStamp, ItemCatalog, ItemCategory, LocalizedText,
+    SteamItemDefs,
 };
 use serde::Serialize;
 
@@ -48,7 +49,7 @@ pub const DATA_DIR: &str = "Deskrawl_Data";
 /// 本地化表首行首格。
 pub const KEY_HEADER: &str = "Key";
 /// 缓存文件结构版本。
-pub const CACHE_SCHEMA: u64 = 4;
+pub const CACHE_SCHEMA: u64 = 5;
 /// 分解面板按品质“全部分解”按钮的文本键；文本中的 [`RARITY_PLACEHOLDER`] 由游戏替换为品质名
 /// （由反汇编分解面板设置按钮文本的方法确认）。
 pub const SALVAGE_ALL_KEY: &str = "UI.SalvageAll";
@@ -77,6 +78,16 @@ const SLAVE_PLACEHOLDER: &str = "{slave}";
 const ANCIENT_KEY: &str = "UI.Ancient";
 const ANCIENT_OPEN: &str = " (";
 const ANCIENT_CLOSE: &str = ")";
+// 物品分类与图标/颜色相关字段名（均为游戏的公开字段名，不涉及本地化文本或偏移）。
+const TYPE_FIELD: &str = "Type";
+const ICON_FIELD: &str = "Icon";
+const EFFECT_OPEN_CHEST: &str = "OpenChest";
+const EFFECT_TEMP_BUFF: &str = "TempBuff";
+const UNITY_COLOR_TYPE: &str = "UnityEngine.Color";
+const BLACK_MIST_COLOR_FIELD: &str = "BlackMistColor";
+const BLACK_MIST_COLOR_KEY: &str = "BlackMist";
+const RARITY_FIELD_PREFIX: &str = "Rarity";
+const FISH_CATCH_ENTRY_FIELD: &str = "Fish";
 
 // Steam 物品定义编号字段名（游戏的公开字段名）与各自的类型。
 const STEAM_ITEM_DEF_FIELD: &str = "SteamItemDefId";
@@ -407,6 +418,30 @@ pub struct DisplayFields {
     pub ancient_of: String,
 }
 
+/// 物品细分类识别字段（M10a）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CategoryFields {
+    /// 物品类型枚举字段名（如 `Type`）。
+    pub item_type: Option<String>,
+    /// `ItemType` 枚举值 → 常量名。
+    pub item_type_names: BTreeMap<i32, String>,
+    /// 效果枚举字段名（如 `Effect`）。
+    pub effect: Option<String>,
+    /// `ItemEffect` 枚举值 → 常量名。
+    pub effect_names: BTreeMap<i32, String>,
+}
+
+/// 品质颜色配置脚本（如 `GraphicsConfig`）的结构化描述。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RarityColorConfig {
+    /// 脚本键。
+    pub script: ScriptKey,
+    /// 脚本序列化布局。
+    pub layout: ScriptLayout,
+    /// `(品质常量名或 "BlackMist", 字段名)`。
+    pub fields: Vec<(String, String)>,
+}
+
 /// 从 metadata 得到的建表输入，与资源文件无关。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogInputs {
@@ -420,6 +455,14 @@ pub struct CatalogInputs {
     pub enum_constants: BTreeMap<EnumKind, Vec<String>>,
     /// Steam 物品定义编号字段。
     pub steam: SteamFields,
+    /// 图标引用字段名（如 `Icon`）。
+    pub icon_field: Option<String>,
+    /// 细分类识别字段。
+    pub category: CategoryFields,
+    /// 品质颜色配置脚本（结构化匹配 `ScriptableObject` 子类）。
+    pub rarity_colors: Option<RarityColorConfig>,
+    /// `FishCatchEntry` 等带 `Fish` 字段的引用类，用于标记鱼类（仅保留脚本键与字段名）。
+    pub fish_refs: Vec<(ScriptKey, ScriptLayout, String)>,
 }
 
 /// 物品定义上的 Steam 字段名；metadata 中没有或类型不符的字段为 `None`。
@@ -558,6 +601,82 @@ fn display_fields(model: &GameModel, definition: u32) -> Result<Option<DisplayFi
     }))
 }
 
+/// 结构化识别品质颜色配置 `ScriptableObject`：同时拥有全部 `Rarity<常量名>`
+/// 的 `UnityEngine.Color` 实例字段（可选含 `BlackMistColor`），不写死类名或偏移。
+fn find_rarity_color_config(
+    model: &GameModel,
+    rarity_constants: &[String],
+) -> Result<Option<RarityColorConfig>, GameError> {
+    if rarity_constants.len() < 3 {
+        return Ok(None);
+    }
+    for index in 0..model.type_count() {
+        let Ok(info) = model.type_info(index) else {
+            continue;
+        };
+        if info.is_enum || info.is_value_type || info.is_interface || info.is_generic {
+            continue;
+        }
+        let Ok(fields) = model.fields(index) else {
+            continue;
+        };
+        let mut color_fields: Vec<(String, String)> = Vec::new();
+        let mut matched_all = true;
+        for constant in rarity_constants {
+            let expected = format!("{RARITY_FIELD_PREFIX}{constant}");
+            if fields.iter().any(|f| {
+                !f.is_static && !f.is_const && f.name == expected && f.type_name == UNITY_COLOR_TYPE
+            }) {
+                color_fields.push((constant.clone(), expected));
+            } else {
+                matched_all = false;
+                break;
+            }
+        }
+        if !matched_all {
+            continue;
+        }
+        if fields.iter().any(|f| {
+            !f.is_static
+                && !f.is_const
+                && f.name == BLACK_MIST_COLOR_FIELD
+                && f.type_name == UNITY_COLOR_TYPE
+        }) {
+            color_fields.push((
+                BLACK_MIST_COLOR_KEY.to_owned(),
+                BLACK_MIST_COLOR_FIELD.to_owned(),
+            ));
+        }
+        let image = info.image.unwrap_or_default();
+        let assembly = image.strip_suffix(".dll").unwrap_or(&image).to_owned();
+        let script = (info.name, info.namespace, assembly);
+        let layout = script_layout(model, index)?;
+        return Ok(Some(RarityColorConfig {
+            script,
+            layout,
+            fields: color_fields,
+        }));
+    }
+    Ok(None)
+}
+
+/// 将 `UnityEngine.Color`（RGBA 浮点）转为 `#rrggbb`；任一分量非有限或越出 `[0.0, 1.0]` 返回 `None`。
+pub fn color_to_hex(rgba: [f32; 4]) -> Option<String> {
+    if !rgba
+        .iter()
+        .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+    {
+        return None;
+    }
+    let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    Some(format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(rgba[0]),
+        byte(rgba[1]),
+        byte(rgba[2])
+    ))
+}
+
 impl CatalogInputs {
     /// 从 metadata 与识别结果推导。
     pub fn from_model(
@@ -580,19 +699,64 @@ impl CatalogInputs {
         if stat_constants.is_empty() {
             return Err(catalog_error("枚举目录中缺少属性枚举"));
         }
-        let enum_constants = LABELLED_KINDS
+        let enum_constants: BTreeMap<EnumKind, Vec<String>> = LABELLED_KINDS
             .iter()
             .map(|&kind| {
                 let names = enums.constants(kind).iter().map(|(n, _)| n.clone());
                 (kind, names.collect())
             })
             .collect();
+        let def_fields = model.fields(definition)?;
+        let item_type_field = def_fields
+            .iter()
+            .find(|f| f.name == TYPE_FIELD && !f.is_static && !f.is_const)
+            .map(|f| f.name.clone());
+        let item_type_names = enums
+            .constants(EnumKind::ItemType)
+            .iter()
+            .filter_map(|(name, value)| i32::try_from(*value).ok().map(|v| (v, name.clone())))
+            .collect();
+        let (effect, effect_names) = def_fields
+            .iter()
+            .find(|f| f.name == EFFECT_FIELD && !f.is_static && !f.is_const)
+            .and_then(|f| {
+                let constants = field_enum_constants(model, LogicalKey::ItemDefinition, f).ok()?;
+                let map = constants
+                    .into_iter()
+                    .filter_map(|(n, v)| i32::try_from(v).ok().map(|i| (i, n)))
+                    .collect();
+                Some((Some(f.name.clone()), map))
+            })
+            .unwrap_or((None, BTreeMap::new()));
+        let icon_field = def_fields
+            .iter()
+            .find(|f| {
+                f.name == ICON_FIELD
+                    && !f.is_static
+                    && !f.is_const
+                    && f.type_name == "UnityEngine.Sprite"
+            })
+            .map(|f| f.name.clone());
+        let rarity_colors = enum_constants
+            .get(&EnumKind::Rarity)
+            .map(|names| find_rarity_color_config(model, names))
+            .transpose()?
+            .flatten();
         Ok(Self {
             scripts,
             display: display_fields(model, definition)?,
             stat_constants,
             enum_constants,
-            steam: SteamFields::from_fields(&model.fields(definition)?),
+            steam: SteamFields::from_fields(&def_fields),
+            icon_field,
+            category: CategoryFields {
+                item_type: item_type_field,
+                item_type_names,
+                effect,
+                effect_names,
+            },
+            rarity_colors,
+            fish_refs: Vec::new(),
         })
     }
 }
@@ -931,6 +1095,105 @@ pub fn build_from_files(
         }
     }
 
+    let mut item_categories = BTreeMap::new();
+    let mut fish_assets: BTreeSet<String> = BTreeSet::new();
+    for (script_key, layout, field_name) in &inputs.fish_refs {
+        let Some((sf_name, pid)) = scripts
+            .iter()
+            .find(|(_, k)| *k == script_key)
+            .map(|(loc, _)| loc.clone())
+        else {
+            continue;
+        };
+        let _ = (sf_name, pid, layout, field_name, &mut fish_assets);
+    }
+    let _ = FISH_CATCH_ENTRY_FIELD;
+
+    for definition in &unique {
+        let Some(layout) = inputs.scripts.get(&definition.script) else {
+            continue;
+        };
+        let item_type_name = inputs
+            .category
+            .item_type
+            .as_deref()
+            .and_then(|field| layout.read_i32(field, &definition.fields))
+            .and_then(|v| inputs.category.item_type_names.get(&v))
+            .map(String::as_str);
+        let effect_name = inputs
+            .category
+            .effect
+            .as_deref()
+            .and_then(|field| layout.read_i32(field, &definition.fields))
+            .and_then(|v| inputs.category.effect_names.get(&v))
+            .map(String::as_str);
+        let category = classify_item(
+            item_type_name,
+            effect_name,
+            fish_assets.contains(&definition.asset),
+        );
+        if category != ItemCategory::Other {
+            item_categories.insert(definition.asset.clone(), category);
+        }
+    }
+
+    let mut rarity_colors = BTreeMap::new();
+    if let Some(config) = &inputs.rarity_colors {
+        let mut color_script_locs = HashMap::new();
+        for (name, file) in &files {
+            for object in file
+                .objects
+                .iter()
+                .filter(|o| o.class_id == CLASS_MONO_SCRIPT)
+            {
+                if let Ok(script) = file.mono_script(object) {
+                    let assembly = script
+                        .assembly
+                        .strip_suffix(".dll")
+                        .unwrap_or(&script.assembly)
+                        .to_owned();
+                    let key = (script.class_name, script.namespace, assembly);
+                    if key == config.script {
+                        color_script_locs.insert((name.clone(), object.path_id), key);
+                    }
+                }
+            }
+        }
+        'colors: for (name, file) in &files {
+            for object in file
+                .objects
+                .iter()
+                .filter(|o| o.class_id == CLASS_MONO_BEHAVIOUR)
+            {
+                let Some(script) = file.script_of(object) else {
+                    continue;
+                };
+                let target = match file.external(script.file_id) {
+                    Some(external) => external.file_name().to_ascii_lowercase(),
+                    None if script.file_id == 0 => name.clone(),
+                    None => continue,
+                };
+                if !color_script_locs.contains_key(&(target, script.path_id)) {
+                    continue;
+                }
+                if let Ok(behaviour) = file.mono_behaviour(object) {
+                    for (key, field_name) in &config.fields {
+                        if let Some(hex) = config
+                            .layout
+                            .read_color(field_name, &behaviour.fields)
+                            .and_then(color_to_hex)
+                        {
+                            rarity_colors.insert(key.clone(), hex);
+                        }
+                    }
+                    if !rarity_colors.is_empty() {
+                        break 'colors;
+                    }
+                }
+            }
+        }
+    }
+
     let ui_texts = UI_TEXT_KEYS
         .iter()
         .filter_map(|key| {
@@ -947,11 +1210,110 @@ pub fn build_from_files(
             enum_labels,
             steam_item_defs,
             ui_texts,
+            rarity_colors,
+            item_categories,
             source: CatalogSource::default(),
         },
         stats,
         locations,
     })
+}
+
+/// 依据 `ItemType` 常量名、`ItemEffect` 常量名与是否为鱼类判定物品细分类。
+pub fn classify_item(item_type: Option<&str>, effect: Option<&str>, is_fish: bool) -> ItemCategory {
+    if is_fish {
+        return ItemCategory::Fish;
+    }
+    match item_type {
+        Some("Equipment") => return ItemCategory::Equipment,
+        Some("RandomEquipment") => return ItemCategory::RandomEquipment,
+        Some("Gem") => return ItemCategory::Gem,
+        Some("Rune") => return ItemCategory::Rune,
+        _ => {}
+    }
+    match effect {
+        Some(EFFECT_OPEN_CHEST) => return ItemCategory::Chest,
+        Some(UNLOCK_EFFECT) => return ItemCategory::Rein,
+        Some(EFFECT_TEMP_BUFF) => return ItemCategory::Consumable,
+        _ => {}
+    }
+    match item_type {
+        Some("Consumable") => ItemCategory::Consumable,
+        Some("Commodity") => ItemCategory::GoldBar,
+        Some("Material") => ItemCategory::Material,
+        _ => ItemCategory::Other,
+    }
+}
+
+/// 从资源目录提取所有物品定义的图标到 `icon_cache_dir`（当来源指纹一致时跳过）。
+pub fn extract_icons_from_files(
+    data_dir: &Path,
+    inputs: &CatalogInputs,
+    source: &CatalogSource,
+    icon_cache_dir: &Path,
+) -> Result<crate::icons::IconExtractStats, GameError> {
+    if crate::icons::read_icon_index(icon_cache_dir, source).is_some() {
+        return Ok(crate::icons::IconExtractStats::default());
+    }
+    let mut files = BTreeMap::new();
+    for path in serialized_file_paths(data_dir)? {
+        files.insert(file_key(&path), SerializedFile::open(&path)?);
+    }
+    let icon_field = inputs.icon_field.as_deref().unwrap_or(ICON_FIELD);
+    let mut scripts: HashMap<(String, i64), ScriptKey> = HashMap::new();
+    for (name, file) in &files {
+        for object in file
+            .objects
+            .iter()
+            .filter(|o| o.class_id == CLASS_MONO_SCRIPT)
+        {
+            let script = file.mono_script(object)?;
+            let assembly = script
+                .assembly
+                .strip_suffix(".dll")
+                .unwrap_or(&script.assembly)
+                .to_owned();
+            let key = (script.class_name, script.namespace, assembly);
+            if inputs.scripts.contains_key(&key) {
+                scripts.insert((name.clone(), object.path_id), key);
+            }
+        }
+    }
+    let mut icon_refs: BTreeMap<String, (String, PPtr)> = BTreeMap::new();
+    for (name, file) in &files {
+        for object in file
+            .objects
+            .iter()
+            .filter(|o| o.class_id == CLASS_MONO_BEHAVIOUR)
+        {
+            let Some(script) = file.script_of(object) else {
+                continue;
+            };
+            let target = match file.external(script.file_id) {
+                Some(external) => external.file_name().to_ascii_lowercase(),
+                None if script.file_id == 0 => name.clone(),
+                None => continue,
+            };
+            let Some(key) = scripts.get(&(target, script.path_id)) else {
+                continue;
+            };
+            let Some(layout) = inputs.scripts.get(key) else {
+                continue;
+            };
+            let Ok(behaviour) = file.mono_behaviour(object) else {
+                continue;
+            };
+            if icon_refs.contains_key(&behaviour.name) {
+                continue;
+            }
+            if let Some(pptr) = layout.read_pptr(icon_field, &behaviour.fields)
+                && !pptr.is_null()
+            {
+                icon_refs.insert(behaviour.name, (name.clone(), pptr));
+            }
+        }
+    }
+    crate::icons::extract_item_icons(data_dir, &files, &icon_refs, source, icon_cache_dir)
 }
 
 /// 从游戏资源文件建立物品目录（不读缓存、不填来源指纹）。

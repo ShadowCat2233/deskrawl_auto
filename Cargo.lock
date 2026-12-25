@@ -667,6 +667,7 @@ dependencies = [
  "deskrawl-core",
  "deskrawl-exec-proto",
  "iced-x86",
+ "png",
  "serde",
  "serde_json",
  "sha2 0.11.3",

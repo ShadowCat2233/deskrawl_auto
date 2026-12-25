@@ -88,6 +88,51 @@ export async function download(path) {
   return response.blob();
 }
 
+const ICON_CACHE_LIMIT = 1024;
+const iconCache = new Map();
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+// 携带令牌拉取运行时图标并转为 data: URL（适配 img-src 'self' data: CSP）。
+// 不存在或失败时缓存 null 避免重复请求。
+export async function fetchIconDataUrl(asset) {
+  if (!asset) {
+    return null;
+  }
+  if (iconCache.has(asset)) {
+    return iconCache.get(asset);
+  }
+  if (iconCache.size >= ICON_CACHE_LIMIT) {
+    const oldest = iconCache.keys().next().value;
+    iconCache.delete(oldest);
+  }
+  try {
+    const response = await request("GET", `/catalog/icon/${encodeURIComponent(asset)}`);
+    if (!response.ok) {
+      iconCache.set(asset, null);
+      return null;
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const url = `data:image/png;base64,${bytesToBase64(bytes)}`;
+    iconCache.set(asset, url);
+    return url;
+  } catch (err) {
+    iconCache.set(asset, null);
+    return null;
+  }
+}
+
+export function clearIconCache() {
+  iconCache.clear();
+}
+
 // 订阅 /api/v1/events。EventSource 不能附加令牌请求头，因此用 fetch 读取事件流；
 // 断开后按指数退避重连（最长 30 秒）。返回停止函数。
 export function subscribe(onEvent, onStatus) {

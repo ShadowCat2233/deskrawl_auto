@@ -19,6 +19,8 @@ use crate::error::{GameError, io_error};
 
 /// 经验证的 SerializedFile 格式版本。
 pub const SUPPORTED_VERSION: u32 = 22;
+/// `Texture2D` 的类 ID。
+pub const CLASS_TEXTURE_2D: i32 = 28;
 /// `TextAsset` 的类 ID。
 pub const CLASS_TEXT_ASSET: i32 = 49;
 /// `MonoBehaviour` 的类 ID。
@@ -27,6 +29,8 @@ pub const CLASS_MONO_BEHAVIOUR: i32 = 114;
 pub const CLASS_MONO_SCRIPT: i32 = 115;
 /// `ResourceManager` 的类 ID。
 pub const CLASS_RESOURCE_MANAGER: i32 = 147;
+/// `Sprite` 的类 ID。
+pub const CLASS_SPRITE: i32 = 213;
 
 const HEADER_SIZE: u64 = 48;
 const MAX_METADATA_SIZE: u32 = 256 * 1024 * 1024;

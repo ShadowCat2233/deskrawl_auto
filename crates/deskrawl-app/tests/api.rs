@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 52] = [
+const ENDPOINTS: [(&str, &str); 53] = [
     ("GET", "/api/v1/state"),
     ("GET", "/api/v1/events"),
     ("POST", "/api/v1/game/connect"),
@@ -18,6 +18,7 @@ const ENDPOINTS: [(&str, &str); 52] = [
     ("POST", "/api/v1/game/refresh"),
     ("GET", "/api/v1/game/snapshot"),
     ("GET", "/api/v1/catalog"),
+    ("GET", "/api/v1/catalog/icon/fake"),
     ("GET", "/api/v1/rules"),
     ("POST", "/api/v1/rules/save"),
     ("POST", "/api/v1/rules/delete"),
@@ -1209,4 +1210,43 @@ fn rules_apply_runs_the_lock_plan() {
         &json!({"mode": "apply", "expected_snapshot": captured_at}),
     )
     .assert_error(400, "invalid_request");
+}
+
+#[test]
+fn catalog_icon_serves_png_and_rejects_traversal() {
+    let h = Harness::start("catalog-icon");
+    let icon_dir = h.data_dir().join("runtime").join("item-icons");
+    std::fs::create_dir_all(&icon_dir).unwrap();
+    let fake_png = b"\x89PNG\r\n\x1a\nfake";
+    std::fs::write(icon_dir.join("FakeBlade_01.png"), fake_png).unwrap();
+
+    // 无令牌拒绝。
+    let res = h.send_without_token("GET", "/api/v1/catalog/icon/FakeBlade_01");
+    res.assert_error(403, "invalid_token");
+
+    // 合法图标返回 image/png 与安全头。
+    let res = h.get("/api/v1/catalog/icon/FakeBlade_01");
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("content-type"), Some("image/png"));
+    assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(res.body, fake_png);
+
+    // 不存在返回 404。
+    h.get("/api/v1/catalog/icon/MissingItem")
+        .assert_error(404, "not_found");
+
+    // 路径穿越与非法字符一律拒绝。
+    for bad in [
+        "/api/v1/catalog/icon/..%2Fsecret",
+        "/api/v1/catalog/icon/%2e%2e",
+        "/api/v1/catalog/icon/a%5Cb",
+        "/api/v1/catalog/icon/.hidden",
+    ] {
+        let res = h.get(bad);
+        assert!(
+            res.status == 400 || res.status == 404,
+            "{bad} 应返回 400/404，实际 {}",
+            res.status
+        );
+    }
 }

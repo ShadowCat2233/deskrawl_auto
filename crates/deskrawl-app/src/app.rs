@@ -987,7 +987,52 @@ impl App {
             .as_ref()
             .map(|c| c.languages.clone())
             .unwrap_or_default();
-        Ok(json!({ "enums": out, "languages": languages, "language": language }))
+        let rarity_colors = inner
+            .item_catalog
+            .as_ref()
+            .map(|c| c.rarity_colors.clone())
+            .unwrap_or_default();
+        let categories: Vec<Value> = deskrawl_core::ItemCategory::ALL
+            .iter()
+            .map(|c| json!({ "name": c.as_str(), "label": c.label() }))
+            .collect();
+        Ok(json!({
+            "enums": out,
+            "languages": languages,
+            "language": language,
+            "rarity_colors": rarity_colors,
+            "categories": categories,
+        }))
+    }
+
+    /// 读取运行时缓存的物品图标 PNG（严格校验资源名并防止目录穿越）。
+    pub fn item_icon(&self, asset: &str) -> Result<Vec<u8>, AppError> {
+        const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+        if !deskrawl_game::icons::is_valid_icon_asset(asset) {
+            return Err(AppError::InvalidRequest("图标资源名非法".to_owned()));
+        }
+        let dir = self
+            .store
+            .data_dir()
+            .runtime_dir()
+            .join(crate::ITEM_ICONS_DIR);
+        let path = dir.join(format!("{asset}.png"));
+        if !path.is_file() {
+            return Err(AppError::NotFound(format!("未找到图标 {asset}")));
+        }
+        let canonical_dir = std::fs::canonicalize(&dir)
+            .map_err(|_| AppError::NotFound(format!("未找到图标 {asset}")))?;
+        let canonical_file = std::fs::canonicalize(&path)
+            .map_err(|_| AppError::NotFound(format!("未找到图标 {asset}")))?;
+        if !canonical_file.starts_with(&canonical_dir) {
+            return Err(AppError::InvalidRequest("图标路径越界".to_owned()));
+        }
+        let meta = std::fs::metadata(&canonical_file)
+            .map_err(|e| AppError::Internal(format!("读取图标元数据失败：{e}")))?;
+        if meta.len() > MAX_ICON_BYTES {
+            return Err(AppError::Internal("图标文件过大".to_owned()));
+        }
+        std::fs::read(&canonical_file).map_err(|e| AppError::Internal(format!("读取图标失败：{e}")))
     }
 
     // ---- 文档 ----

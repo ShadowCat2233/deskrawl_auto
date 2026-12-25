@@ -289,16 +289,20 @@ export function slotLocked(slot) {
   return Boolean(slot?.item?.instance?.locked || slot?.item?.slot_locked);
 }
 
-// 背包格子筛选。`filter`：`{outcome: "all"|"match"|"unknown", rarity: 常量名|"", text}`。
+// 背包格子筛选。`filter`：`{outcome: "all"|"match"|"unknown", rarity: 常量名|"", category: 品类名|"", text}`。
 export function filterSlots(slots, filter) {
   const outcome = filter?.outcome ?? "all";
   const rarity = filter?.rarity ?? "";
+  const category = filter?.category ?? "";
   const text = (filter?.text ?? "").trim().toLowerCase();
   return (slots ?? []).filter((slot) => {
     if (outcome !== "all" && slot.outcome !== outcome) {
       return false;
     }
     if (rarity && slotRarity(slot)?.name !== rarity) {
+      return false;
+    }
+    if (category && slotCategory(slot) !== category) {
       return false;
     }
     if (text && !slotName(slot).toLowerCase().includes(text)) {
@@ -310,8 +314,85 @@ export function filterSlots(slots, filter) {
 
 export function filterActive(filter) {
   return Boolean(
-    (filter?.outcome && filter.outcome !== "all") || filter?.rarity || (filter?.text ?? "").trim(),
+    (filter?.outcome && filter.outcome !== "all") ||
+      filter?.rarity ||
+      filter?.category ||
+      (filter?.text ?? "").trim(),
   );
+}
+
+// ---- 非装备细分类、图标与运行时配色（M10a） ----
+
+export const ITEM_CATEGORIES = [
+  { name: "equipment", label: "装备" },
+  { name: "random_equipment", label: "随机装备" },
+  { name: "gem", label: "宝石" },
+  { name: "rune", label: "符文" },
+  { name: "chest", label: "宝箱" },
+  { name: "rein", label: "缰绳" },
+  { name: "consumable", label: "消耗品/药水" },
+  { name: "gold_bar", label: "金条" },
+  { name: "reveal_stone", label: "开光石" },
+  { name: "fish", label: "鱼类" },
+  { name: "material", label: "材料" },
+  { name: "other", label: "其他" },
+];
+
+const ITEM_TYPE_CATEGORY = {
+  Equipment: "equipment",
+  RandomEquipment: "random_equipment",
+  Gem: "gem",
+  Rune: "rune",
+  Consumable: "consumable",
+  Commodity: "gold_bar",
+  Material: "material",
+};
+
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+const ICON_ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function categoryText(category, entries) {
+  const list = Array.isArray(entries) && entries.length > 0 ? entries : ITEM_CATEGORIES;
+  const found = list.find((c) => c.name === category);
+  return found ? found.label : String(category ?? "其他");
+}
+
+export function slotCategory(slot) {
+  if (typeof slot?.category === "string" && slot.category) {
+    return slot.category;
+  }
+  const typeName = slot?.item?.definition?.item_type?.name;
+  return ITEM_TYPE_CATEGORY[typeName] ?? "other";
+}
+
+export function isValidIconAsset(asset) {
+  return typeof asset === "string" && ICON_ASSET_RE.test(asset) && !asset.includes("..");
+}
+
+export function iconFallbackText(slot) {
+  const name = slotName(slot).trim();
+  return name ? Array.from(name)[0] : "?";
+}
+
+// 将目录返回的运行时品质配色生成安全的 `:root` CSS 变量规则（严格校验 #rrggbb）。
+export function buildRarityThemeCss(catalog) {
+  const colors = catalog?.rarity_colors;
+  const rarities = catalog?.enums?.rarity;
+  if (!colors || typeof colors !== "object" || !Array.isArray(rarities)) {
+    return "";
+  }
+  const tiers = rarityTiers(rarities);
+  const decls = [];
+  for (const [constant, tier] of tiers.entries()) {
+    const hex = colors[constant];
+    if (tier >= 0 && tier <= 7 && typeof hex === "string" && HEX_COLOR.test(hex)) {
+      decls.push(`--tier-${tier}: ${hex.toLowerCase()};`);
+    }
+  }
+  if (typeof colors.BlackMist === "string" && HEX_COLOR.test(colors.BlackMist)) {
+    decls.push(`--black-mist: ${colors.BlackMist.toLowerCase()};`);
+  }
+  return decls.length > 0 ? `:root { ${decls.join(" ")} }` : "";
 }
 
 // 快照中每个品质出现过的最多词条数，供设置词条容量时参考。

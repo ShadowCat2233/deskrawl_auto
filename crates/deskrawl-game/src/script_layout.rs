@@ -23,6 +23,8 @@ use crate::registration::Il2CppType;
 
 /// PPtr 的序列化大小。
 pub const PPTR_SIZE: usize = 12;
+/// `UnityEngine.Color` 的序列化大小（RGBA 4 个 `f32`）。
+pub const COLOR_SIZE: usize = 16;
 const FIELD_ACCESS_MASK: u16 = 0x0007;
 const FIELD_PUBLIC: u16 = 0x0006;
 const FIELD_INIT_ONLY: u16 = 0x0020;
@@ -30,6 +32,7 @@ const FIELD_NOT_SERIALIZED: u16 = 0x0080;
 const TYPE_SERIALIZABLE: u32 = 0x2000;
 const MAX_DEPTH: u32 = 8;
 const UNITY_OBJECT: &str = "UnityEngine.Object";
+const UNITY_COLOR: &str = "UnityEngine.Color";
 const LIST: &str = "System.Collections.Generic.List`1";
 
 /// 一个序列化字段的字节形状。
@@ -159,6 +162,17 @@ impl ScriptLayout {
             path_id: i64::from_le_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]),
         })
     }
+
+    /// 读取 `UnityEngine.Color` 字段（RGBA 4 个小端 `f32`）。
+    pub fn read_color(&self, name: &str, data: &[u8]) -> Option<[f32; 4]> {
+        let at = self.locate(name, data)?;
+        let b = data.get(at..at + COLOR_SIZE)?;
+        let ch = |i: usize| {
+            let s = &b[i * 4..i * 4 + 4];
+            f32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        };
+        Some([ch(0), ch(1), ch(2), ch(3)])
+    }
 }
 
 /// 字段或类型的序列化结果。
@@ -234,6 +248,10 @@ fn type_ser(model: &GameModel, ty: &Il2CppType, depth: u32) -> Result<Ser, GameE
                     Some(f) => type_ser(model, &model.il2cpp_type(f.type_index)?, depth + 1),
                     None => Ok(Ser::Unknown),
                 };
+            }
+            if ty.kind == element::VALUETYPE && model.metadata().type_full_name(def)? == UNITY_COLOR
+            {
+                return Ok(Ser::Shape(FieldShape::Fixed(COLOR_SIZE)));
             }
             if ty.kind == element::CLASS && derives_unity_object(model, def)? {
                 return Ok(Ser::Shape(FieldShape::Fixed(PPTR_SIZE)));

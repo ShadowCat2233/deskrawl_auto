@@ -1,18 +1,25 @@
 // 背包页：背包与仓库两个网格、筛选、格子详情。
 
+import { fetchIconDataUrl } from "./api.js";
 import { button, el, field, icon, replace, select } from "./dom.js";
 import {
+  ITEM_CATEGORIES,
   actionText,
+  buildRarityThemeCss,
+  categoryText,
   checkText,
   conditionText,
   filterActive,
   filterSlots,
   formatTime,
   formatValue,
+  iconFallbackText,
+  isValidIconAsset,
   layoutContainer,
   namedText,
   outcomeText,
   rarityTiers,
+  slotCategory,
   slotLocked,
   slotName,
   slotRarity,
@@ -26,8 +33,9 @@ const CONTAINER_TEXT = { inventory: "背包", storage: "仓库" };
 
 export function createInventory(ctx, root) {
   const { store } = ctx;
-  const filter = { outcome: "all", rarity: "", text: "" };
+  const filter = { outcome: "all", rarity: "", category: "", text: "" };
   let selected = null;
+  let themeSheet = null;
 
   const toolbar = el("div", { class: "toolbar" });
   const summary = el("p", { class: "summary", attrs: { "aria-live": "polite" } });
@@ -92,6 +100,47 @@ export function createInventory(ctx, root) {
     return store.catalog?.enums?.rarity ?? [];
   }
 
+  function categoryEntries() {
+    const list = store.catalog?.categories;
+    return Array.isArray(list) && list.length > 0 ? list : ITEM_CATEGORIES;
+  }
+
+  function applyRarityTheme() {
+    if (typeof CSSStyleSheet !== "function" || !("adoptedStyleSheets" in document)) {
+      return;
+    }
+    const css = buildRarityThemeCss(store.catalog);
+    try {
+      if (!css) {
+        if (themeSheet) {
+          document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== themeSheet);
+          themeSheet = null;
+        }
+        return;
+      }
+      if (!themeSheet) {
+        themeSheet = new CSSStyleSheet();
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, themeSheet];
+      }
+      themeSheet.replaceSync(css);
+    } catch {
+      // 环境不支持 Constructable Stylesheets 时静默回退到 app.css 内置配色。
+    }
+  }
+
+  function makeIconSlot(slot, className = "item-icon-box") {
+    const box = el("span", { class: className, attrs: { "aria-hidden": "true" } }, el("span", { class: "item-icon-fallback", text: iconFallbackText(slot) }));
+    const asset = slot?.asset;
+    if (isValidIconAsset(asset)) {
+      fetchIconDataUrl(asset).then((url) => {
+        if (!url || !box.isConnected) return;
+        const img = el("img", { class: "item-icon", attrs: { src: url, alt: "" } });
+        replace(box, img);
+      });
+    }
+    return box;
+  }
+
   const outcomeSelect = select(
     [
       { value: "all", label: "全部格子" },
@@ -108,6 +157,14 @@ export function createInventory(ctx, root) {
     on: {
       change: (e) => {
         filter.rarity = e.target.value;
+        renderGrids();
+      },
+    },
+  });
+  const categorySelect = el("select", {
+    on: {
+      change: (e) => {
+        filter.category = e.target.value;
         renderGrids();
       },
     },
@@ -138,12 +195,23 @@ export function createInventory(ctx, root) {
   replace(
     toolbar,
     field("结果", outcomeSelect),
+    field("品类", categorySelect),
     field("品质", raritySelect),
     field("搜索", search),
     el("label", { class: "check" }, auto, autoText),
   );
 
   function renderToolbar() {
+    const catOptions = [{ name: "", label: "全部品类" }, ...categoryEntries()];
+    if (filter.category && !catOptions.some((o) => o.name === filter.category)) {
+      filter.category = "";
+    }
+    replace(
+      categorySelect,
+      ...catOptions.map((c) =>
+        el("option", { value: c.name, text: c.label || c.name, selected: c.name === filter.category }),
+      ),
+    );
     const options = [{ name: "", label: "全部品质" }, ...rarityEntries()];
     if (filter.rarity && !options.some((o) => o.name === filter.rarity)) {
       filter.rarity = "";
@@ -154,6 +222,7 @@ export function createInventory(ctx, root) {
         el("option", { value: r.name, text: r.label || r.name, selected: r.name === filter.rarity }),
       ),
     );
+    applyRarityTheme();
     renderMonitor();
   }
 
@@ -227,7 +296,7 @@ export function createInventory(ctx, root) {
         attrs: { role: "gridcell", "aria-label": label, "aria-selected": isSelected ? "true" : "false" },
         on: { click: () => choose(slot) },
       },
-      el("span", { class: "cell-name", text: name }),
+      el("span", { class: "cell-head" }, makeIconSlot(slot), el("span", { class: "cell-name", text: name })),
       el(
         "span",
         { class: "cell-meta" },
@@ -377,6 +446,7 @@ export function createInventory(ctx, root) {
     const tiers = rarityTiers(rarityEntries());
     const facts = [
       ["位置", `${CONTAINER_TEXT[slot.container]} 第 ${slot.index + 1} 格`],
+      ["品类", categoryText(slotCategory(slot), categoryEntries())],
       ["品质", namedText(rarity)],
       ["类型", namedText(definition?.item_type)],
       ["部位", namedText(definition?.equip_slot)],
@@ -436,7 +506,12 @@ export function createInventory(ctx, root) {
     const steamFocus = steamFocusFor(slot, slotName(slot));
     replace(
       detail,
-      el("h2", { class: "detail-title", data: { tier }, text: slotName(slot) }),
+      el(
+        "div",
+        { class: "detail-head" },
+        makeIconSlot(slot, "detail-icon-box"),
+        el("h2", { class: "detail-title", data: { tier }, text: slotName(slot) }),
+      ),
       el(
         "p",
         { class: "detail-outcome", data: { outcome: slot.outcome } },

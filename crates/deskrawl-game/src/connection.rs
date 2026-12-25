@@ -284,6 +284,18 @@ impl GameConnection {
     /// 加载物品目录：`cache`（调用方给出的本地数据目录中的路径）与来源指纹一致时直接使用；
     /// 否则从资源文件重建（CSV 本地化表缺失时改用内存中的本地化管理器）并写回缓存。
     pub fn item_catalog(&self, cache: Option<&Path>) -> Result<CatalogLoad, GameError> {
+        let icon_dir = cache
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("item-icons"));
+        self.item_catalog_with_icons(cache, icon_dir.as_deref())
+    }
+
+    /// 加载物品目录，并在给出 `icon_cache_dir` 时同步提取运行时物品图标 PNG（失败不阻断目录）。
+    pub fn item_catalog_with_icons(
+        &self,
+        cache: Option<&Path>,
+        icon_cache_dir: Option<&Path>,
+    ) -> Result<CatalogLoad, GameError> {
         let inputs = self
             .aux
             .inputs
@@ -291,11 +303,21 @@ impl GameConnection {
             .map_err(|reason| GameError::CatalogData {
                 reason: reason.clone(),
             })?;
+        let data_dir = self.install.root.join(DATA_DIR);
         let fallback = || self.read_localization().map(|(table, _)| table);
-        load_or_build(&self.install, cache, || {
-            build_from_files(&self.install.root.join(DATA_DIR), inputs, Some(&fallback))
-                .map(|build| build.catalog)
-        })
+        let load = load_or_build(&self.install, cache, || {
+            build_from_files(&data_dir, inputs, Some(&fallback)).map(|build| build.catalog)
+        })?;
+        if let Some(icon_dir) = icon_cache_dir {
+            // 图标提取失败只跳过，不阻断物品目录加载。
+            let _ = crate::item_catalog::extract_icons_from_files(
+                &data_dir,
+                inputs,
+                &load.catalog.source,
+                icon_dir,
+            );
+        }
+        Ok(load)
     }
 
     /// 确认进程仍在运行；`GameAssembly.dll` 基址变化时重新定位。

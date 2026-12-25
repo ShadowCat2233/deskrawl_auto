@@ -41,6 +41,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/game/refresh", post(game_refresh))
         .route("/game/snapshot", get(game_snapshot))
         .route("/catalog", get(catalog))
+        .route("/catalog/icon/{asset}", get(catalog_icon))
         .route("/rules", get(rules))
         .route("/rules/save", post(rules_save))
         .route("/rules/delete", post(rules_delete))
@@ -224,6 +225,18 @@ async fn game_snapshot(State(app): AppState) -> ApiResult {
 
 async fn catalog(State(app): AppState) -> ApiResult {
     ok(&app.catalog_json()?)
+}
+
+async fn catalog_icon(
+    State(app): AppState,
+    axum::extract::Path(asset): axum::extract::Path<String>,
+) -> ApiResult {
+    let bytes = app.item_icon(&asset)?;
+    let mut response = Response::new(Body::from(bytes));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    Ok(response)
 }
 
 // ---- 规则 ----
