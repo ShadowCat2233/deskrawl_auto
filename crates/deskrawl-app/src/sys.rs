@@ -46,7 +46,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, HHOOK, IsWindowVisible,
     MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_GETMESSAGE,
+    UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE,
 };
 use windows_sys::core::BOOL;
 
@@ -129,6 +129,22 @@ pub fn find_window(pid: u32) -> Result<WindowTarget, String> {
     search
         .found
         .ok_or_else(|| format!("进程 {pid} 没有可见的无所有者顶层窗口"))
+}
+
+/// 向指定进程主窗口发送正常关闭消息 `WM_CLOSE`（绝不使用 `TerminateProcess` 破坏存档）。
+pub fn send_wm_close(pid: u32) -> Result<(), String> {
+    let target = find_window(pid)?;
+    // SAFETY: target.hwnd 来自 EnumWindows，仅向该窗口投递标准 WM_CLOSE 消息。
+    let ok = unsafe { PostMessageW(target.hwnd as HWND, WM_CLOSE, 0, 0) };
+    if ok == 0 {
+        // SAFETY: 读取刚失败的 Win32 错误码。
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "向游戏窗口发送 WM_CLOSE 失败：{}",
+            io::Error::from_raw_os_error(code as i32)
+        ));
+    }
+    Ok(())
 }
 
 /// Toolhelp 模块枚举遇到瞬态 `ERROR_BAD_LENGTH`（例如目标进程正在卸载 DLL）时的最大重试次数与间隔。

@@ -217,6 +217,23 @@ export function createSteam(ctx, root) {
       s?.session_error ? el("p", { class: "banner banner-warn small", text: `会话文件无法读取：${s.session_error}` }) : null,
       s?.login_error ? el("p", { class: "banner banner-warn small", text: s.login_error }) : null,
       s?.checked_at ? el("p", { class: "muted small", text: `上次检查：${formatTime(s.checked_at)}` }) : null,
+      s?.logged_in
+        ? s?.wallet_verified
+          ? el("p", {
+              class: "small",
+              text: `真实钱包币种：${s.wallet_currency_label || `货币 #${s.wallet_currency}`}（Steam 费率 ${(s.wallet_rates?.steam_fee * 100).toFixed(1)}% / 发行商费率 ${(s.wallet_rates?.publisher_fee * 100).toFixed(1)}%）`,
+            })
+          : el("p", {
+              class: "banner banner-warn small",
+              text: `钱包币种与费率尚未核验${s?.wallet_error ? `：${s.wallet_error}` : ""}。请先点击“检查会话”后再预览或上架。`,
+            })
+        : null,
+      s?.logged_in && s?.account_match_detail
+        ? el("p", {
+            class: s.account_match === "mismatch" ? "banner banner-error small" : "muted small",
+            text: `账号一致性：${s.account_match_detail}`,
+          })
+        : null,
       el(
         "div",
         { class: "button-row" },

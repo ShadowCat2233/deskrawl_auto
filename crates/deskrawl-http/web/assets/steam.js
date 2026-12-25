@@ -124,9 +124,17 @@ export function previewLine(line) {
   return `${line.name || line.market_hash_name}：${parts.join("，")}`;
 }
 
-// 预览的提醒（首次出售、远低于中位价）。
+// 预览的提醒（币种不一致、账号不一致、首次出售、远低于中位价）。
 export function previewWarnings(preview) {
   const out = [];
+  if (preview?.currency_mismatch) {
+    out.push(
+      `注意：账号真实钱包币种为 ${preview.currency_label || `货币 #${preview.currency}`}，与参考设置（货币 #${preview.reference_currency}）不同！上架将按真实钱包币种计价。`,
+    );
+  }
+  if (preview?.account_match === "mismatch") {
+    out.push(preview.account_match_detail || "游戏账号与 Steam 登录账号不一致，已阻止出售。");
+  }
   if (preview?.first_sale) {
     out.push("这是本数据目录中的第一次出售，只允许 1 件；成功上架后才允许批量。");
   }

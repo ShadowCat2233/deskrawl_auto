@@ -77,6 +77,11 @@ pub trait GameBackend: Send + Sync {
             .and_then(deskrawl_game::steam_app_id)
     }
 
+    /// 可选：只读获取当前运行游戏关联的 SteamID64（17 位数字）；无法只读获取时返回 `None`。
+    fn game_steam_id(&self) -> Option<String> {
+        None
+    }
+
     /// 本机模式（未加载外部适配包）时从游戏文件在内存中发现执行器入口与 `reads.save_busy`（D-004）。
     fn local_actions(&self) -> Result<ActionsFile, String> {
         Err("当前后端不支持本机发现执行器规则".to_owned())
@@ -310,6 +315,27 @@ pub trait Desktop: Send + Sync {
     }
     /// 关闭 Steam 登录窗口（退出登录时）；没有打开时什么也不做。
     fn close_steam_login(&self) {}
+
+    /// 通过 Steam 协议启动指定 AppID 的游戏（不写死 AppID）。
+    fn launch_steam_game(&self, app_id: u32) -> Result<(), String> {
+        let uri = format!("steam://rungameid/{app_id}");
+        std::process::Command::new("explorer.exe")
+            .arg(&uri)
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("无法启动 Steam 协议 {uri}：{e}"))
+    }
+
+    /// 向已连接且经路径核验的游戏主窗口发送 `WM_CLOSE`（不强制终止进程）。
+    fn close_game_window(&self, pid: u32) -> Result<(), String> {
+        crate::sys::send_wm_close(pid)
+    }
+
+    /// 清理主窗口内置 WebView2 磁盘缓存（仅 HTTP 缓存与 CacheStorage，绝不触碰 Cookie 与凭证）。
+    /// 返回清理的目录数；无窗口模式返回 `None`（由路由返回 410 `disabled`）。
+    fn clear_webview_cache(&self) -> Option<Result<usize, String>> {
+        None
+    }
 }
 
 /// 用资源管理器打开目录（不等待其退出；资源管理器的退出码不表示成败）。

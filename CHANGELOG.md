@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M10a**：预研记录 `docs/m10a-spike.md` 与 `docs/game-types.md`；`deskrawl-core` 新增 `ItemCategory` 非装备细分类、`rarity_colors` 与 `item_categories`；`deskrawl-game` 支持 Unity 6000.3 `Sprite`/`Texture2D`（RGBA32、DXT1、DXT5）运行时提取为 PNG（≤128×128，按来源指纹缓存在 `<数据目录>\runtime\item-icons\`）、`GraphicsConfig` 品质配色读取与目录缓存 schema 5；新增 `GET /api/v1/catalog/icon/{asset}`（严格校验资源名、拒绝路径穿越、令牌校验）；前端支持网格/详情图标（`data:` URL + 占位回退）、品类筛选与 Constructable Stylesheets 运行时配色。
+- **M10b**：`deskrawl-managed` 新增不可关闭的高阶物品硬保护（神圣/黑雾装备、宏伟/套装符文、金条、传说缰绳与读取不完整物品在出售/分解时强制保留且不阻碍存入）与 `ExecutingBulk` 前复核；支持托管运行中热更新设置与规则（原子落盘、不打断在途动作、核验完成后无缝切换并保留轮次与统计）；前端托管页展示硬保护数量并解除运行中禁用编辑。
+- **M10c**：`deskrawl-steam` 新增 `g_rgWalletInfo` 真实钱包币种、动态发行商费率/最低手续费/货币步长核验（未核验或非法费率拒绝出售）及可选游戏账号一致性核对；`deskrawl-app` 新增 `POST /api/v1/game/launch`、`POST /api/v1/game/close`（`WM_CLOSE`，保存中拒绝）、`POST /api/v1/settings/clear-cache`（仅清内置 WebView2 磁盘缓存，不动凭证与用户数据）与每 2 秒内存缓存刷新的托盘状态摘要；前端顶部栏增加游戏启停按钮、设置页增加清理缓存按钮、Steam 页展示真实钱包与账号一致性提示。
 - M0 规范：架构、本机 API、GAP、隐私、洁净室流程与决策记录。
 - Cargo workspace（Rust 2024、resolver 3）、工具链固定、rustfmt/clippy 配置与禁止 `unwrap`/`expect`/`panic` 的 lint。
 - 社区文件：双许可证（MIT OR Apache-2.0）、README、贡献指南（DCO、Conventional Commits）、行为准则、安全策略、NOTICE、issue 与 PR 模板。

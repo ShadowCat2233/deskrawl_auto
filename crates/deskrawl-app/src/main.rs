@@ -119,7 +119,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let shutdown = server.shutdown_handle();
     let capture = Arc::new(Capture::default());
     let desktop: Arc<dyn Desktop> = Arc::new(match &proxy {
-        Some(proxy) => ShellDesktop::windowed(proxy.clone(), Arc::clone(&capture)),
+        Some(proxy) => ShellDesktop::windowed(
+            proxy.clone(),
+            Arc::clone(&capture),
+            data_dir.runtime_dir().join(WEBVIEW2_DIR),
+        ),
         None => ShellDesktop::headless(),
     });
     let backend = GameReader::new(

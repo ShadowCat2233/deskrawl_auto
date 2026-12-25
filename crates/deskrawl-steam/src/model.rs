@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::price::{parse_price, parse_volume};
 
 /// Steam 库存中的一件物品（资产与描述合并后）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SteamItem {
     /// 资产 ID。
     pub assetid: String,
@@ -33,6 +33,9 @@ pub struct SteamItem {
     pub tags: Vec<SteamTag>,
     /// 游戏物品定义编号：取自描述的 `app_data.def_index` 或 `app_data.itemdefid`，没有则为 `None`。
     pub item_def: Option<u32>,
+    /// 描述中携带的明确发行商手续费率（如存在）；非有限或越界值在预览/上架阶段被拒绝。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_fee: Option<f64>,
 }
 
 /// 物品标签。
@@ -45,7 +48,7 @@ pub struct SteamTag {
 }
 
 /// 读取完成的库存。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SteamInventory {
     /// 游戏的 Steam AppID。
     pub app_id: u32,
@@ -161,6 +164,23 @@ fn item_def(description: &Map<String, Value>) -> Option<u32> {
         .and_then(|n| u32::try_from(n).ok())
 }
 
+fn publisher_fee_override(description: &Map<String, Value>) -> Option<f64> {
+    let raw = description
+        .get("publisher_fee")
+        .or_else(|| description.get("market_fee_percent"))
+        .or_else(|| {
+            description
+                .get("app_data")
+                .and_then(Value::as_object)
+                .and_then(|a| a.get("publisher_fee"))
+        })?;
+    match raw {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 fn tags(description: &Map<String, Value>) -> Vec<SteamTag> {
     let Some(list) = description.get("tags").and_then(Value::as_array) else {
         return Vec::new();
@@ -226,6 +246,7 @@ pub(crate) fn parse_inventory_page(value: &Value) -> Result<InventoryPage, Strin
                     tradable: flag(d.get("tradable")),
                     tags: tags(d),
                     item_def: item_def(d),
+                    publisher_fee: publisher_fee_override(d),
                 },
                 None => SteamItem {
                     assetid,
@@ -239,6 +260,7 @@ pub(crate) fn parse_inventory_page(value: &Value) -> Result<InventoryPage, Strin
                     tradable: false,
                     tags: Vec::new(),
                     item_def: None,
+                    publisher_fee: None,
                 },
             };
             items.push(item);

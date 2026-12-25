@@ -7,8 +7,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use deskrawl_core::market::{FeeBreakdown, FeeRates, MAX_PRICE, seller_price};
-use deskrawl_steam::{Listing, Quote, SellOutcome, SteamError, SteamInventory, SteamSession};
+use deskrawl_core::market::{
+    FeeBreakdown, FeeRates, MAX_PRICE, currency_label, seller_price_with_policy,
+};
+use deskrawl_steam::{
+    Listing, Quote, SellOutcome, SteamError, SteamInventory, SteamSession, WalletInfo,
+};
 use deskrawl_store::UtcTime;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -71,6 +75,10 @@ pub(super) struct SteamState {
     listings: Option<Vec<Listing>>,
     /// 本数据目录是否已有成功上架的出售回执（首次扫描后缓存）。
     sold_before: Option<bool>,
+    /// M10c：账号真实钱包币种与动态费率核验结果。
+    wallet: Option<WalletInfo>,
+    wallet_error: Option<String>,
+    wallet_checked_at: Option<String>,
 }
 
 impl SteamState {
@@ -82,6 +90,9 @@ impl SteamState {
         self.login_error = None;
         self.inventory = None;
         self.listings = None;
+        self.wallet = None;
+        self.wallet_error = None;
+        self.wallet_checked_at = None;
     }
 }
 
@@ -325,11 +336,37 @@ impl App {
             })
     }
 
+    /// 核对 Steam 登录账号与当前运行游戏账号一致性（M10c）。
+    /// 返回 `(status, detail)`：`status` 为 `"match"` / `"mismatch"` / `"unchecked"`。
+    fn account_match_status(&self) -> (&'static str, String) {
+        let steam_id = self
+            .steam()
+            .session
+            .as_ref()
+            .map(|s| s.steam_id().digits().to_owned());
+        let Some(steam_id) = steam_id else {
+            return ("unchecked", "未登录 Steam".to_owned());
+        };
+        match self.backend.game_steam_id() {
+            Some(game_id) if game_id == steam_id => {
+                ("match", "游戏账号与 Steam 登录账号一致".to_owned())
+            }
+            Some(_) => (
+                "mismatch",
+                "游戏账号与 Steam 登录账号不一致，已阻止出售".to_owned(),
+            ),
+            None => ("unchecked", "未核对游戏账号一致性".to_owned()),
+        }
+    }
+
     /// `GET /api/v1/steam/state`。
     pub fn steam_state_json(&self) -> Value {
         // 内部状态锁与 Steam 状态锁从不嵌套持有。
         let offline = self.offline();
+        let (account_match, account_match_detail) = self.account_match_status();
         let steam = self.steam();
+        let wallet_verified = steam.wallet.is_some();
+        let wallet_currency = steam.wallet.as_ref().map(|w| w.currency);
         json!({
             "logged_in": steam.session.is_some(),
             "steam_id_masked": steam.session.as_ref().map(|s| s.steam_id().masked()),
@@ -340,10 +377,23 @@ impl App {
             "login_error": steam.login_error,
             "offline": offline,
             "inventory_fetched_at": steam.inventory.as_ref().map(|c| c.fetched_at.clone()),
+            "wallet_verified": wallet_verified,
+            "wallet_currency": wallet_currency,
+            "wallet_currency_label": wallet_currency.map(currency_label),
+            "wallet_error": steam.wallet_error,
+            "wallet_checked_at": steam.wallet_checked_at,
+            "wallet_rates": steam.wallet.as_ref().map(|w| json!({
+                "steam_fee": w.steam_fee,
+                "publisher_fee": w.publisher_fee,
+                "min_fee": w.min_fee,
+                "increment": w.increment,
+            })),
+            "account_match": account_match,
+            "account_match_detail": account_match_detail,
         })
     }
 
-    /// `GET /api/v1/steam/state?check=1`：请求一次库存检查会话是否有效。
+    /// `GET /api/v1/steam/state?check=1`：请求一次库存检查会话是否有效，并核验账号真实钱包币种与动态费率。
     pub async fn steam_check(&self) -> Result<Value, AppError> {
         self.require_steam_online()?;
         let session = self.steam_session()?;
@@ -358,7 +408,27 @@ impl App {
             steam.valid = Some(valid);
             steam.checked_at = Some(now());
         }
-        if !valid {
+        if valid {
+            match self.steam_client.wallet_info(&session).await {
+                Ok(info) => {
+                    let mut steam = self.steam();
+                    steam.wallet = Some(info);
+                    steam.wallet_error = None;
+                    steam.wallet_checked_at = Some(now());
+                }
+                Err(error) => {
+                    let mut steam = self.steam();
+                    steam.wallet = None;
+                    steam.wallet_error = Some(error.to_string());
+                    steam.wallet_checked_at = Some(now());
+                }
+            }
+        } else {
+            {
+                let mut steam = self.steam();
+                steam.wallet = None;
+                steam.wallet_error = Some("会话已失效".to_owned());
+            }
             self.log(
                 "steam",
                 "session_invalid",
@@ -749,9 +819,17 @@ impl App {
                 "items 应为 1–{MAX_STEAM_ITEMS} 项"
             )));
         }
-        let market = self.inner().settings.market;
-        let rates = market.rates().map_err(AppError::InvalidRequest)?;
         let steam = self.steam();
+        let wallet = steam.wallet.as_ref().ok_or_else(|| {
+            let reason = steam
+                .wallet_error
+                .as_deref()
+                .unwrap_or("尚未完成 Steam 钱包币种与费率核验");
+            AppError::SteamNotReady(format!("{reason}，请先点击“检查会话”完成核验"))
+        })?;
+        let default_policy = wallet
+            .policy_for_item(None)
+            .map_err(AppError::SteamFailed)?;
         let cache = steam
             .inventory
             .as_ref()
@@ -792,7 +870,11 @@ impl App {
                     "{field}：buyer_price 超出范围"
                 )));
             }
-            let fees = seller_price(request.buyer_price, rates).ok_or_else(|| {
+            // M10c：具体商品有明确发行商费率时优先使用，非法值直接拒绝而不猜测。
+            let policy = wallet
+                .policy_for_item(item.publisher_fee)
+                .map_err(|e| AppError::InvalidRequest(format!("{field}：{e}")))?;
+            let fees = seller_price_with_policy(request.buyer_price, policy).ok_or_else(|| {
                 AppError::InvalidRequest(format!(
                     "{field}：买家价 {} 低于最低可上架价格",
                     request.buyer_price
@@ -800,7 +882,7 @@ impl App {
             })?;
             let median = steam
                 .quotes
-                .get(&(market.currency, market_hash_name.clone()))
+                .get(&(wallet.currency, market_hash_name.clone()))
                 .and_then(|c| c.quote.median_price);
             let warning = median
                 .filter(|&m| u128::from(fees.buyer) * 2 < u128::from(m))
@@ -820,8 +902,8 @@ impl App {
         let total_buyer = lines.iter().map(|l| l.fees.buyer).sum();
         Ok(SalePlan {
             app_id: cache.inventory.app_id,
-            currency: market.currency,
-            rates,
+            currency: wallet.currency,
+            rates: default_policy.rates,
             lines,
             total_seller,
             total_buyer,
@@ -831,7 +913,9 @@ impl App {
     /// `POST /api/v1/auction/preview`：每项的卖家实得、两项手续费、合计与中位价对照。
     pub fn auction_preview(&self, items: &[SaleItem]) -> Result<Value, AppError> {
         self.require_steam_online()?;
+        let ref_currency = self.inner().settings.market.currency;
         let plan = self.plan_sale(items)?;
+        let (account_match, account_match_detail) = self.account_match_status();
         let lines: Vec<Value> = plan
             .lines
             .iter()
@@ -856,6 +940,11 @@ impl App {
             "total_seller": plan.total_seller,
             "total_buyer": plan.total_buyer,
             "currency": plan.currency,
+            "currency_label": currency_label(plan.currency),
+            "reference_currency": ref_currency,
+            "currency_mismatch": plan.currency != ref_currency,
+            "account_match": account_match,
+            "account_match_detail": account_match_detail,
             "app_id": plan.app_id,
             "rates": {
                 "steam_fee": plan.rates.steam_ppm() as f64 / 1e6,
@@ -916,6 +1005,10 @@ impl App {
     ) -> Result<(String, String), AppError> {
         self.require_steam_online()?;
         let session = self.steam_session()?;
+        let (account_match, account_match_detail) = self.account_match_status();
+        if account_match == "mismatch" {
+            return Err(AppError::Conflict(account_match_detail));
+        }
         let plan = self.plan_sale(items)?;
         if let Some(expected) = expected_currency
             && plan.currency != expected

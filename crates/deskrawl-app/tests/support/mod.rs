@@ -286,6 +286,8 @@ pub struct FakeBackend {
     pub locks: Mutex<BTreeMap<(ContainerKind, u64), bool>>,
     /// 模拟的待保存标志。
     pub dirty: AtomicBool,
+    /// 模拟的存档系统正在保存标志。
+    pub saving: AtomicBool,
     /// 写入时读回不一致的格子下标。
     pub bad_readback: Mutex<Option<u64>>,
     /// 存档目录（备份来源）。
@@ -481,7 +483,7 @@ impl GameBackend for FakeBackend {
             character_mode: i64::from(online),
             online,
             playing: true,
-            saving: false,
+            saving: self.saving.load(Ordering::SeqCst),
             dirty: Some(self.dirty.load(Ordering::SeqCst)),
         })
     }

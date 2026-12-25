@@ -290,7 +290,29 @@ export function createSettings(ctx, root) {
       resets,
       el("h2", { text: "数据目录" }),
       el("p", { class: "muted small", text: "规则、设置、备份与日志都保存在本机数据目录中。" }),
-      button("打开数据目录", (e) => ctx.run(e.currentTarget, () => api.post("/settings/open-folder")), { iconName: "folder" }),
+      el("div", { class: "button-row" },
+        button("打开数据目录", (e) => ctx.run(e.currentTarget, () => api.post("/settings/open-folder")), { iconName: "folder" }),
+        button(
+          "清理界面缓存",
+          async (e) => {
+            const node = e.currentTarget;
+            const ok = await confirmDialog({
+              title: "清理界面缓存",
+              body: [
+                "仅清理主窗口内置 WebView2 的磁盘 HTTP 缓存与 CacheStorage。",
+                "绝不会删除 Cookie、Steam 登录凭证、规则、设置、备份或日志。",
+              ],
+              confirmText: "清理缓存",
+            });
+            if (!ok) return;
+            await ctx.run(node, async () => {
+              const res = await api.post("/settings/clear-cache", { confirm: true });
+              toast(`已清理界面缓存（${res?.cleared ?? 0} 个目录）。`, "ok");
+            });
+          },
+          { kind: "ghost", disabled: store.state?.shell?.window === false },
+        ),
+      ),
       el("h2", { text: "按区块重置" }),
       el("div", { class: "button-row" }, ...items),
     );

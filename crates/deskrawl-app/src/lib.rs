@@ -80,3 +80,66 @@ pub const UPDATE_DIR: &str = "update";
 pub const ITEM_CATALOG_CACHE: &str = "item-catalog.json";
 /// 物品图标缓存在数据目录 `runtime` 下的子目录名。
 pub const ITEM_ICONS_DIR: &str = "item-icons";
+
+/// 托盘菜单只读状态摘要的纯函数格式化（M10c）。
+///
+/// 仅使用应用内存缓存，绝不触发新网络请求。
+pub fn format_tray_summary(
+    connected: bool,
+    area: Option<&str>,
+    managed_status: Option<&str>,
+    round: u64,
+    locked: usize,
+    processed: usize,
+) -> (String, String) {
+    let game_line = if !connected {
+        "游戏：未连接".to_owned()
+    } else {
+        let scene = match area {
+            Some("Town") => "主城",
+            Some("Combat") => "战斗中",
+            Some("Loading" | "Transition") => "切换中",
+            Some(other) if !other.is_empty() => other,
+            _ => "已连接",
+        };
+        format!("游戏：{scene}")
+    };
+    let managed_line = match managed_status {
+        None | Some("idle") => "托管：空闲".to_owned(),
+        Some("paused") => format!("托管：暂停（第 {round} 轮，锁 {locked} / 处 {processed}）"),
+        Some("stopped") => format!("托管：已停止（第 {round} 轮，锁 {locked} / 处 {processed}）"),
+        Some(_) => format!("托管：运行中第 {round} 轮（锁 {locked} / 处 {processed}）"),
+    };
+    (game_line, managed_line)
+}
+
+/// 仅清理主窗口内置 WebView2 数据目录中的磁盘 HTTP 缓存与 CacheStorage（M10c）。
+///
+/// 绝不删除 Cookie、Steam 登录凭证（`steam-session.bin`）、规则、设置、备份或日志。
+pub fn clear_webview2_disk_cache(webview_data_dir: &std::path::Path) -> Result<usize, String> {
+    const CACHE_SUBDIRS: [&str; 4] = [
+        "EBWebView/Default/Cache",
+        "EBWebView/Default/Code Cache",
+        "EBWebView/Default/GPUCache",
+        "EBWebView/Default/Service Worker/CacheStorage",
+    ];
+    let mut cleared = 0usize;
+    for rel in CACHE_SUBDIRS {
+        let target = webview_data_dir.join(rel);
+        if !target.exists() {
+            continue;
+        }
+        // 仅允许删除位于 webview_data_dir 内部的缓存子目录内容。
+        let canon_root = std::fs::canonicalize(webview_data_dir)
+            .map_err(|e| format!("无法访问界面缓存根目录：{e}"))?;
+        let canon_target =
+            std::fs::canonicalize(&target).map_err(|e| format!("无法访问缓存目录 {rel}：{e}"))?;
+        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+            return Err(format!("缓存路径越界，已拒绝：{rel}"));
+        }
+        std::fs::remove_dir_all(&canon_target)
+            .map_err(|e| format!("清理缓存目录 {rel} 失败：{e}"))?;
+        cleared += 1;
+    }
+    Ok(cleared)
+}

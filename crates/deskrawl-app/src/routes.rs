@@ -39,6 +39,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/game/connect", post(game_connect))
         .route("/game/disconnect", post(game_disconnect))
         .route("/game/refresh", post(game_refresh))
+        .route("/game/launch", post(game_launch))
+        .route("/game/close", post(game_close))
         .route("/game/snapshot", get(game_snapshot))
         .route("/catalog", get(catalog))
         .route("/catalog/icon/{asset}", get(catalog_icon))
@@ -56,6 +58,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(settings_get).post(settings_post))
         .route("/settings/reset", post(settings_reset))
         .route("/settings/open-folder", post(open_folder))
+        .route("/settings/clear-cache", post(settings_clear_cache))
         .route("/logs", get(logs))
         .route("/window/activate", post(window_activate))
         .route("/window/hotkey-capture", post(window_hotkey_capture))
@@ -217,6 +220,22 @@ async fn game_disconnect(State(app): AppState) -> ApiResult {
 
 async fn game_refresh(State(app): AppState) -> ApiResult {
     accepted(&app.start_refresh()?)
+}
+
+async fn game_launch(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    if !boolean(&map, "confirm")? {
+        return Err(AppError::InvalidRequest("必须传 confirm: true".to_owned()));
+    }
+    ok(&app.launch_game()?)
+}
+
+async fn game_close(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    if !boolean(&map, "confirm")? {
+        return Err(AppError::InvalidRequest("必须传 confirm: true".to_owned()));
+    }
+    ok(&app.close_game()?)
 }
 
 async fn game_snapshot(State(app): AppState) -> ApiResult {
@@ -543,6 +562,14 @@ async fn open_folder(State(app): AppState) -> ApiResult {
         .open_folder(&root)
         .map_err(AppError::Internal)?;
     ok(&json!({ "ok": true }))
+}
+
+async fn settings_clear_cache(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    if !boolean(&map, "confirm")? {
+        return Err(AppError::InvalidRequest("必须传 confirm: true".to_owned()));
+    }
+    ok(&app.clear_cache()?)
 }
 
 // ---- 日志与窗口 ----

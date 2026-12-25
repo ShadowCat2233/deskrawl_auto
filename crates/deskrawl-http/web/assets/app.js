@@ -1,7 +1,7 @@
 // 页面入口：全局状态、标签页、顶部连接栏与事件订阅。
 
 import * as api from "./api.js";
-import { button, el, icon, replace, toast } from "./dom.js";
+import { button, confirmDialog, el, icon, replace, toast } from "./dom.js";
 import { documentWarnings, errorSummary, gameStatusText } from "./logic.js";
 import { createInventory } from "./view-inventory.js";
 import { createRules } from "./view-rules.js";
@@ -156,6 +156,27 @@ function renderGameBar() {
       button("断开", (e) => ctx.run(e.currentTarget, () => api.post("/game/disconnect")), {
         disabled: busy,
       }),
+      button(
+        "关闭游戏",
+        async (e) => {
+          const node = e.currentTarget;
+          const ok = await confirmDialog({
+            title: "关闭游戏",
+            body: [
+              "将向已连接的游戏主窗口发送正常关闭消息（WM_CLOSE），不会强制结束进程。",
+              "若存档系统正在保存，后端会拒绝关闭以保护存档。",
+            ],
+            confirmText: "发送关闭请求",
+            danger: true,
+          });
+          if (!ok) return;
+          await ctx.run(node, async () => {
+            await api.post("/game/close", { confirm: true });
+            toast("已向游戏窗口发送正常关闭请求。", "ok");
+          });
+        },
+        { kind: "danger-ghost", disabled: busy },
+      ),
     );
   } else {
     parts.push(
@@ -164,6 +185,15 @@ function renderGameBar() {
         kind: "primary",
         disabled: busy || game.status === "connecting",
       }),
+      button(
+        "启动游戏",
+        (e) =>
+          ctx.run(e.currentTarget, async () => {
+            const res = await api.post("/game/launch", { confirm: true });
+            toast(res?.message || "已发送启动请求。", "ok");
+          }),
+        { disabled: busy },
+      ),
     );
   }
   if (store.events !== "open") {

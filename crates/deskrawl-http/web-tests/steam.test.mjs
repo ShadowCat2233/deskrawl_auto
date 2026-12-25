@@ -132,6 +132,18 @@ describe("preview, quotes and listings", () => {
     assert.ok(text.includes("中位价 3.00"));
     const warnings = previewWarnings({ first_sale: true, items: [line] });
     assert.equal(warnings.length, 2);
+    const mismatch = previewWarnings({
+      currency: 1,
+      currency_label: "美元 (USD)",
+      reference_currency: 23,
+      currency_mismatch: true,
+      account_match: "mismatch",
+      account_match_detail: "游戏账号与 Steam 登录账号不一致",
+      items: [],
+    });
+    assert.equal(mismatch.length, 2);
+    assert.match(mismatch[0], /美元 \(USD\)/);
+    assert.match(mismatch[1], /不一致/);
     assert.deepEqual(previewWarnings({ first_sale: false, items: [{ ...line, warning: null }] }), []);
   });
 

@@ -472,3 +472,38 @@ fn base_url_must_be_steamcommunity() {
         Err(SteamError::InvalidInput(_))
     ));
 }
+
+#[tokio::test]
+async fn wallet_info_parses_real_currency_and_rejects_bad_rates() {
+    let mock = MockSteam::start().await;
+    mock.handle(|req| match (req.method.as_str(), req.path()) {
+        ("GET", "/market/") => Reply {
+            status: 200,
+            headers: vec![("Content-Type".to_owned(), "text/html; charset=utf-8".to_owned())],
+            body: br#"<html><script>var g_rgWalletInfo = {"wallet_currency":1,"wallet_fee_percent":"0.05","wallet_publisher_fee_percent_default":"0.12","wallet_fee_minimum":"2","wallet_market_minimum":"1"};</script></html>"#.to_vec(),
+        },
+        _ => Reply::status(404),
+    });
+    let wallet = client(&mock).wallet_info(&session()).await.unwrap();
+    assert_eq!(wallet.currency, 1);
+    assert!((wallet.publisher_fee - 0.12).abs() < 1e-9);
+    assert_eq!(wallet.min_fee, 2);
+    assert!(wallet.policy_for_item(Some(0.08)).is_ok());
+    assert!(wallet.policy_for_item(Some(0.9)).is_err());
+
+    let bad = MockSteam::start().await;
+    bad.handle(|_| Reply {
+        status: 200,
+        headers: vec![("Content-Type".to_owned(), "text/html; charset=utf-8".to_owned())],
+        body: br#"<html><script>var g_rgWalletInfo = {"wallet_currency":1,"wallet_fee_percent":"0.9","wallet_publisher_fee_percent_default":"0.1"};</script></html>"#.to_vec(),
+    });
+    let err = client(&bad).wallet_info(&session()).await.unwrap_err();
+    assert_clean(&err);
+    assert!(matches!(
+        err,
+        SteamError::Parse {
+            endpoint: "market_wallet",
+            ..
+        }
+    ));
+}

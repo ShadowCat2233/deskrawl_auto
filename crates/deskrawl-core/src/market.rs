@@ -65,6 +65,55 @@ fn to_ppm(rate: f64, name: &str) -> Result<u64, String> {
     Ok(ppm)
 }
 
+/// 动态费率策略（M10c）：除比例费率外，支持 Steam 下发的最低手续费与货币最小步长。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeePolicy {
+    /// Steam 与游戏手续费率。
+    pub rates: FeeRates,
+    /// 单项最低手续费（最小货币单位，默认 1）。
+    pub min_fee: u64,
+    /// 货币最小步长（最小货币单位，默认 1）。
+    pub increment: u64,
+}
+
+impl Default for FeePolicy {
+    fn default() -> Self {
+        Self {
+            rates: FeeRates::DEFAULT,
+            min_fee: 1,
+            increment: 1,
+        }
+    }
+}
+
+/// 常见 Steam 钱包货币 ID 的中文显示名。
+pub fn currency_label(currency: u32) -> String {
+    match currency {
+        1 => "美元 (USD)".to_owned(),
+        2 => "英镑 (GBP)".to_owned(),
+        3 => "欧元 (EUR)".to_owned(),
+        4 => "瑞士法郎 (CHF)".to_owned(),
+        5 => "卢布 (RUB)".to_owned(),
+        7 => "巴西雷亚尔 (BRL)".to_owned(),
+        8 => "日元 (JPY)".to_owned(),
+        9 => "挪威克朗 (NOK)".to_owned(),
+        11 => "马来西亚林吉特 (MYR)".to_owned(),
+        12 => "菲律宾比索 (PHP)".to_owned(),
+        13 => "新加坡元 (SGD)".to_owned(),
+        14 => "泰铢 (THB)".to_owned(),
+        17 => "土耳其里拉 (TRY)".to_owned(),
+        20 => "加元 (CAD)".to_owned(),
+        21 => "澳元 (AUD)".to_owned(),
+        22 => "新西兰元 (NZD)".to_owned(),
+        23 => "人民币 (CNY)".to_owned(),
+        24 => "印度卢比 (INR)".to_owned(),
+        28 => "韩元 (KRW)".to_owned(),
+        30 => "港币 (HKD)".to_owned(),
+        31 => "新台币 (TWD)".to_owned(),
+        other => format!("货币 #{other}"),
+    }
+}
+
 /// 一次换算的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct FeeBreakdown {
@@ -78,44 +127,73 @@ pub struct FeeBreakdown {
     pub buyer: u64,
 }
 
-fn fee(seller: u64, ppm: u64) -> u64 {
+fn fee_with_min(seller: u64, ppm: u64, min_fee: u64) -> u64 {
     let raw = u128::from(seller) * u128::from(ppm) / u128::from(RATE_SCALE);
     // seller 不超过 MAX_PRICE、费率不超过 0.5，结果小于 seller，可以安全转换。
-    u64::try_from(raw).unwrap_or(u64::MAX).max(1)
+    u64::try_from(raw).unwrap_or(u64::MAX).max(min_fee.max(1))
 }
 
-/// 由卖家实得计算两项手续费与买家支付价。`seller` 为 0 或超过 [`MAX_PRICE`] 时返回 `None`。
-pub fn buyer_price(seller: u64, rates: FeeRates) -> Option<FeeBreakdown> {
+/// 按动态费率策略由卖家实得计算两项手续费与买家支付价。
+pub fn buyer_price_with_policy(seller: u64, policy: FeePolicy) -> Option<FeeBreakdown> {
     if seller == 0 || seller > MAX_PRICE {
         return None;
     }
-    let steam_fee = fee(seller, rates.steam_ppm);
-    let publisher_fee = fee(seller, rates.publisher_ppm);
+    let step = policy.increment.max(1);
+    if !seller.is_multiple_of(step) {
+        return None;
+    }
+    let steam_fee = fee_with_min(seller, policy.rates.steam_ppm, policy.min_fee);
+    let publisher_fee = fee_with_min(seller, policy.rates.publisher_ppm, policy.min_fee);
     Some(FeeBreakdown {
         seller,
         steam_fee,
         publisher_fee,
-        buyer: seller + steam_fee + publisher_fee,
+        buyer: seller.checked_add(steam_fee)?.checked_add(publisher_fee)?,
     })
+}
+
+/// 按动态费率策略由目标买家价反推最大的合法卖家实得（满足 `seller` 是步长整数倍且买家价 ≤ `buyer`）。
+pub fn seller_price_with_policy(buyer: u64, policy: FeePolicy) -> Option<FeeBreakdown> {
+    let step = policy.increment.max(1);
+    let lowest = buyer_price_with_policy(step, policy)?;
+    if buyer < lowest.buyer {
+        return None;
+    }
+    let max_units = buyer.min(MAX_PRICE) / step;
+    let (mut low, mut high) = (1u64, max_units);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        match buyer_price_with_policy(mid * step, policy) {
+            Some(b) if b.buyer <= buyer => low = mid,
+            _ => high = mid - 1,
+        }
+    }
+    buyer_price_with_policy(low * step, policy)
+}
+
+/// 由卖家实得计算两项手续费与买家支付价。`seller` 为 0 或超过 [`MAX_PRICE`] 时返回 `None`。
+pub fn buyer_price(seller: u64, rates: FeeRates) -> Option<FeeBreakdown> {
+    buyer_price_with_policy(
+        seller,
+        FeePolicy {
+            rates,
+            min_fee: 1,
+            increment: 1,
+        },
+    )
 }
 
 /// 由目标买家价反推：换算出的买家价不超过 `buyer` 的最大卖家实得。买家价低于卖家实得为 1
 /// 时的买家价（至少 3）时返回 `None`。
 pub fn seller_price(buyer: u64, rates: FeeRates) -> Option<FeeBreakdown> {
-    let lowest = buyer_price(1, rates)?;
-    if buyer < lowest.buyer {
-        return None;
-    }
-    // 买家价随卖家实得严格递增，二分查找满足条件的最大值。
-    let (mut low, mut high) = (1u64, buyer.min(MAX_PRICE));
-    while low < high {
-        let mid = low + (high - low).div_ceil(2);
-        match buyer_price(mid, rates) {
-            Some(b) if b.buyer <= buyer => low = mid,
-            _ => high = mid - 1,
-        }
-    }
-    buyer_price(low, rates)
+    seller_price_with_policy(
+        buyer,
+        FeePolicy {
+            rates,
+            min_fee: 1,
+            increment: 1,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -195,6 +273,23 @@ mod tests {
             FeeRates::from_fractions(0.05, 0.10).unwrap(),
             FeeRates::DEFAULT
         );
+    }
+
+    #[test]
+    fn fee_policy_respects_min_fee_and_increment() {
+        let policy = FeePolicy {
+            rates: FeeRates::DEFAULT,
+            min_fee: 5,
+            increment: 100,
+        };
+        assert_eq!(buyer_price_with_policy(50, policy), None);
+        let b = buyer_price_with_policy(100, policy).unwrap();
+        assert_eq!((b.steam_fee, b.publisher_fee, b.buyer), (5, 10, 115));
+        assert_eq!(seller_price_with_policy(114, policy), None);
+        assert_eq!(seller_price_with_policy(229, policy).unwrap().seller, 100);
+        assert_eq!(seller_price_with_policy(230, policy).unwrap().seller, 200);
+        assert_eq!(currency_label(23), "人民币 (CNY)");
+        assert_eq!(currency_label(999), "货币 #999");
     }
 
     #[test]

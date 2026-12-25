@@ -16,6 +16,7 @@ use crate::model::{
     parse_quote,
 };
 use crate::session::SteamSession;
+use crate::wallet::{WalletInfo, parse_wallet_info};
 
 /// 库存最多读取的页数。
 pub const MAX_INVENTORY_PAGES: u32 = 10;
@@ -165,6 +166,34 @@ impl SteamClient {
             Err(SteamError::SessionInvalid) => Ok(false),
             Err(other) => Err(other),
         }
+    }
+
+    /// 只读请求 `steamcommunity.com/market/` 页面并解析账号真实钱包币种与动态费率（M10c）。
+    pub async fn wallet_info(&self, session: &SteamSession) -> Result<WalletInfo, SteamError> {
+        let url = self.url("market/")?;
+        let request = self.inner.http.get(url);
+        let (status, body) = self
+            .send(
+                "market_wallet",
+                request,
+                Auth::Session(session),
+                MAX_BODY_BYTES,
+            )
+            .await?;
+        if status != StatusCode::OK {
+            return Err(SteamError::Http {
+                endpoint: "market_wallet",
+                status: status.as_u16(),
+            });
+        }
+        let html = std::str::from_utf8(&body).map_err(|_| SteamError::Parse {
+            endpoint: "market_wallet",
+            reason: "响应不是 UTF-8".to_owned(),
+        })?;
+        parse_wallet_info(html).map_err(|reason| SteamError::Parse {
+            endpoint: "market_wallet",
+            reason,
+        })
     }
 
     async fn inventory_page(

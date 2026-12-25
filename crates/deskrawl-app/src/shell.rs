@@ -57,9 +57,32 @@ fn send(proxy: &SharedProxy, event: UserEvent) {
     let _ = proxy.send_event(event);
 }
 
+/// 托盘句柄及只读摘要菜单项（M10c，每 2 秒仅从内存缓存刷新，不发网络请求）。
+pub struct TrayHandle {
+    _tray: TrayIcon,
+    game_summary: MenuItem,
+    managed_summary: MenuItem,
+}
+
+impl TrayHandle {
+    /// 更新只读禁用态的状态摘要文本。
+    pub fn update_summary(&self, game_line: &str, managed_line: &str) {
+        self.game_summary.set_text(game_line);
+        self.managed_summary.set_text(managed_line);
+    }
+}
+
 /// 创建托盘图标与菜单，并把菜单与单击事件转发到事件循环。
-pub fn create_tray(proxy: EventLoopProxy<UserEvent>) -> Result<TrayIcon, String> {
+pub fn create_tray(proxy: EventLoopProxy<UserEvent>) -> Result<TrayHandle, String> {
     let menu = Menu::new();
+    let game_summary = MenuItem::with_id("summary_game", "游戏：未连接", false, None);
+    let managed_summary = MenuItem::with_id("summary_managed", "托管：空闲", false, None);
+    menu.append(&game_summary)
+        .map_err(|e| format!("无法创建托盘菜单：{e}"))?;
+    menu.append(&managed_summary)
+        .map_err(|e| format!("无法创建托盘菜单：{e}"))?;
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| format!("无法创建托盘菜单：{e}"))?;
     for (index, (id, text, _)) in MENU.iter().enumerate() {
         if index == MENU.len() - 1 {
             menu.append(&PredefinedMenuItem::separator())
@@ -95,7 +118,11 @@ pub fn create_tray(proxy: EventLoopProxy<UserEvent>) -> Result<TrayIcon, String>
             send(&shared, UserEvent::Tray(TrayAction::Toggle));
         }
     }));
-    Ok(tray)
+    Ok(TrayHandle {
+        _tray: tray,
+        game_summary,
+        managed_summary,
+    })
 }
 
 /// 把 [`Hotkey`] 转为 `global-hotkey` 的表示。

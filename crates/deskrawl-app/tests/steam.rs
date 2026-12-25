@@ -75,6 +75,11 @@ fn inventory_reply() -> Reply {
 /// 库存、行情、出售（assetid 2 等待手机确认，3 被拒绝）、挂单与撤单的模拟应答。
 fn market_handler(req: &mock::Request) -> Reply {
     match (req.method.as_str(), req.path()) {
+        ("GET", "/market/") => Reply {
+            status: 200,
+            headers: vec![("Content-Type".to_owned(), "text/html; charset=utf-8".to_owned())],
+            body: br#"<script>var g_rgWalletInfo = {"wallet_currency":23,"wallet_fee_percent":"0.05","wallet_publisher_fee_percent_default":"0.10","wallet_fee_minimum":"1","wallet_market_minimum":"1"};</script>"#.to_vec(),
+        },
         ("GET", path) if path == format!("/inventory/{ID}/{STEAM_APP_ID}/2") => inventory_reply(),
         ("GET", "/market/priceoverview/") => Reply::json(&json!({
             "success": true, "lowest_price": "¥ 1.10", "median_price": "¥ 1.20", "volume": "12"
@@ -298,6 +303,21 @@ fn inventory_quotes_and_preview() {
     assert_eq!(quote_requests.len(), 1);
     assert_eq!(quote_requests[0].header("cookie"), None);
 
+    // M10c：未核验钱包币种前拒绝预览与上架。
+    h.post(
+        "/api/v1/auction/preview",
+        &json!({"items": [{"assetid": "1", "buyer_price": 115}]}),
+    )
+    .assert_error(409, "steam_not_ready");
+
+    // 检查会话同时完成钱包核验。
+    let checked = h.get("/api/v1/steam/state?check=1");
+    assert_eq!(checked.status, 200, "{}", checked.text());
+    let checked = checked.json();
+    assert_eq!(checked["wallet_verified"], true);
+    assert_eq!(checked["wallet_currency"], 23);
+    assert_eq!(checked["account_match"], "unchecked");
+
     let preview = h.post(
         "/api/v1/auction/preview",
         &json!({"items": [{"assetid": "1", "buyer_price": 115}, {"assetid": "3", "buyer_price": 50}]}),
@@ -341,6 +361,7 @@ fn sell_flow_receipts_and_first_sale_rule() {
     login(&env);
     env.mock.handle(market_handler);
     assert_eq!(h.get("/api/v1/steam/inventory").status, 200);
+    assert_eq!(h.get("/api/v1/steam/state?check=1").status, 200);
     let one = json!([{"assetid": "1", "buyer_price": 115}]);
     h.post(
         "/api/v1/auction/start",

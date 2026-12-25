@@ -170,6 +170,8 @@ struct Inner {
     write_blocker: Option<String>,
     /// 最近一次读到的写入前置状态。
     save_state: Option<Result<deskrawl_game::SaveState, String>>,
+    /// 最近一次观察到的游戏场景（仅内存缓存，供托盘摘要每 2 秒读取）。
+    last_area: Option<String>,
     update: update::UpdateState,
     shell: ShellStatus,
 }
@@ -399,6 +401,7 @@ impl App {
                 session: 0,
                 write_blocker: None,
                 save_state: None,
+                last_area: None,
                 update: update::UpdateState::default(),
                 shell: ShellStatus::default(),
             }),
@@ -791,12 +794,119 @@ impl App {
             inner.monitor_error = None;
             inner.write_blocker = None;
             inner.save_state = None;
+            inner.last_area = None;
             if let Some(package) = inner.adapt.package.as_mut() {
                 package.runtime_verified = false;
             }
         }
         self.publish_state();
         Ok(())
+    }
+
+    /// 通过 Steam 协议启动游戏（M10c；AppID 来自本机 `appmanifest_*.acf`，不写死）。
+    pub fn launch_game(&self) -> Result<Value, AppError> {
+        let connected = matches!(self.inner().game, GameState::Connected { .. });
+        if connected {
+            return Ok(json!({
+                "ok": true,
+                "already_running": true,
+                "message": "游戏已在运行",
+            }));
+        }
+        let app_id = self
+            .backend
+            .steam_app_id()
+            .ok_or_else(|| AppError::NotFound("无法从本机 Steam 清单读取游戏 AppID".to_owned()))?;
+        self.desktop
+            .launch_steam_game(app_id)
+            .map_err(AppError::Internal)?;
+        self.log(
+            "game",
+            "launch",
+            format!("已请求通过 Steam 启动游戏（AppID {app_id}）"),
+            json!({ "app_id": app_id }),
+        );
+        Ok(json!({
+            "ok": true,
+            "already_running": false,
+            "app_id": app_id,
+            "message": "已发送启动请求",
+        }))
+    }
+
+    /// 向已连接的游戏主窗口发送 `WM_CLOSE` 正常关闭（M10c；保存中拒绝，绝不强杀）。
+    pub fn close_game(&self) -> Result<Value, AppError> {
+        let pid = match self.inner().game {
+            GameState::Connected { pid, .. } => pid,
+            _ => return Err(AppError::NotConnected),
+        };
+        if let Ok(save) = self.backend.save_state()
+            && save.saving
+        {
+            return Err(AppError::Conflict(
+                "存档系统正在保存，请等待保存完成后再关闭游戏".to_owned(),
+            ));
+        }
+        self.desktop
+            .close_game_window(pid)
+            .map_err(AppError::Internal)?;
+        self.log(
+            "game",
+            "close",
+            format!("已向游戏窗口发送正常关闭请求（PID {pid}）"),
+            json!({ "pid": pid }),
+        );
+        Ok(json!({ "ok": true, "pid": pid }))
+    }
+
+    /// 清理主窗口内置 WebView2 磁盘缓存（M10c；`--no-window` 模式返回 410）。
+    pub fn clear_cache(&self) -> Result<Value, AppError> {
+        let result = self
+            .desktop
+            .clear_webview_cache()
+            .ok_or_else(|| AppError::Disabled("无窗口模式下没有内置界面缓存".to_owned()))?;
+        let cleared = result.map_err(AppError::Internal)?;
+        self.log(
+            "settings",
+            "clear_cache",
+            format!("已清理内置界面磁盘缓存（{cleared} 个目录）"),
+            json!({ "cleared": cleared }),
+        );
+        Ok(json!({ "ok": true, "cleared": cleared }))
+    }
+
+    /// 供托盘菜单每 2 秒刷新的只读状态摘要（仅读取内存缓存，绝不发网络请求）。
+    pub fn tray_summary(&self) -> (String, String) {
+        let (connected, area) = {
+            let inner = self.inner();
+            (
+                matches!(inner.game, GameState::Connected { .. }),
+                inner.last_area.clone(),
+            )
+        };
+        let slot = lock(&self.managed);
+        let state = &slot.machine().state;
+        let round = state.round.as_ref().map_or(state.rounds, |r| r.number);
+        let locked = state.round.as_ref().map_or(0, |r| r.locked.len());
+        let processed = state
+            .round
+            .as_ref()
+            .and_then(|r| r.verification.as_ref())
+            .map_or(0, |v| v.processed as usize);
+        let status = match state.status {
+            deskrawl_managed::Status::Idle => "idle",
+            deskrawl_managed::Status::Paused => "paused",
+            deskrawl_managed::Status::Stopped => "stopped",
+            _ => "running",
+        };
+        crate::format_tray_summary(
+            connected,
+            area.as_deref(),
+            Some(status),
+            round,
+            locked,
+            processed,
+        )
     }
 
     fn connected_session(&self) -> Option<u64> {

@@ -139,7 +139,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | GET | `/api/v1/events` | M6 | SSE：state、operation、log 等事件；M7 增加 `receipt` |
 | POST | `/api/v1/game/connect`、`/game/disconnect` | M6 | `{pid?}` → 202 |
 | GET | `/api/v1/game/snapshot` | M6 | 背包、仓库、角色快照 |
-| POST | `/api/v1/game/launch`、`/game/close` | M7 | `{confirm:true}` → 202 |
+| POST | `/api/v1/game/launch`、`/game/close` | M10c | `{confirm:true}`：通过 `steam://rungameid/<AppID>` 启动或向主窗口发 `WM_CLOSE`（保存中拒绝） |
 | GET | `/api/v1/catalog` | M5 | 装备、词条、部位、词条池；M10a 增加 `rarity_colors`（品质配色）与 `categories`（非装备细分类列表） |
 | GET | `/api/v1/catalog/icon/{asset}` | M10a | 运行时提取的物品图标 PNG（需令牌，严格校验合法资源名并拒绝路径穿越，缺失返回 404） |
 | GET | `/api/v1/rules` | M5 | 规则列表 |
@@ -166,6 +166,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | GET/POST | `/api/v1/settings` | M6 | 助手设置 |
 | POST | `/api/v1/settings/reset` | M6 | `{section}`，先备份再重置 |
 | POST | `/api/v1/settings/open-folder` | M6 | 只打开固定数据目录，不接受路径参数 |
+| POST | `/api/v1/settings/clear-cache` | M10c | `{confirm:true}`：仅清理主窗口 WebView2 磁盘缓存（不动凭证与用户数据）；无窗口模式返回 410 |
 | GET | `/api/v1/logs` | M6 | `?category&query&before&limit` 分页 |
 | GET/POST | `/api/v1/update`、`/update/check`、`/update/install` | M9a | 已实现，见第 11 节 |
 | POST | `/api/v1/window/draft`、`/window/activate` | M6 | 仅窗口模式 |

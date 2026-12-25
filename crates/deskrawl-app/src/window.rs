@@ -59,14 +59,20 @@ pub fn webview2_available() -> bool {
 pub struct ShellDesktop {
     proxy: Option<EventLoopProxy<UserEvent>>,
     capture: Arc<Capture>,
+    webview_data: Option<PathBuf>,
 }
 
 impl ShellDesktop {
     /// 窗口模式。
-    pub fn windowed(proxy: EventLoopProxy<UserEvent>, capture: Arc<Capture>) -> Self {
+    pub fn windowed(
+        proxy: EventLoopProxy<UserEvent>,
+        capture: Arc<Capture>,
+        webview_data: PathBuf,
+    ) -> Self {
         Self {
             proxy: Some(proxy),
             capture,
+            webview_data: Some(webview_data),
         }
     }
 
@@ -75,6 +81,7 @@ impl ShellDesktop {
         Self {
             proxy: None,
             capture: Arc::default(),
+            webview_data: None,
         }
     }
 }
@@ -117,6 +124,11 @@ impl Desktop for ShellDesktop {
         if let Some(proxy) = &self.proxy {
             let _ = proxy.send_event(UserEvent::CloseSteamLogin);
         }
+    }
+
+    fn clear_webview_cache(&self) -> Option<Result<usize, String>> {
+        let dir = self.webview_data.as_ref()?;
+        Some(deskrawl_app::clear_webview2_disk_cache(dir))
     }
 }
 
@@ -310,6 +322,7 @@ pub fn run(
             app.steam_login_closed();
         }
     };
+    let mut next_tray_refresh = std::time::Instant::now();
 
     event_loop.run_return(|event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -369,6 +382,21 @@ pub fn run(
                 close_login(&mut login);
             } else if *control_flow == ControlFlow::Wait {
                 *control_flow = ControlFlow::WaitUntil(window.next_poll());
+            }
+        }
+        if let Some(handle) = &tray {
+            let now = std::time::Instant::now();
+            if now >= next_tray_refresh {
+                let (game_line, managed_line) = app.tray_summary();
+                handle.update_summary(&game_line, &managed_line);
+                next_tray_refresh = now + Duration::from_secs(2);
+            }
+            if *control_flow == ControlFlow::Wait {
+                *control_flow = ControlFlow::WaitUntil(next_tray_refresh);
+            } else if let ControlFlow::WaitUntil(deadline) = *control_flow
+                && next_tray_refresh < deadline
+            {
+                *control_flow = ControlFlow::WaitUntil(next_tray_refresh);
             }
         }
     });

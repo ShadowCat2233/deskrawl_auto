@@ -27,6 +27,7 @@ mod http;
 mod model;
 mod price;
 mod session;
+mod wallet;
 
 pub use client::{
     INVENTORY_PAGE_SIZE, MAX_INVENTORY_PAGES, OfflineProbe, SteamClient, SteamConfig,
@@ -36,3 +37,4 @@ pub use http::{BACKOFF, MAX_REDIRECTS, MIN_INTERVAL, STEAM_BASE, STEAM_HOST, Tls
 pub use model::{Listing, Quote, SellOutcome, SteamInventory, SteamItem, SteamTag};
 pub use price::{parse_price, parse_volume};
 pub use session::{LOGIN_COOKIE, SESSION_COOKIE, SESSION_SCHEMA, SteamId, SteamSession};
+pub use wallet::{WalletInfo, parse_wallet_info, parse_wallet_json};

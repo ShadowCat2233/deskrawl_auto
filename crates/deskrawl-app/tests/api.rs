@@ -10,12 +10,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 53] = [
+const ENDPOINTS: [(&str, &str); 56] = [
     ("GET", "/api/v1/state"),
     ("GET", "/api/v1/events"),
     ("POST", "/api/v1/game/connect"),
     ("POST", "/api/v1/game/disconnect"),
     ("POST", "/api/v1/game/refresh"),
+    ("POST", "/api/v1/game/launch"),
+    ("POST", "/api/v1/game/close"),
     ("GET", "/api/v1/game/snapshot"),
     ("GET", "/api/v1/catalog"),
     ("GET", "/api/v1/catalog/icon/fake"),
@@ -36,6 +38,7 @@ const ENDPOINTS: [(&str, &str); 53] = [
     ("POST", "/api/v1/settings"),
     ("POST", "/api/v1/settings/reset"),
     ("POST", "/api/v1/settings/open-folder"),
+    ("POST", "/api/v1/settings/clear-cache"),
     ("GET", "/api/v1/logs"),
     ("POST", "/api/v1/window/activate"),
     ("POST", "/api/v1/window/hotkey-capture"),
@@ -1249,4 +1252,71 @@ fn catalog_icon_serves_png_and_rejects_traversal() {
             res.status
         );
     }
+}
+
+#[test]
+fn game_launch_close_clear_cache_and_tray_summary() {
+    let h = Harness::start("m10c-ops");
+
+    // 必须带 confirm: true。
+    h.post("/api/v1/game/launch", &json!({}))
+        .assert_error(400, "invalid_request");
+    h.post("/api/v1/game/launch", &json!({"confirm": false}))
+        .assert_error(400, "invalid_request");
+    h.post("/api/v1/game/close", &json!({}))
+        .assert_error(400, "invalid_request");
+    h.post("/api/v1/settings/clear-cache", &json!({}))
+        .assert_error(400, "invalid_request");
+
+    // 无窗口模式下 clear-cache 返回 410 disabled。
+    h.post("/api/v1/settings/clear-cache", &json!({"confirm": true}))
+        .assert_error(410, "disabled");
+
+    // 未连接时 close 返回 409 not_connected。
+    h.post("/api/v1/game/close", &json!({"confirm": true}))
+        .assert_error(409, "not_connected");
+
+    // 连接后：保存中拒绝 close；launch 返回 already_running。
+    h.connect();
+    let launch = h.post("/api/v1/game/launch", &json!({"confirm": true}));
+    assert_eq!(launch.status, 200, "{}", launch.text());
+    assert_eq!(launch.json()["already_running"], true);
+
+    h.backend.saving.store(true, Ordering::SeqCst);
+    h.post("/api/v1/game/close", &json!({"confirm": true}))
+        .assert_error(409, "conflict");
+    h.backend.saving.store(false, Ordering::SeqCst);
+
+    // 磁盘缓存清理只删缓存目录，绝不动 Cookies / steam-session.bin。
+    let web_dir = h.dir.path().join("fake-webview");
+    let cache_dir = web_dir.join("EBWebView/Default/Cache");
+    let cookie_file = web_dir.join("EBWebView/Default/Network/Cookies");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(cookie_file.parent().unwrap()).unwrap();
+    std::fs::write(cache_dir.join("f_0001"), b"cached").unwrap();
+    std::fs::write(&cookie_file, b"keep-me").unwrap();
+    let cleared = deskrawl_app::clear_webview2_disk_cache(&web_dir).unwrap();
+    assert_eq!(cleared, 1);
+    assert!(!cache_dir.exists());
+    assert_eq!(std::fs::read(&cookie_file).unwrap(), b"keep-me");
+
+    // 托盘状态摘要纯函数格式化。
+    assert_eq!(
+        deskrawl_app::format_tray_summary(false, None, Some("idle"), 0, 0, 0),
+        ("游戏：未连接".to_owned(), "托管：空闲".to_owned())
+    );
+    assert_eq!(
+        deskrawl_app::format_tray_summary(true, Some("Town"), Some("running"), 3, 2, 5),
+        (
+            "游戏：主城".to_owned(),
+            "托管：运行中第 3 轮（锁 2 / 处 5）".to_owned()
+        )
+    );
+    assert_eq!(
+        deskrawl_app::format_tray_summary(true, Some("Combat"), Some("paused"), 1, 0, 0),
+        (
+            "游戏：战斗中".to_owned(),
+            "托管：暂停（第 1 轮，锁 0 / 处 0）".to_owned()
+        )
+    );
 }

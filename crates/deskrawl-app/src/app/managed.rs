@@ -1350,6 +1350,7 @@ impl App {
         if inner.session != session {
             return Err(ManagedError::NotConnected);
         }
+        inner.last_area.clone_from(&status.area);
         if let Ok(snapshot) = &snapshot {
             inner.snapshot = Some(snapshot.clone());
         }
