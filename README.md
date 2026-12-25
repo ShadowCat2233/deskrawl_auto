@@ -25,6 +25,7 @@
 7. **日志**页查看保存、导入、设置等操作记录；**设置**页切换物品名称语言、开关自动刷新、打开数据目录或按区块重置。
 8. 托盘与老板键：窗口模式下通知区域有助手图标，菜单可显示/隐藏窗口、连接、断开、刷新或退出。在设置页的“窗口与托盘”中可开启“关闭窗口时隐藏到托盘”，并录制一个老板键（至少含一个修饰键，如 `Ctrl+Alt+D`）来切换窗口显示。
 9. 更新：在设置页填写发布仓库（GitHub 的 `owner/name`）后可检查更新；安装前会验证维护者签名与 SHA-256，安装后自动重新启动（详见 [`docs/release.md`](docs/release.md) 第 5 节）。仓库默认为空，此时不会联网检查。
+10. **Steam**页（窗口模式）：点击“登录 Steam”会打开独立窗口中的 Steam 官方登录页，账号与密码只输入给 Steam，助手只保存加密后的会话（Windows DPAPI）。登录后可读取本游戏的 Steam 库存、查询行情、预览并上架出售（显示卖家实得与手续费，确认后才提交；本数据目录第一次只允许 1 件，上架可能需要在 Steam 手机令牌中确认），以及读取和撤销挂单。每次出售或撤单都生成回执。离线或关闭网络时不会向 Steam 发送任何请求（详见 [`docs/steam-spec.md`](docs/steam-spec.md)）。
 
 常用命令行参数：`--no-window`（不开窗口，只启动本机服务并打印地址，供浏览器打开）、`--port <端口>`、`--data-dir <目录>`、`--game-dir <目录>`、`--offline`。
 
@@ -42,7 +43,7 @@
 | M6 | 桌面窗口与原创前端，发布 v0.1（只读） |
 | M7 | 锁定与解锁（搬移推迟） |
 | M8 | 托管模式：规则锁定 + 由你在游戏中按批量按钮（[`docs/managed-spec.md`](docs/managed-spec.md)，预研见 [`docs/managed-spike.md`](docs/managed-spike.md)） |
-| M9 | Steam 行情、自动更新与发布流程（行情部分预研后暂缓，见 [`docs/steam-spike.md`](docs/steam-spike.md)） |
+| M9 | 自动更新与发布流程；Steam 会话：登录、库存、行情、上架与撤单（[`docs/steam-spec.md`](docs/steam-spec.md)，预研见 [`docs/steam-spike.md`](docs/steam-spike.md)） |
 
 完整说明见 [`docs/roadmap.md`](docs/roadmap.md)，架构见 [`docs/architecture.md`](docs/architecture.md)，本机 API 见 [`docs/api.md`](docs/api.md)，隐私说明见 [`docs/privacy.md`](docs/privacy.md)。
 
@@ -108,6 +109,7 @@ Currently at **M8 (in development)**: on top of M6 (v0.1 pre-release, read-only)
 7. The logs tab lists saved changes; the settings tab switches the item-name language, toggles auto refresh, opens the data folder and resets sections.
 8. Tray and boss key: in window mode the assistant has a notification-area icon whose menu shows/hides the window, connects, disconnects, refreshes or quits. Under settings you can make closing the window hide it to the tray, and record a boss key (at least one modifier, e.g. `Ctrl+Alt+D`) that toggles the window.
 9. Updates: after entering the release repository (GitHub `owner/name`) in settings you can check for updates; the maintainer signature and SHA-256 are verified before installing, and the assistant restarts afterwards (see section 5 of [`docs/release.md`](docs/release.md)). The repository is empty by default, so nothing is checked online.
+10. The Steam tab (window mode): "log in" opens a separate window with the official Steam login page; you type your credentials into Steam only, and the assistant keeps just the encrypted session (Windows DPAPI). Once logged in you can read this game's Steam inventory, look up market prices, preview and list items for sale (seller proceeds and fees are shown and nothing is submitted until you confirm; the very first sale is limited to one item, and listings may need confirming in the Steam Mobile Authenticator), and read or cancel your listings. Every sale or cancellation writes a receipt. Offline, or with network access turned off, nothing is sent to Steam (see [`docs/steam-spec.md`](docs/steam-spec.md)).
 
 Useful flags: `--no-window` (no window; start the local service and print its address for a browser), `--port <port>`, `--data-dir <dir>`, `--game-dir <dir>`, `--offline`.
 
@@ -115,7 +117,7 @@ Rules, settings, backups and logs stay in the local data folder (default `%LOCAL
 
 ### Roadmap
 
-M1 repository skeleton and local HTTP service → M2 data directory and atomic storage → M3 read-only game access → M4 adaptation package tooling → M5 rule engine and catalog → M6 desktop window and original frontend, v0.1 (read-only) → M7 lock and unlock (moving deferred) → M8 managed mode: rule-based locking plus a bulk button you press in the game ([`docs/managed-spec.md`](docs/managed-spec.md); spike: [`docs/managed-spike.md`](docs/managed-spike.md)) → M9 Steam market data, updater and release process (market data is on hold after the spike, see [`docs/steam-spike.md`](docs/steam-spike.md)).
+M1 repository skeleton and local HTTP service → M2 data directory and atomic storage → M3 read-only game access → M4 adaptation package tooling → M5 rule engine and catalog → M6 desktop window and original frontend, v0.1 (read-only) → M7 lock and unlock (moving deferred) → M8 managed mode: rule-based locking plus a bulk button you press in the game ([`docs/managed-spec.md`](docs/managed-spec.md); spike: [`docs/managed-spike.md`](docs/managed-spike.md)) → M9 updater and release process, plus a Steam session for login, inventory, prices, listing and cancelling ([`docs/steam-spec.md`](docs/steam-spec.md); spike: [`docs/steam-spike.md`](docs/steam-spike.md)).
 
 See [`docs/roadmap.md`](docs/roadmap.md) for details (the specification documents are written in Chinese).
 

@@ -80,6 +80,13 @@ All notable changes to this project are documented here. The format follows [Kee
   - `deskrawl-managed`（新 crate）：设置与 `managed` 文档（schema 1）、计划（规则命中或未知的物品视为保留，只锁定会被批量操作触及的物品）、状态机（检查、等待时机、计划、锁定、等待用户、核验、暂停、回滚、停止）、轮次回执、`ManagedBackend` trait 与模拟后端；每轮最多锁定 50 件、本数据目录第一次锁定只锁 1 件、等待用户超时（默认 10 分钟，1–60）后暂停、任何一件托管锁定的物品丢失即严重停止、轮数与运行时间上限；重启后运行中或暂停的状态恢复为暂停。模拟后端覆盖每个步骤 × 16 种故障的注入测试。
   - `deskrawl-app`：后台驱动任务；锁定沿用 M7 写入流程（每件一份 `source: managed` 的回执，同一轮共用一次存档备份），在线角色未允许或写入不可用时不写入并暂停，计划摘要以“若允许，将锁定 N 件”开头。新接口 `GET/POST /api/v1/managed`、`POST /api/v1/managed/run|pause|stop|reset`（`stop` 可带 `rollback`，只在提交点之前解锁托管加的锁）；state 新增 `managed`；SSE `managed` 事件；日志类别 `managed`（`api.md` 第 12 节）。
   - 前端：新的“托管”页（状态与控制、设置、只读预览、最近的轮次）；日志新增“托管”分类。
+- M9c Steam 会话功能（`docs/steam-spec.md`，解决 P-008；真实验收见 P-002）：
+  - `deskrawl-core`：`market` 模块，社区市场费用换算（每项费用 `max(1, floor(卖家实得 × 费率))`，由买家价反推最大卖家实得），带属性测试。
+  - `deskrawl-store`：DPAPI 加密文档 `SecretDocument::SteamSession`（`config\steam-session.bin`，固定附加熵，原子写、不备份）；`runtime\steam-webview\` 的清理；日志脱敏新增 `steamLoginSecure`、`sessionid`、`steamid`、`steam_id`。
+  - `deskrawl-steam`（新 crate）：会话与 SteamID 解析、库存（最多 10 页）、行情（不带 Cookie）、上架、挂单与撤单；只访问 `steamcommunity.com`，拒绝跨主机或非 HTTPS 重定向，请求间隔至少 3 秒，429 后退避 60 秒；本机 HTTPS 模拟服务器测试。
+  - `deskrawl-app`：`GET /api/v1/steam/state`、`POST /steam/login|logout`、`GET /steam/inventory`、`POST /market/quotes`、`GET/POST /market/settings`、`POST /auction/preview|start|cancel`、`GET /auction/state`（`api.md` 第 13 节）；出售与撤单回执（`source: steam`）、首次出售只允许 1 件；新错误码 `steam_login_required`、`steam_not_ready`、`stale_preview`、`steam_failed`、`steam_rate_limited`；SSE `steam` 事件；设置 `market`（货币 23、Steam 手续费 0.05、游戏手续费 0.10）。离线或关闭网络时不发任何 Steam 请求。
+  - 窗口模式：独立的 Steam 登录窗口（官方登录页、独立 WebView2 数据目录、导航白名单、禁止新窗口），登录后自动读取两个会话 Cookie 并关闭。
+  - 前端：新的“Steam”页（账号状态、库存筛选、行情、出售预览与二次确认、“最低价减 1”、挂单与撤单、市场设置）；背包详情新增“在 Steam 中查看行情”；回执页显示出售与撤单回执。
 
 ### Changed
 

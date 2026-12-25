@@ -74,10 +74,15 @@ X-Frame-Options: DENY
 | 409 | `no_update` | 没有可安装的更新。 |
 | 409 | `not_connected` | 尚未连接游戏，或还没有读取到快照。 |
 | 409 | `stale_snapshot` | 快照已更新，请先查看最新的预览。 |
+| 409 | `stale_preview` | 预览已过期，请重新预览后再确认。 |
+| 409 | `steam_login_required` | 需要登录 Steam。 |
+| 409 | `steam_not_ready` | 请先读取 Steam 库存或挂单列表（并确认能找到游戏安装目录）。 |
 | 410 | `disabled` | 该功能已关闭。 |
 | 413 | `payload_too_large` | 请求过大。 |
+| 429 | `steam_rate_limited` | Steam 请求过于频繁，请稍后再试。 |
 | 500 | `internal` | 内部错误。 |
 | 500 | `write_failed` | 写操作失败。 |
+| 502 | `steam_failed` | Steam 请求失败。 |
 
 后续接口可以新增 code，但不得改变上表已有 code 的含义。
 
@@ -86,6 +91,7 @@ X-Frame-Options: DENY
 - 游戏读取失败（包括已连接的游戏进程退出）使用 `internal`，原因在 `detail` 中。
 - M7 写操作的错误码见第 10.4 节；`stale_snapshot`、`write_failed`、`first_apply_single` 带 `detail`。
 - `no_update`（M9a，第 11 节）带 `detail`。
+- M9c 的 Steam 错误码见第 13.5 节；`steam_rate_limited` 另带 `retry_after`（秒）。
 
 ## 6. 静态资源
 
@@ -151,11 +157,11 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | GET/POST | `/api/v1/adapt/trust` | M4 | 信任库；`{action: add\|remove, key?}` |
 | GET/POST | `/api/v1/managed` | M8 | 已实现，见第 12 节 |
 | POST | `/api/v1/managed/run`、`/pause`、`/stop`、`/reset` | M8 | 已实现，见第 12 节 |
-| POST | `/api/v1/market/quotes` | M9b | `{items}` → 公开行情；预研后暂缓，未实现（`steam-spike.md`、P-008） |
-| GET/POST | `/api/v1/market/settings` | M9b | `{currency_id}`；同上，未实现 |
-| GET | `/api/v1/auction/state` | M9 | 上架与出售状态 |
-| POST | `/api/v1/auction/preview`、`/start`、`/cancel` | M9 | 预览 / 202 |
-| POST | `/api/v1/steam/login`、`/logout` | M9 | 只能在独立窗口内登录；不接受账号密码参数 |
+| POST | `/api/v1/market/quotes` | M9c | 已实现，见第 13 节 |
+| GET/POST | `/api/v1/market/settings` | M9c | 已实现，见第 13 节 |
+| GET | `/api/v1/auction/state` | M9c | 已实现，见第 13 节 |
+| POST | `/api/v1/auction/preview`、`/start`、`/cancel` | M9c | 已实现，见第 13 节 |
+| GET/POST | `/api/v1/steam/state`、`/steam/login`、`/steam/logout`、`/steam/inventory` | M9c | 已实现，见第 13 节；只能在独立窗口内登录，不接受账号密码参数 |
 | GET/POST | `/api/v1/settings` | M6 | 助手设置 |
 | POST | `/api/v1/settings/reset` | M6 | `{section}`，先备份再重置 |
 | POST | `/api/v1/settings/open-folder` | M6 | 只打开固定数据目录，不接受路径参数 |
@@ -335,3 +341,40 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 - SSE 增加 `managed` 事件，数据同 `state.managed`，在托管状态变化时推送。
 - 操作日志类别 `managed`。
 - 程序重启时，运行中或暂停的状态恢复为暂停（原因说明需重新检查），其余恢复为未运行；不会自动继续。
+
+## 13. M9c：Steam 会话、行情与上架
+
+行为以 `steam-spec.md` 为准，本节是接口契约。金额一律为最小货币单位的整数（所有货币都按 ×100 计）。离线（`--offline`）或 `network.enabled` 为假时，除 `GET /steam/state`（不带 `check`）、`POST /steam/logout` 与 `GET/POST /market/settings` 外的接口都返回 `410 disabled`，且不发出任何请求。
+
+### 13.1 会话
+
+| 方法 | 路径 | 请求 | 响应 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/steam/state` | `?check=1` 时请求一次库存（`count=1`）检查会话 | 状态对象（见下） |
+| POST | `/api/v1/steam/login` | `{}` | 打开独立登录窗口，返回状态对象；无窗口模式 `410 disabled` |
+| POST | `/api/v1/steam/logout` | `{}` | 关闭登录窗口、删除会话文件、清空内存会话与 `runtime\steam-webview\`；状态对象另带 `session_file_removed`、`webview_cleared` |
+
+状态对象：`{logged_in, steam_id_masked, session_valid, checked_at, session_error, login_window_open, login_error, offline, inventory_fetched_at}`。`steam_id_masked` 只保留末 4 位；`session_error` 为会话文件存在但无法解密或格式不符的原因（文件保留，以未登录运行）。SSE 增加 `steam` 事件，数据同状态对象。
+
+### 13.2 库存与行情
+
+- `GET /api/v1/steam/inventory`（`?refresh=1` 强制刷新，否则内存缓存 5 分钟）→ `{app_id, fetched_at, cached, truncated, total, pages, items}`。`items[]` 为 `{assetid, contextid, classid, instanceid, amount, market_hash_name, name, marketable, tradable, item_def, tags, game_asset, game_black_mist, game_name}`；`game_*` 只在 `item_def` 能在物品目录的 Steam 编号中找到时非空。AppID 取自游戏安装目录的应用清单，取不到时 `409 steam_not_ready`。
+- `POST /api/v1/market/quotes`：`{market_hash_names:[1–20 个]}`，名称必须出现在已读取的库存中 → `{currency, quotes:[{market_hash_name, success, lowest_price, median_price, volume, lowest_price_text, median_price_text, fetched_at, cached} | {market_hash_name, error}]}`。结果按 `(货币, 名称)` 缓存 10 分钟；遇到限速、离线或重定向后，其余名称不再请求，标记同一错误。
+- `GET /api/v1/market/settings` → `{currency, steam_fee, publisher_fee}`；`POST` 接受其中任意字段（`currency` 1–255，费率 0–0.5），保存到 `settings.market` 并返回新值。
+
+### 13.3 出售
+
+- `POST /api/v1/auction/preview`：`{items:[{assetid, buyer_price}]}`（1–20 项，assetid 不重复且在已读取的库存中、可出售）→ `{items:[{assetid, market_hash_name, name, requested_buyer_price, buyer_price, seller_price, steam_fee, publisher_fee, median_price, warning}], total_seller, total_buyer, currency, app_id, rates, first_sale}`。`buyer_price` 是按费率取整后实际的买家价（不超过请求值）；`median_price` 只取缓存的行情；`warning` 为 `far_below_median` 或 `null`。
+- `POST /api/v1/auction/start`：`{items, confirm:true, expected_total}` → `202 {operation_id, receipt_id}`，操作种类 `steam_sell`。`expected_total` 须等于重新计算的 `total_seller`，否则 `409 stale_preview`；本数据目录还没有成功上架的出售回执时只允许 1 项（`400 first_apply_single`）。
+- 逐项提交，结果 `listed`、`awaiting_mobile_confirmation`、`failed`；任一项失败后其余为 `skipped`。完成后清空库存与挂单缓存。
+
+### 13.4 挂单与撤单
+
+- `GET /api/v1/auction/state` → `{app_id, fetched_at, listings:[{listing_id, assetid, app_id, seller_price, fee, buyer_price, market_hash_name, name, awaiting_confirmation}]}`，只含本游戏的挂单。
+- `POST /api/v1/auction/cancel`：`{listing_ids:[1–20 个], confirm:true}` → `202 {operation_id, receipt_id}`，操作种类 `steam_cancel`。ID 必须出现在最近一次读取的挂单中（否则 `400`；从未读取时 `409 steam_not_ready`）。任一项失败后其余为 `skipped`。
+
+### 13.5 回执与错误
+
+- 回执与 M7 同目录、同 ID 格式，`GET /api/v1/receipts` 一并列出：`{schema, id, mode:"apply", source:"steam", action:"sell"|"cancel_listing", steam:{account:<打码 SteamID>, app_id, currency}, items:[{action:{kind:"sell", assetid, buyer_price, seller_price, steam_fee, publisher_fee} | {kind:"cancel_listing", listing_id}, outcome, error, started_at, finished_at}], summary, outcome, persistence:"not_applicable", error, started_at, finished_at}`。不含 Cookie、完整 SteamID、物品名称或 `contextid`。开始时写出 `outcome: "running"`、各项 `pending` 的回执，每项完成后重写。Steam 回执不计入 M7 的首次写入限制（`writes.applied_before`）。
+- 错误码：`steam_login_required`（未登录，或 Steam 返回 401/403/重定向到登录页，此时状态中 `session_valid` 变为 `false`）、`steam_not_ready`、`stale_preview`、`steam_rate_limited`（429 后 60 秒内不再请求，`retry_after` 为剩余秒数）、`steam_failed`（网络错误、非预期状态码、无法解析、被 Steam 拒绝或重定向到白名单以外，`detail` 中给出接口名与 Steam 的提示，不含 Cookie）。
+- 日志类别 `steam`：`login_opened`、`logged_in`、`login_failed`、`logged_out`、`session_invalid`、`inventory_fetched`、`quotes_fetched`、`sell_item`、`cancel_item`、`batch`、`webview_clear_failed`；账号只记打码的 `account`。

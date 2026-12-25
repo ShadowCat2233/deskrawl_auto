@@ -15,7 +15,7 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | `deskrawl-adapt-cli` | bin `deskrawl-adapt` | 适配包命令行工具；发布签名命令（`release-sign`、`release-verify`）。 | adapt, store, updater |
 | `deskrawl-http` | lib | 本机 HTTP 服务、安全中间件、路由、内嵌静态资源（见 `api.md`）。 | core, store |
 | `deskrawl-managed` | lib | 托管模式（`managed-spec.md`）：设置与 `managed` 文档、计划、状态机、轮次回执、`ManagedBackend` trait 与模拟后端。纯逻辑，无 I/O；读取与写入经应用层实现的后端。M8 只用到 core 与 game。 | core, game, store |
-| `deskrawl-steam` | lib | Steam 公开行情、会话类操作。 | core, store |
+| `deskrawl-steam` | lib | Steam 社区客户端（`steam-spec.md`）：会话与 SteamID、库存、行情、上架、挂单与撤单，主机白名单、限速与退避。登录窗口与 Cookie 读取在 `deskrawl-app` 的 bin。 | core, store |
 | `deskrawl-updater` | lib | GitHub Releases 更新检查、发布包验签与替换。 | store |
 | `deskrawl-app` | lib + bin `deskrawl_auto` | lib：应用状态与第 3 节接口（`app-spec.md`），游戏访问经 `GameBackend` trait 以便测试替身；bin：窗口、托盘、热键、生命周期、命令行参数、单实例、组装上述 crate。 | 全部 |
 
@@ -49,6 +49,17 @@ Win32 调用集中在 bin 的 `sys` 模块，是该 crate 唯一允许 `unsafe` 
 | `zip` 9 | 解压发布包 | MIT |
 | `ed25519-dalek`、`sha2`、`base64` | 发布签名与 SHA-256 | BSD-3-Clause / MIT OR Apache-2.0 |
 | `rcgen` 0.14、`tokio-rustls` 0.26（仅测试） | 自签名证书与本机 HTTPS 测试服务器 | MIT OR Apache-2.0 |
+
+### `deskrawl-steam` 与 Steam 会话的外部依赖（M9c）
+
+| 依赖 | 用途 | 许可证 |
+| --- | --- | --- |
+| `reqwest` 0.13、`rustls`、`rustls-platform-verifier` | 与 `deskrawl-updater` 相同（同版本） | 见上表 |
+| `zeroize` 1 | 解密后的会话明文用后清零（`deskrawl-store`、`deskrawl-steam`） | Apache-2.0 OR MIT |
+| `windows-sys` 0.61 的 `Win32_Security_Cryptography` 特性 | `CryptProtectData`/`CryptUnprotectData`（`deskrawl-store` 的 `sys` 模块） | MIT OR Apache-2.0 |
+| `rcgen`、`tokio-rustls`（仅测试） | 本机 HTTPS 模拟 Steam | MIT OR Apache-2.0 |
+
+`zeroize` 是本里程碑唯一新增的直接依赖（此前已经作为 `ed25519-dalek` 的依赖在锁文件中）；读取登录窗口 Cookie 用的是现有 `wry` 版本的公开接口 `cookies_for_url`。
 
 ## 质量门槛
 
