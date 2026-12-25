@@ -74,6 +74,12 @@ All notable changes to this project are documented here. The format follows [Kee
   - `deskrawl-game`：`steam_app_id` 从应用清单读取 AppID（`installdir` 与目录名一致、`appid` 与文件名一致，否则不猜测）；物品目录新增 `steam_item_defs`（`SteamItemDefId`、`BlackMistSteamItemDefId`、`SteamRetired`，缓存 schema 升为 3）；序列化布局新增“不透明数组”（元素形状无法推导、元素数为 0 时可越过）；`steam_probe` 探针（文件路线与内存路线逐项核对）。
   - `deskrawl-core`：`SteamItemDefs` 与 `ItemCatalog::steam_item_def`（黑雾物品只取黑雾编号，不回退）。
 - M8 托管模式预研（`docs/managed-spike.md`）：游戏自带自动重跑与马车自动处理，批量分解、出售、存入都跳过锁定物品；推荐“原生循环 + 规则锁定 + 人工批量步骤”，执行器推迟（P-009、P-010）。`write_probe` 新增 `disasm`、`calls` 子命令；新增只读探针 `state_probe`。
+- M8 托管模式（`docs/managed-spec.md`）：读取状态、用规则判定背包、锁定要保留的物品，再提示用户在游戏中亲自按一次批量按钮（全部分解、全部出售或全部存入），随后读回核验；不模拟输入、不调用游戏函数、不改注册表或游戏设置：
+  - `deskrawl-game`：只读的游戏状态接口（`GameStatus`：游戏状态、区域、保存中、自动处理设置等）。
+  - `deskrawl-store`：`managed-<轮次 ID>` 轮次回执的写入、列表与读取（与 M7 回执分开列出）；托管状态的保存不生成文档备份（`save_managed_as`）。
+  - `deskrawl-managed`（新 crate）：设置与 `managed` 文档（schema 1）、计划（规则命中或未知的物品视为保留，只锁定会被批量操作触及的物品）、状态机（检查、等待时机、计划、锁定、等待用户、核验、暂停、回滚、停止）、轮次回执、`ManagedBackend` trait 与模拟后端；每轮最多锁定 50 件、本数据目录第一次锁定只锁 1 件、等待用户超时（默认 10 分钟，1–60）后暂停、任何一件托管锁定的物品丢失即严重停止、轮数与运行时间上限；重启后运行中或暂停的状态恢复为暂停。模拟后端覆盖每个步骤 × 16 种故障的注入测试。
+  - `deskrawl-app`：后台驱动任务；锁定沿用 M7 写入流程（每件一份 `source: managed` 的回执，同一轮共用一次存档备份），在线角色未允许或写入不可用时不写入并暂停，计划摘要以“若允许，将锁定 N 件”开头。新接口 `GET/POST /api/v1/managed`、`POST /api/v1/managed/run|pause|stop|reset`（`stop` 可带 `rollback`，只在提交点之前解锁托管加的锁）；state 新增 `managed`；SSE `managed` 事件；日志类别 `managed`（`api.md` 第 12 节）。
+  - 前端：新的“托管”页（状态与控制、设置、只读预览、最近的轮次）；日志新增“托管”分类。
 
 ### Changed
 
