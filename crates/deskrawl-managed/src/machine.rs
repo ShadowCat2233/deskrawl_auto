@@ -1,11 +1,16 @@
 //! 状态机（`docs/managed-spike.md` 第 5.2 节，按 `docs/managed-spec.md` 的决定调整）。
 //!
 //! 每次 [`Machine::tick`] 读取一次观察并至多写入一项，因此暂停、停止等命令总在两步之间生效。
-//! 提交点是进入 `AwaitingUser`：之前的锁定都可以回滚，之后只能停止。
+//! 提交点是进入 `AwaitingUser` 或 `ExecutingBulk`：之前的锁定都可以回滚，之后只能停止。
+//! `ExecutingBulk`（`docs/executor-spec.md` 第 6 节）每次推进至多调用一次 `perform`。
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{LockOutcome, LockRequest, ManagedBackend, ManagedError, Now, Observation};
+use crate::backend::{
+    BulkMode, BulkOutcome, BulkRequest, ExecutorStatus, LockOutcome, LockRequest, ManagedBackend,
+    ManagedError, Now, Observation,
+};
+use crate::bulk::{BulkAttempt, MAX_NOT_STARTED, ManualReason};
 use crate::plan::{
     StepOutcome, inventory, inventory_signature, make_plan, read_problem, readiness, slot_locked,
     static_checks,
@@ -14,7 +19,7 @@ use crate::round::{
     Commit, LockRecord, Note, ROUND_RECEIPT_SCHEMA, RollbackEntry, Round, RoundOutcome,
     RoundReceipt, Verification,
 };
-use crate::settings::{MAX_LOCKS_PER_ROUND, ManagedSettings};
+use crate::settings::{BulkAction, MAX_LOCKS_PER_ROUND, ManagedSettings};
 
 /// 短暂条件（正在保存、其他操作在运行、读取失败等）最多等待的时间，超过后暂停。
 const HOLD_GRACE_MS: u64 = 30_000;
@@ -36,6 +41,8 @@ pub enum Status {
     Executing,
     /// 等待用户在游戏中执行批量操作。
     AwaitingUser,
+    /// 由执行器自动执行批量操作。
+    ExecutingBulk,
     /// 核验。
     Verifying,
     /// 暂停。
@@ -61,6 +68,7 @@ impl Status {
             Self::Planning => "规划中",
             Self::Executing => "锁定中",
             Self::AwaitingUser => "等待用户",
+            Self::ExecutingBulk => "自动执行中",
             Self::Verifying => "核验中",
             Self::Paused => "已暂停",
             Self::RollingBack => "回滚中",
@@ -87,6 +95,14 @@ pub enum StopOutcome {
     Critical,
     /// 不可恢复的错误（例如游戏版本变化）。
     Failed,
+    /// 执行器连续多次未开始执行。
+    ExecutorNotStarted,
+    /// 自动执行失败，或调用执行器出错。
+    ExecutorFailed,
+    /// 执行器在调用前拒绝。
+    ExecutorRefused,
+    /// 自动执行结果未知：需要用户在游戏中检查。
+    ExecutorUnknown,
 }
 
 /// 持久化的状态机状态。
@@ -121,6 +137,10 @@ pub struct MachineState {
     pub waiting: Option<String>,
     /// 开始等待的 Unix 毫秒。
     pub waiting_since_ms: Option<u64>,
+    /// 最近一次提交点没有自动执行的原因（供界面显示）。
+    pub manual: Option<ManualReason>,
+    /// 执行器连续“未开始执行”的次数；成功执行后清零。
+    pub not_started: u32,
     /// 最近一次改变的时间。
     pub updated_at: Option<String>,
 }
@@ -130,7 +150,14 @@ pub fn restore_state(mut state: MachineState, now: &str) -> MachineState {
     state.waiting = None;
     state.waiting_since_ms = None;
     if state.status.is_active() || state.status == Status::Paused {
-        let reason = "程序重启后暂停：点击“继续”会重新检查并重新计划".to_owned();
+        // 重启前可能正在执行（`perform` 已返回但状态未保存）：继续时 `ExecutingBulk` 会先比对背包，
+        // 背包已变化就直接核验，不会再次调用执行器。
+        let reason = if state.status == Status::ExecutingBulk {
+            "程序重启时正在自动执行：继续时会先读回背包，背包已变化就直接核验，不会重复执行"
+                .to_owned()
+        } else {
+            "程序重启后暂停：点击“继续”会重新检查并重新计划".to_owned()
+        };
         if let Some(round) = &mut state.round {
             round.pauses.push(Note {
                 at: now.to_owned(),
@@ -232,11 +259,24 @@ impl Machine {
                 Some(format!("锁定第 {n}/{total} 件"))
             }
             Status::AwaitingUser => round.and_then(|r| r.commit.as_ref()).map(|c| {
-                format!(
+                let mut text = format!(
                     "请在游戏中按“{}”（预计处理至多 {} 件）",
                     c.button, c.affected
-                )
+                );
+                // 未打开自动执行时保持 M8 的原文；打开了却没有执行时说明原因。
+                if let Some(reason) = self
+                    .state
+                    .manual
+                    .as_ref()
+                    .filter(|r| **r != ManualReason::AutoExecuteOff)
+                {
+                    text.push_str(&format!("；未自动执行：{}", reason.text()));
+                }
+                text
             }),
+            Status::ExecutingBulk => round
+                .and_then(|r| r.commit.as_ref())
+                .map(|c| format!("自动执行“{}”（预计处理至多 {} 件）", c.button, c.affected)),
             Status::RollingBack => {
                 round.map(|r| format!("回滚第 {}/{} 件", r.rollback.len() + 1, r.locked.len()))
             }
@@ -281,6 +321,7 @@ impl Machine {
             reason: self.state.reason.clone(),
             stop: self.state.stop,
             critical: round.outcome == Some(RoundOutcome::Critical),
+            check_game: round.needs_game_check(),
             mode: "live",
             game_build: self.state.game_build.clone(),
             round,
@@ -562,11 +603,12 @@ impl Machine {
             return report;
         }
         match status {
-            Status::Checking => self.check(&obs, &now, &mut report),
+            Status::Checking => self.check(&obs, backend, &now, &mut report),
             Status::Observing => self.observe(&obs, backend, &now, &mut report),
             Status::Planning => self.plan(&obs, backend, &now, &mut report),
             Status::Executing => self.execute(&obs, backend, &now, &mut report),
             Status::AwaitingUser => self.await_user(&obs, &now, &mut report),
+            Status::ExecutingBulk => self.execute_bulk(&obs, backend, &now, &mut report),
             Status::Verifying => self.verify(&obs, &now, &mut report),
             Status::RollingBack => self.roll_back(&obs, backend, &now, &mut report),
             Status::Idle | Status::Paused | Status::Stopped => {}
@@ -601,7 +643,13 @@ impl Machine {
         }
     }
 
-    fn check(&mut self, obs: &Observation, now: &Now, report: &mut Report) {
+    fn check(
+        &mut self,
+        obs: &Observation,
+        backend: &mut dyn ManagedBackend,
+        now: &Now,
+        report: &mut Report,
+    ) {
         if let Err(reason) = static_checks(obs, &self.settings) {
             self.pause(reason, now, report);
             return;
@@ -613,20 +661,89 @@ impl Machine {
         if self.state.game_build.is_none() {
             self.state.game_build.clone_from(&obs.game_build);
         }
-        let round = self.state.round.as_mut().filter(|r| r.outcome.is_none());
-        let next = match round {
-            Some(r) => match &mut r.commit {
-                Some(commit) => {
-                    commit.since_ms = now.ms;
-                    Status::AwaitingUser
-                }
-                None => Status::Planning,
-            },
+        let round = self.state.round.as_ref().filter(|r| r.outcome.is_none());
+        match round {
+            // 已过提交点：重新判断是否自动执行（暂停期间设置或执行器状态可能变化）。
+            Some(r) if r.commit.is_some() => self.route_commit(obs, backend, now, report),
+            Some(_) => self.set(Status::Planning, now, report),
             None => {
                 self.state.round = None;
-                Status::Observing
+                self.set(Status::Observing, now, report);
             }
+        }
+    }
+
+    /// 是否可以自动执行；不可以时返回原因。顺序即界面显示的优先级。
+    fn bulk_gate(
+        &self,
+        obs: &Observation,
+        backend: &mut dyn ManagedBackend,
+    ) -> Result<(), ManualReason> {
+        if !self.settings.auto_execute {
+            return Err(ManualReason::AutoExecuteOff);
+        }
+        // 读不到角色模式时按在线处理：宁可退回人工步骤，也不在未允许的在线角色上执行。
+        let online = !obs.save.as_ref().is_ok_and(|s| !s.online);
+        if online && !backend.writes_allow_online() {
+            return Err(ManualReason::OnlineNotAllowed);
+        }
+        // 分解与出售不可逆：首次成功执行之前只允许可逆的存入（D-023）。
+        if self.settings.action != BulkAction::Deposit && !backend.bulk_applied_before() {
+            return Err(ManualReason::FirstApplyDepositOnly);
+        }
+        if let ExecutorStatus::Unavailable(reason) = backend.executor_status() {
+            return Err(ManualReason::ExecutorUnavailable { reason });
+        }
+        if !backend.drag_confirmed() {
+            return Err(ManualReason::DragNotConfirmed);
+        }
+        Ok(())
+    }
+
+    /// 提交点之后的去向：条件全部满足时自动执行，否则等待用户按按钮。
+    fn route_commit(
+        &mut self,
+        obs: &Observation,
+        backend: &mut dyn ManagedBackend,
+        now: &Now,
+        report: &mut Report,
+    ) {
+        let gate = self.bulk_gate(obs, backend);
+        self.apply_route(gate, now, report);
+    }
+
+    fn apply_route(&mut self, gate: Result<(), ManualReason>, now: &Now, report: &mut Report) {
+        let manual = gate.err();
+        // 没有打开自动执行时计划保持 M8 的原样，不写执行说明。
+        let execution = match &manual {
+            None => Some("由执行器自动执行".to_owned()),
+            Some(ManualReason::AutoExecuteOff) => None,
+            Some(reason) => Some(format!("保持人工步骤：{}", reason.text())),
         };
+        if let Some(round) = &mut self.state.round {
+            if let Some(commit) = &mut round.commit {
+                commit.since_ms = now.ms;
+                commit.auto = manual.is_none();
+                commit.manual.clone_from(&manual);
+            }
+            if let Some(plan) = &mut round.plan {
+                plan.execution.clone_from(&execution);
+            }
+        }
+        if let Some(plan) = &mut self.state.last_plan {
+            plan.execution = execution;
+        }
+        match &manual {
+            None => report.note("bulk", "提交点：由执行器自动执行".to_owned()),
+            Some(ManualReason::AutoExecuteOff) => {}
+            Some(reason) => report.note("bulk", format!("不自动执行：{}", reason.text())),
+        }
+        let next = if manual.is_none() {
+            Status::ExecutingBulk
+        } else {
+            Status::AwaitingUser
+        };
+        self.state.manual = manual;
         self.set(next, now, report);
     }
 
@@ -746,12 +863,19 @@ impl Machine {
                 report,
             );
         } else {
-            self.commit(signature, now, report);
+            self.commit(signature, obs, backend, now, report);
         }
     }
 
-    /// 计划中的锁定全部完成：没有可处理的物品时结束本轮，否则进入提交点等待用户。
-    fn commit(&mut self, signature: String, now: &Now, report: &mut Report) {
+    /// 计划中的锁定全部完成：没有可处理的物品时结束本轮，否则进入提交点（自动执行或等待用户）。
+    fn commit(
+        &mut self,
+        signature: String,
+        obs: &Observation,
+        backend: &mut dyn ManagedBackend,
+        now: &Now,
+        report: &mut Report,
+    ) {
         let Some(plan) = self.state.round.as_ref().and_then(|r| r.plan.clone()) else {
             self.set(Status::Observing, now, report);
             return;
@@ -767,11 +891,13 @@ impl Machine {
             button: plan.button.clone(),
             action: plan.action,
             affected: u32::try_from(plan.affected.len()).unwrap_or(u32::MAX),
+            auto: false,
+            manual: None,
         };
         report.note(
             "commit",
             format!(
-                "提交点：请在游戏中按“{}”，预计处理至多 {} 件",
+                "提交点：“{}”，预计处理至多 {} 件",
                 commit.button, commit.affected
             ),
         );
@@ -779,7 +905,7 @@ impl Machine {
             round.commit = Some(commit);
         }
         self.state.step = None;
-        self.set(Status::AwaitingUser, now, report);
+        self.route_commit(obs, backend, now, report);
         self.emit_receipt(now, report);
     }
 
@@ -808,7 +934,7 @@ impl Machine {
             return;
         };
         let Some(step) = round.plan.as_mut().and_then(|p| p.locks.get_mut(index)) else {
-            self.after_steps(signature, now, report);
+            self.after_steps(signature, obs, backend, now, report);
             return;
         };
         let slot = inventory.slots.iter().find(|s| s.index == step.item.index);
@@ -893,11 +1019,18 @@ impl Machine {
             .and_then(|r| r.plan.as_ref())
             .map_or(0, |p| p.locks.len());
         if next >= total {
-            self.after_steps(signature, now, report);
+            self.after_steps(signature, obs, backend, now, report);
         }
     }
 
-    fn after_steps(&mut self, signature: String, now: &Now, report: &mut Report) {
+    fn after_steps(
+        &mut self,
+        signature: String,
+        obs: &Observation,
+        backend: &mut dyn ManagedBackend,
+        now: &Now,
+        report: &mut Report,
+    ) {
         let plan = self.state.round.as_ref().and_then(|r| r.plan.as_ref());
         let deferred = plan.map_or(0, |p| p.deferred);
         if deferred > 0 {
@@ -910,7 +1043,7 @@ impl Machine {
             );
             return;
         }
-        self.commit(signature, now, report);
+        self.commit(signature, obs, backend, now, report);
     }
 
     fn await_user(&mut self, obs: &Observation, now: &Now, report: &mut Report) {
@@ -943,6 +1076,146 @@ impl Machine {
         }
     }
 
+    /// 自动执行：前置检查后调用一次 `perform`，按结果转换（`docs/executor-spec.md` 第 6 节）。
+    fn execute_bulk(
+        &mut self,
+        obs: &Observation,
+        backend: &mut dyn ManagedBackend,
+        now: &Now,
+        report: &mut Report,
+    ) {
+        // 正在保存、离开城镇等是短暂条件：等待，超时后暂停，不在这些时机调用执行器。
+        let inventory = match readiness(obs) {
+            Ok(inventory) => inventory,
+            Err(reason) => {
+                self.hold_or_pause(reason, now, report);
+                return;
+            }
+        };
+        let signature = inventory_signature(inventory);
+        let Some((round_id, commit, rarity)) = self.state.round.as_ref().and_then(|r| {
+            let rarity = r.plan.as_ref().and_then(|p| p.rarity.clone());
+            r.commit.clone().map(|c| (r.id.clone(), c, rarity))
+        }) else {
+            self.set(Status::Observing, now, report);
+            return;
+        };
+        // 背包已不是提交时的样子（用户自己按了按钮，或重启前的执行已生效）：不再执行，直接核验，
+        // 这样同一轮绝不会执行两次。
+        if signature != commit.signature {
+            report.note(
+                "verify",
+                "执行前背包已变化：不再自动执行，直接核验".to_owned(),
+            );
+            self.set(Status::Verifying, now, report);
+            return;
+        }
+        // 提交后条件可能变化（执行器被卸载、在线状态变化等）：不满足就退回人工步骤。
+        if let Err(reason) = self.bulk_gate(obs, backend) {
+            self.apply_route(Err(reason), now, report);
+            self.emit_receipt(now, report);
+            return;
+        }
+        self.clear_hold(report);
+        let request = BulkRequest {
+            round_id,
+            action: commit.action,
+            rarity,
+            mode: BulkMode::Apply,
+            expected_signature: signature,
+        };
+        let attempt = match backend.perform(&request) {
+            Ok(result) => BulkAttempt::from_result(
+                &now.text,
+                request.action,
+                request.rarity.clone(),
+                request.mode,
+                &result,
+            ),
+            Err(error) => BulkAttempt::from_error(
+                &now.text,
+                request.action,
+                request.rarity.clone(),
+                request.mode,
+                error.to_string(),
+            ),
+        };
+        let outcome = attempt.outcome;
+        let detail = attempt
+            .exception
+            .clone()
+            .or_else(|| attempt.detail.clone())
+            .unwrap_or_else(|| "没有说明".to_owned());
+        report.note(
+            "bulk",
+            format!(
+                "自动执行“{}”：{}（回执 {}）",
+                commit.button,
+                attempt.outcome_name(),
+                attempt.receipt.as_deref().unwrap_or("无")
+            ),
+        );
+        if let Some(round) = &mut self.state.round {
+            round.bulk.push(attempt);
+        }
+        report.changed = true;
+        match outcome {
+            Some(BulkOutcome::Ok | BulkOutcome::NoOp) => {
+                self.state.not_started = 0;
+                self.set(Status::Verifying, now, report);
+            }
+            Some(BulkOutcome::NotStarted) => {
+                // 没有开始执行，游戏没有变化：可以重试，但连续多次说明游戏没有处理消息，应当停止。
+                self.state.not_started = self.state.not_started.saturating_add(1);
+                let count = self.state.not_started;
+                if count >= MAX_NOT_STARTED {
+                    self.stop(
+                        StopOutcome::ExecutorNotStarted,
+                        RoundOutcome::Stopped,
+                        format!("执行器连续 {count} 次未开始执行：{detail}"),
+                        now,
+                        report,
+                    );
+                } else {
+                    self.pause(
+                        format!("执行器未开始执行（连续第 {count} 次）：{detail}。点“继续”重试"),
+                        now,
+                        report,
+                    );
+                }
+            }
+            Some(BulkOutcome::Failed) => self.stop(
+                StopOutcome::ExecutorFailed,
+                RoundOutcome::Stopped,
+                format!("自动执行失败：{detail}"),
+                now,
+                report,
+            ),
+            Some(BulkOutcome::Refused) => self.stop(
+                StopOutcome::ExecutorRefused,
+                RoundOutcome::Stopped,
+                format!("执行器拒绝执行：{detail}"),
+                now,
+                report,
+            ),
+            // 可能已执行也可能没有：不能重试，也不能假定成功，必须由用户在游戏中确认。
+            Some(BulkOutcome::Unknown) => self.stop(
+                StopOutcome::ExecutorUnknown,
+                RoundOutcome::Stopped,
+                format!("自动执行结果未知（{detail}）：请在游戏中检查背包与仓库，确认后再重置"),
+                now,
+                report,
+            ),
+            None => self.stop(
+                StopOutcome::ExecutorFailed,
+                RoundOutcome::Stopped,
+                format!("调用执行器出错：{detail}"),
+                now,
+                report,
+            ),
+        }
+    }
+
     fn verify(&mut self, obs: &Observation, now: &Now, report: &mut Report) {
         let inventory = match inventory(obs) {
             Ok(inventory) => inventory,
@@ -970,11 +1243,30 @@ impl Machine {
                 .count()
         });
         let lost = missing.len();
+        let mut warnings = Vec::new();
+        // 只对有件数返回值的分解与存入对照；出售没有返回值。不等只记警告（例如玩家同时操作），
+        // 结论仍只由托管锁是否完好决定。
+        if let Some(attempt) = round
+            .bulk
+            .last()
+            .filter(|a| matches!(a.outcome, Some(BulkOutcome::Ok | BulkOutcome::NoOp)))
+            && let (Some((count, _)), BulkAction::Salvage | BulkAction::Deposit) =
+                (attempt.returned, attempt.action)
+            && i64::from(count) != i64::try_from(processed).unwrap_or(i64::MAX)
+        {
+            warnings.push(format!(
+                "执行器报告处理 {count} 件，读回中消失 {processed} 格"
+            ));
+        }
+        for warning in &warnings {
+            report.note("verify", format!("警告：{warning}"));
+        }
         round.verification = Some(Verification {
             at: now.text.clone(),
             checked: u32::try_from(round.locked.len()).unwrap_or(u32::MAX),
             missing,
             processed: u32::try_from(processed).unwrap_or(u32::MAX),
+            warnings,
         });
         if lost > 0 {
             self.stop(

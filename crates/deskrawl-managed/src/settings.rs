@@ -57,6 +57,9 @@ pub struct ManagedSettings {
     pub max_cycles: u32,
     /// 运行多少分钟后停止；0 表示不限。
     pub time_budget_minutes: u32,
+    /// 是否由进程内执行器自动执行批量动作（D-022）。默认 `false`：发布版必须由用户自己打开；
+    /// 旧文档没有该字段时按 `false` 读入（`serde(default)`），无需迁移 schema。
+    pub auto_execute: bool,
 }
 
 impl Default for ManagedSettings {
@@ -67,6 +70,7 @@ impl Default for ManagedSettings {
             await_timeout_minutes: DEFAULT_AWAIT_TIMEOUT_MINUTES,
             max_cycles: 0,
             time_budget_minutes: 0,
+            auto_execute: false,
         }
     }
 }
@@ -179,5 +183,32 @@ mod tests {
         let doc: ManagedDocument =
             serde_json::from_value(serde_json::json!({"schema": 1})).unwrap();
         assert_eq!(doc, ManagedDocument::default());
+    }
+
+    #[test]
+    fn auto_execute_defaults_to_false_and_old_documents_still_load() {
+        assert!(!ManagedSettings::default().auto_execute);
+        // M8 时期的文档没有 auto_execute 字段，状态也没有新增字段。
+        let doc: ManagedDocument = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "settings": {"action": "deposit", "salvage_rarity": null,
+                         "await_timeout_minutes": 10, "max_cycles": 0, "time_budget_minutes": 0},
+            "state": {"status": "paused", "reason": "旧原因", "cycles": 2, "rounds": 3}
+        }))
+        .unwrap();
+        assert!(!doc.settings.auto_execute);
+        assert_eq!(doc.state.manual, None);
+        assert_eq!(doc.state.not_started, 0);
+        assert_eq!(doc.state.cycles, 2);
+    }
+
+    #[test]
+    fn auto_execute_round_trips() {
+        let settings =
+            ManagedSettings::from_value(&serde_json::json!({"auto_execute": true})).unwrap();
+        assert!(settings.auto_execute);
+        let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["auto_execute"], true);
+        assert!(ManagedSettings::from_value(&serde_json::json!({"auto_execute": "yes"})).is_err());
     }
 }

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::BulkOutcome;
+use crate::bulk::{BulkAttempt, ManualReason};
 use crate::machine::{Status, StopOutcome};
 use crate::plan::{ItemRef, Plan, StepOutcome};
 use crate::settings::BulkAction;
@@ -44,6 +46,12 @@ pub struct Commit {
     pub action: BulkAction,
     /// 预计受影响的件数（上限）。
     pub affected: u32,
+    /// 是否由执行器自动执行。
+    #[serde(default)]
+    pub auto: bool,
+    /// 没有自动执行的原因（`auto` 为假且打开了自动执行时才有意义）。
+    #[serde(default)]
+    pub manual: Option<ManualReason>,
 }
 
 /// 回滚的一项。
@@ -72,6 +80,9 @@ pub struct Verification {
     pub missing: Vec<ItemRef>,
     /// 计划中预计处理、现已不在原格的件数。
     pub processed: u32,
+    /// 警告（例如执行器报告的件数与读回不一致）；不改变核验结论。
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// 一轮的结果。
@@ -115,6 +126,9 @@ pub struct Round {
     pub rollback: Vec<RollbackEntry>,
     /// 核验。
     pub verification: Option<Verification>,
+    /// 自动执行的记录（每次 `perform` 一条，含执行回执编号）。
+    #[serde(default)]
+    pub bulk: Vec<BulkAttempt>,
     /// 结果；进行中为 `None`。
     pub outcome: Option<RoundOutcome>,
     /// 结束时间。
@@ -135,9 +149,17 @@ impl Round {
             pauses: Vec::new(),
             rollback: Vec::new(),
             verification: None,
+            bulk: Vec::new(),
             outcome: None,
             finished_at: None,
         }
+    }
+
+    /// 最近一次自动执行的结果是否为“未知”：这时需要用户在游戏中检查背包。
+    pub fn needs_game_check(&self) -> bool {
+        self.bulk
+            .last()
+            .is_some_and(|a| a.outcome == Some(BulkOutcome::Unknown))
     }
 
     /// 已执行步骤中成功锁定的件数。
@@ -164,6 +186,8 @@ pub struct RoundReceipt {
     pub stop: Option<StopOutcome>,
     /// 是否严重错误。
     pub critical: bool,
+    /// 自动执行结果未知，需要用户在游戏中检查背包后再继续。
+    pub check_game: bool,
     /// 运行模式：托管只在允许写入时执行锁定，计划总是完整生成。
     pub mode: &'static str,
     /// 游戏版本。
@@ -188,6 +212,9 @@ impl RoundReceipt {
             None => "进行中",
         };
         let mut text = format!("第 {} 轮{outcome}：锁定 {} 件", r.number, r.locked.len());
+        if let Some(attempt) = r.bulk.last() {
+            text.push_str(&format!("，自动执行 {}", attempt.outcome_name()));
+        }
         if let Some(v) = &r.verification {
             text.push_str(&format!(
                 "，核验 {} 件，丢失 {} 件，处理 {} 件",

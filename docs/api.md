@@ -280,7 +280,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 
 ## 12. M8：托管模式
 
-流程与决定以 `managed-spec.md` 为准；状态与轮次回执的存储见 `store-spec.md` 第 11 节。托管模式只读取游戏并锁定要保留的物品，批量处理由用户在游戏中亲自按按钮完成；不模拟输入、不调用游戏函数。
+流程与决定以 `managed-spec.md` 为准；状态与轮次回执的存储见 `store-spec.md` 第 11 节。托管模式只读取游戏并锁定要保留的物品，批量处理默认由用户在游戏中亲自按按钮完成；打开 `auto_execute` 且条件满足时由进程内执行器调用游戏的批量方法（`managed-spec.md` 第 4 节，执行器接入见 M8c-4）。从不模拟输入。
 
 ### 12.1 接口
 
@@ -298,8 +298,9 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 ```json
 {
   "document_status": "ok",
-  "settings": {"action": "deposit", "salvage_rarity": null, "await_timeout_minutes": 10, "max_cycles": 0, "time_budget_minutes": 0},
-  "state": {"status": "awaiting_user", "reason": null, "stop": null, "cycles": 0, "rounds": 1, "round": {...}, "last_plan": {...}, "...": "..."},
+  "settings": {"action": "deposit", "salvage_rarity": null, "await_timeout_minutes": 10, "max_cycles": 0, "time_budget_minutes": 0, "auto_execute": false},
+  "state": {"status": "awaiting_user", "reason": null, "stop": null, "cycles": 0, "rounds": 1, "round": {...}, "last_plan": {...},
+            "manual": {"kind": "auto_execute_off"}, "not_started": 0, "...": "..."},
   "step": "请在游戏中按“全部存入”（预计处理至多 3 件）",
   "preview": {
     "available": true, "game": {"game_state": "Playing", "area": "Town", "...": "..."},
@@ -312,8 +313,9 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 }
 ```
 
-- `settings`：`action` 为 `salvage`（全部分解，需 `salvage_rarity`，取枚举目录中的品质）、`sell`（全部出售）或 `deposit`（全部存入，默认）；`await_timeout_minutes` 1–60；`max_cycles` 0–10000、`time_budget_minutes` 0–10080，0 表示不限。未知字段被拒绝。
-- `state.status`：`idle`、`checking`、`observing`、`planning`、`executing`、`awaiting_user`、`verifying`、`paused`、`rolling_back`、`stopped`。`stop`：`cycle_limit`、`time_budget`、`user_stopped`、`rolled_back`、`rollback_incomplete`、`critical`、`failed`。
+- `settings`：`action` 为 `salvage`（全部分解，需 `salvage_rarity`，取枚举目录中的品质）、`sell`（全部出售）或 `deposit`（全部存入，默认）；`await_timeout_minutes` 1–60；`max_cycles` 0–10000、`time_budget_minutes` 0–10080，0 表示不限；`auto_execute`（布尔，默认 `false`，缺省按 `false`）：由执行器自动执行批量动作（`managed-spec.md` 第 4 节）。未知字段被拒绝。
+- `state.status`：`idle`、`checking`、`observing`、`planning`、`executing`、`awaiting_user`、`executing_bulk`、`verifying`、`paused`、`rolling_back`、`stopped`。`stop`：`cycle_limit`、`time_budget`、`user_stopped`、`rolled_back`、`rollback_incomplete`、`critical`、`failed`、`executor_not_started`、`executor_failed`、`executor_refused`、`executor_unknown`。
+- `state.manual`：最近一次提交点没有自动执行的原因，`null` 或 `{"kind": …}`，`kind` 为 `auto_execute_off`、`online_not_allowed`、`first_apply_deposit_only`、`executor_unavailable`（另有 `reason: {"kind": "not_implemented" | "other", "detail"?}`）、`drag_not_confirmed`。`state.not_started`：执行器连续未开始执行的次数（到 3 停止）。
 - `preview` 每次请求时只读读取一次游戏并生成计划，不写入。未连接时为 `{"available": false, "error"}`。当前角色在线且未开启 `writes.allow_online`、或写入不可用时，`write_refusal` 为中文原因，`summary` 以“若允许，将锁定 N 件；”开头。
 - `receipts`：最近 10 份轮次回执，新到旧。
 - `document_status`：`ok`、`corrupt` 或 `too_new`。后两种以默认值运行且不写盘；`POST /api/v1/managed` 会（先备份损坏的文件再）覆盖损坏的文件，版本过新的文件拒绝覆盖。
@@ -334,6 +336,12 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 ```
 
 - `round.outcome`：`completed`、`nothing_to_do`、`stopped`、`rolled_back`、`rollback_incomplete`、`critical`。`critical` 为真表示托管锁定的物品在核验时不见了，状态机停止且不会自动继续。
+- 自动执行（M8c-5）新增的字段，旧回执中没有时按缺省读：
+  - 顶层 `check_game`：最近一次自动执行结果为 `unknown`，需要用户在游戏中检查背包与仓库；
+  - `round.commit.auto`（是否自动执行）与 `round.commit.manual`（同 `state.manual`）；
+  - `round.plan.execution`：执行方式说明（打开自动执行时才有，例如首次只允许存入的原因）；
+  - `round.bulk`：每次 `perform` 一条 `{at, action, rarity, mode, outcome, returned, before_signature, after_signature, exception, detail, receipt}`，`outcome` 为 `ok`、`no_op`、`not_started`、`failed`、`unknown`、`refused`，`perform` 出错时为 `null`；`receipt` 是执行回执编号；
+  - `round.verification.warnings`：执行器返回的件数与读回不一致等警告，不改变结论。
 
 ### 12.3 状态与事件
 

@@ -1,7 +1,9 @@
 //! 模拟后端（`docs/managed-spike.md` 第 5.4、5.6 节）：虚构的背包、规则与游戏状态。
 //!
-//! 写入按 M7 的前置检查建模（在线角色、正在保存、写入不可用、目标身份），批量操作跳过锁定物品。
-//! 故障由测试经 [`Fault`] 注入。全部为虚构数据。
+//! 写入按 M7 的前置检查建模（在线角色、正在保存、写入不可用、目标身份）。批量操作按
+//! `docs/executor-spike.md` 第 2.2 节建模：三者都跳过锁定物品；分解另跳过受保护物品与其他品质，
+//! 出售只处理面板开关范围内的物品，存入跳过分配给战斗自动化的消耗品并受仓库容量限制。
+//! 故障由测试经 [`Fault`]（读取与锁定）和 [`ExecFault`]（自动执行）注入。全部为虚构数据。
 
 use std::collections::BTreeMap;
 
@@ -12,9 +14,10 @@ use deskrawl_core::{
 use deskrawl_game::{GameStatus, SaveState, uid_digest};
 
 use crate::backend::{
-    LockOutcome, LockRequest, LockResult, ManagedBackend, ManagedError, Now, Observation,
+    BulkMode, BulkOutcome, BulkRequest, BulkResult, ExecutorStatus, LockOutcome, LockRequest,
+    LockResult, ManagedBackend, ManagedError, Now, Observation,
 };
-use crate::plan::{PLAYING_STATE, TOWN_AREA};
+use crate::plan::{PLAYING_STATE, TOWN_AREA, inventory_signature};
 use crate::settings::BulkAction;
 
 /// 模拟品质：普通。
@@ -37,6 +40,10 @@ pub struct SimSlot {
     pub locked: bool,
     /// 数量。
     pub count: i32,
+    /// 受保护（分解跳过）。
+    pub protected: bool,
+    /// 分配给战斗自动化的消耗品（存入跳过）。
+    pub combat: bool,
 }
 
 impl SimSlot {
@@ -49,10 +56,12 @@ impl SimSlot {
             might,
             locked,
             count: 1,
+            protected: false,
+            combat: false,
         }
     }
 
-    /// 一组可堆叠物品。
+    /// 一组可堆叠物品（消耗品）。
     pub fn stack(count: i32) -> Self {
         Self {
             uid: None,
@@ -61,8 +70,78 @@ impl SimSlot {
             might: None,
             locked: false,
             count,
+            protected: false,
+            combat: false,
         }
     }
+
+    /// 标为受保护。
+    #[must_use]
+    pub fn protected(mut self) -> Self {
+        self.protected = true;
+        self
+    }
+
+    /// 标为分配给战斗自动化。
+    #[must_use]
+    pub fn combat(mut self) -> Self {
+        self.combat = true;
+        self
+    }
+}
+
+/// 下一次自动执行的故障（`docs/executor-spec.md` 第 6 节的失败类别）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecFault {
+    /// 消息没有被处理：未开始执行。
+    NotStarted,
+    /// 组件在调用前拒绝。
+    Refused,
+    /// 托管异常：未执行。
+    Failed,
+    /// 执行了，但结果未知（例如执行中超时）。
+    Unknown,
+    /// 执行了，返回的件数比实际多 1。
+    WrongReturn,
+    /// 执行了，并且一件托管锁定的物品丢失（模拟锁定被绕过）。
+    LosesLocked,
+    /// `perform` 返回后端错误。
+    Error,
+}
+
+impl ExecFault {
+    /// 全部故障。
+    pub const ALL: [ExecFault; 7] = [
+        ExecFault::NotStarted,
+        ExecFault::Refused,
+        ExecFault::Failed,
+        ExecFault::Unknown,
+        ExecFault::WrongReturn,
+        ExecFault::LosesLocked,
+        ExecFault::Error,
+    ];
+}
+
+/// 一次批量操作的效果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BulkEffect {
+    /// 处理（分解、出售或存入）的格子数。
+    pub processed: usize,
+    /// 存入时仓库放不下、留在背包的格子数。
+    pub not_fit: usize,
+}
+
+/// 一次模拟的自动执行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimPerform {
+    /// 执行回执编号。
+    pub receipt: String,
+    /// 请求。
+    pub request: BulkRequest,
+    /// 结果。
+    pub outcome: BulkOutcome,
+    /// 实际处理的格子数。
+    pub processed: usize,
 }
 
 /// 下一次写入的故障。
@@ -134,6 +213,26 @@ pub struct SimGame {
     pub writes: Vec<SimWrite>,
     /// 已分配的 ID 数。
     pub ids: u32,
+    /// 仓库：格子下标 → 物品。
+    pub storage: BTreeMap<u32, SimSlot>,
+    /// 仓库格子数。
+    pub storage_size: u32,
+    /// 商人面板的类型开关：装备。
+    pub sell_gear: bool,
+    /// 商人面板的类型开关：消耗品。
+    pub sell_consumables: bool,
+    /// 商人面板打开的品质开关。
+    pub sell_rarities: Vec<i32>,
+    /// 执行器状态。
+    pub executor: ExecutorStatus,
+    /// 用户已确认“没有在拖拽物品”。
+    pub drag_confirmed: bool,
+    /// 本数据目录已有成功的自动执行。
+    pub bulk_applied_before: bool,
+    /// 下一次自动执行的故障。
+    pub next_exec_fault: Option<ExecFault>,
+    /// 自动执行记录。
+    pub performs: Vec<SimPerform>,
 }
 
 /// 模拟的枚举目录。
@@ -210,6 +309,16 @@ impl Default for SimGame {
             step_ms: 1_000,
             writes: Vec::new(),
             ids: 0,
+            storage: BTreeMap::new(),
+            storage_size: 40,
+            sell_gear: true,
+            sell_consumables: true,
+            sell_rarities: vec![PLAIN, GRAND],
+            executor: ExecutorStatus::Available,
+            drag_confirmed: true,
+            bulk_applied_before: true,
+            next_exec_fault: None,
+            performs: Vec::new(),
         }
     }
 }
@@ -249,24 +358,68 @@ impl SimGame {
             .collect()
     }
 
-    /// 模拟用户按下批量按钮：跳过锁定物品；分解只作用于所选品质的装备。返回处理件数。
+    /// 模拟用户按下批量按钮。规则与执行器调用的游戏方法相同（[`SimGame::bulk_effect`]），因为
+    /// 两者调用的是同一个游戏方法。返回处理件数。
     pub fn bulk(&mut self, action: BulkAction, rarity: Option<i32>) -> usize {
-        let before = self.inventory.len();
-        self.inventory.retain(|_, slot| {
-            if slot.locked {
-                return true;
-            }
-            match action {
-                BulkAction::Salvage => !(slot.uid.is_some() && Some(slot.rarity) == rarity),
-                BulkAction::Sell | BulkAction::Deposit => false,
-            }
-        });
-        before - self.inventory.len()
+        self.bulk_effect(action, rarity).processed
     }
 
-    fn snapshot(&self) -> Snapshot {
-        let slots = self
+    /// 按 `docs/executor-spike.md` 第 2.2 节执行一次批量操作。
+    pub fn bulk_effect(&mut self, action: BulkAction, rarity: Option<i32>) -> BulkEffect {
+        let mut effect = BulkEffect::default();
+        let candidates: Vec<u32> = self
             .inventory
+            .iter()
+            .filter(|(_, s)| !s.locked)
+            .filter(|(_, s)| match action {
+                BulkAction::Salvage => s.uid.is_some() && !s.protected && Some(s.rarity) == rarity,
+                BulkAction::Sell => {
+                    let kind_on = if s.uid.is_some() {
+                        self.sell_gear
+                    } else {
+                        self.sell_consumables
+                    };
+                    kind_on && self.sell_rarities.contains(&s.rarity)
+                }
+                BulkAction::Deposit => !(s.uid.is_none() && s.combat),
+            })
+            .map(|(i, _)| *i)
+            .collect();
+        for index in candidates {
+            if action == BulkAction::Deposit {
+                // 放入第一个空格；放不下的留在背包（游戏返回“未放入格数”）。
+                let free = (0..self.storage_size).find(|i| !self.storage.contains_key(i));
+                match (free, self.inventory.remove(&index)) {
+                    (Some(to), Some(slot)) => {
+                        self.storage.insert(to, slot);
+                        effect.processed += 1;
+                    }
+                    (None, Some(slot)) => {
+                        self.inventory.insert(index, slot);
+                        effect.not_fit += 1;
+                    }
+                    (_, None) => {}
+                }
+            } else if self.inventory.remove(&index).is_some() {
+                effect.processed += 1;
+            }
+        }
+        effect
+    }
+
+    /// 托管使用的背包摘要。
+    pub fn signature(&self) -> String {
+        let snapshot = self.snapshot();
+        snapshot
+            .containers
+            .iter()
+            .find(|c| c.kind == ContainerKind::Inventory)
+            .map(inventory_signature)
+            .unwrap_or_default()
+    }
+
+    fn slots(items: &BTreeMap<u32, SimSlot>) -> Vec<Slot> {
+        items
             .iter()
             .map(|(index, s)| Slot {
                 index: *index,
@@ -300,7 +453,10 @@ impl SimGame {
                 },
                 issues: Vec::new(),
             })
-            .collect();
+            .collect()
+    }
+
+    fn snapshot(&self) -> Snapshot {
         Snapshot {
             captured_at: format!("sim+{}", self.clock_ms),
             complete: true,
@@ -310,16 +466,148 @@ impl SimGame {
                     kind: ContainerKind::Inventory,
                     available: true,
                     slot_count: self.inventory_size,
-                    slots,
+                    slots: Self::slots(&self.inventory),
                 },
                 Container {
                     kind: ContainerKind::Storage,
                     available: true,
-                    slot_count: 40,
-                    slots: Vec::new(),
+                    slot_count: self.storage_size,
+                    slots: Self::slots(&self.storage),
                 },
             ],
         }
+    }
+
+    /// 组件在主线程调用前的检查（`docs/executor-spike.md` 第 4.4 节）；不通过时返回原因。
+    fn exec_refusal(
+        &self,
+        request: &BulkRequest,
+        rarity: Option<i32>,
+        before: &str,
+    ) -> Option<String> {
+        if let ExecutorStatus::Unavailable(reason) = &self.executor {
+            return Some(format!("执行器不可用：{}", reason.text()));
+        }
+        // 分解与存入自己不检查“忙”标志，组件必须替它们检查（D-023）。
+        if self.saving {
+            return Some("存档系统忙".to_owned());
+        }
+        if self.area != TOWN_AREA || self.game_state != PLAYING_STATE {
+            return Some("游戏不在城镇或不在游玩中".to_owned());
+        }
+        if before != request.expected_signature {
+            return Some("背包摘要与请求不同".to_owned());
+        }
+        if request.action == BulkAction::Salvage && rarity.is_none() {
+            return Some("分解品质不在允许范围内".to_owned());
+        }
+        if request.mode == BulkMode::Test {
+            let unlocked = self.inventory.values().filter(|s| !s.locked).count();
+            if request.action != BulkAction::Deposit || unlocked != 1 {
+                return Some("test 模式只允许存入，且背包恰好一件未锁定物品".to_owned());
+            }
+        }
+        None
+    }
+
+    /// 模拟锁定被绕过：移走一件托管锁定的物品。
+    fn lose_managed_lock(&mut self) {
+        let managed = self.managed_locked();
+        let target = self
+            .inventory
+            .iter()
+            .find(|(_, s)| s.uid.as_ref().is_some_and(|u| managed.contains(u)))
+            .map(|(i, _)| *i);
+        if let Some(index) = target {
+            self.inventory.remove(&index);
+        }
+    }
+
+    fn simulate_perform(&mut self, request: &BulkRequest) -> Result<BulkResult, ManagedError> {
+        if !self.connected {
+            return Err(ManagedError::NotConnected);
+        }
+        let fault = self.next_exec_fault.take();
+        if fault == Some(ExecFault::Error) {
+            return Err(ManagedError::Read("模拟执行器错误".to_owned()));
+        }
+        let receipt = format!("exec-{}", self.next_id());
+        let before = self.signature();
+        let rarity = request
+            .rarity
+            .as_deref()
+            .and_then(|name| sim_catalog().value_of(EnumKind::Rarity, name))
+            .and_then(|v| i32::try_from(v).ok());
+        let mut result = BulkResult {
+            outcome: BulkOutcome::NoOp,
+            returned: None,
+            before_signature: Some(before.clone()),
+            after_signature: None,
+            exception: None,
+            detail: None,
+            receipt: receipt.clone(),
+        };
+        let mut processed = 0;
+        match (fault, self.exec_refusal(request, rarity, &before)) {
+            (Some(ExecFault::NotStarted), _) => {
+                result.outcome = BulkOutcome::NotStarted;
+                result.detail = Some("模拟：游戏没有处理执行消息".to_owned());
+            }
+            (Some(ExecFault::Refused), _) => {
+                result.outcome = BulkOutcome::Refused;
+                result.detail = Some("模拟：组件拒绝".to_owned());
+            }
+            (_, Some(reason)) => {
+                result.outcome = BulkOutcome::Refused;
+                result.detail = Some(reason);
+            }
+            (Some(ExecFault::Failed), None) => {
+                result.outcome = BulkOutcome::Failed;
+                result.exception = Some("模拟托管异常：空引用".to_owned());
+            }
+            (_, None) if request.mode == BulkMode::DryRun => {
+                result.detail = Some("dry_run：未调用游戏方法".to_owned());
+            }
+            (_, None) => {
+                let effect = self.bulk_effect(request.action, rarity);
+                processed = effect.processed;
+                let count = i32::try_from(effect.processed).unwrap_or(i32::MAX);
+                let not_fit = i32::try_from(effect.not_fit).unwrap_or(i32::MAX);
+                result.returned = match request.action {
+                    BulkAction::Salvage => Some((count, 0)),
+                    BulkAction::Deposit => Some((count, not_fit)),
+                    BulkAction::Sell => None,
+                };
+                result.outcome = if processed > 0 {
+                    BulkOutcome::Ok
+                } else {
+                    BulkOutcome::NoOp
+                };
+                match fault {
+                    Some(ExecFault::Unknown) => {
+                        result.outcome = BulkOutcome::Unknown;
+                        result.returned = None;
+                        result.detail = Some("模拟：执行中超时".to_owned());
+                    }
+                    Some(ExecFault::WrongReturn) => {
+                        result.returned = result.returned.map(|(a, b)| (a.saturating_add(1), b));
+                    }
+                    Some(ExecFault::LosesLocked) => self.lose_managed_lock(),
+                    _ => {}
+                }
+                if request.mode == BulkMode::Apply && result.outcome == BulkOutcome::Ok {
+                    self.bulk_applied_before = true;
+                }
+            }
+        }
+        result.after_signature = Some(self.signature());
+        self.performs.push(SimPerform {
+            receipt,
+            request: request.clone(),
+            outcome: result.outcome,
+            processed,
+        });
+        Ok(result)
     }
 
     fn write_refusal(&self) -> Option<String> {
@@ -456,6 +744,26 @@ impl ManagedBackend for SimGame {
             None => action.label().to_owned(),
         }
     }
+
+    fn executor_status(&mut self) -> ExecutorStatus {
+        self.executor.clone()
+    }
+
+    fn perform(&mut self, request: &BulkRequest) -> Result<BulkResult, ManagedError> {
+        self.simulate_perform(request)
+    }
+
+    fn drag_confirmed(&self) -> bool {
+        self.drag_confirmed
+    }
+
+    fn writes_allow_online(&self) -> bool {
+        self.allow_online
+    }
+
+    fn bulk_applied_before(&self) -> bool {
+        self.bulk_applied_before
+    }
 }
 
 /// 可注入的故障（`docs/managed-spike.md` 第 5.4 节）。
@@ -549,17 +857,7 @@ impl Fault {
                 }
             }
             Fault::ManualTimeout => game.clock_ms += 11 * 60_000,
-            Fault::UserProcessesLocked => {
-                let managed = game.managed_locked();
-                let target = game
-                    .inventory
-                    .iter()
-                    .find(|(_, s)| s.uid.as_ref().is_some_and(|u| managed.contains(u)))
-                    .map(|(i, _)| *i);
-                if let Some(index) = target {
-                    game.inventory.remove(&index);
-                }
-            }
+            Fault::UserProcessesLocked => game.lose_managed_lock(),
             Fault::GameUpdate => game.game_build = "sim-2".to_owned(),
         }
     }

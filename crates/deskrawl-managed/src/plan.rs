@@ -145,6 +145,9 @@ pub struct Plan {
     pub affected: Vec<ItemRef>,
     /// 锁定会被拒绝的原因（例如在线角色）。
     pub write_refusal: Option<String>,
+    /// 批量动作如何执行：提交点时写入（自动执行，或保持人工步骤的原因）。
+    #[serde(default)]
+    pub execution: Option<String>,
 }
 
 impl Plan {
@@ -163,6 +166,9 @@ impl Plan {
         }
         if self.write_refusal.is_some() {
             text = format!("若允许，将锁定 {} 件；{text}", self.locks.len());
+        }
+        if let Some(execution) = &self.execution {
+            text.push_str(&format!("；{execution}"));
         }
         text
     }
@@ -378,6 +384,7 @@ pub fn make_plan(
         limit,
         affected,
         write_refusal: obs.write_refusal.clone(),
+        execution: None,
     })
 }
 

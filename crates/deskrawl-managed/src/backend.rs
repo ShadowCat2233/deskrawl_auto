@@ -2,7 +2,7 @@
 
 use deskrawl_core::{EnumCatalog, RuleSet, Snapshot};
 use deskrawl_game::{GameStatus, SaveState};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::settings::BulkAction;
 
@@ -88,9 +88,122 @@ pub enum ManagedError {
     /// 已有其他操作在运行，稍后重试。
     #[error("已有其他操作在运行")]
     Busy,
+    /// 执行器不可用（后端没有实现或尚未启用）。
+    #[error("执行器不可用")]
+    ExecutorUnavailable,
 }
 
-/// 托管模式的后端。实现者不得模拟输入、调用游戏函数或改动锁定以外的任何数据。
+/// 执行器不可用的原因。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum UnavailableReason {
+    /// 后端没有实现执行器（默认实现）。
+    NotImplemented,
+    /// 其他原因（例如适配包没有 `actions.json`、启用前核对失败），附中文说明。
+    Other(String),
+}
+
+impl UnavailableReason {
+    /// 中文说明。
+    pub fn text(&self) -> String {
+        match self {
+            Self::NotImplemented => "后端没有实现执行器".to_owned(),
+            Self::Other(detail) => detail.clone(),
+        }
+    }
+}
+
+/// 执行器状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "reason", rename_all = "snake_case")]
+pub enum ExecutorStatus {
+    /// 可用：已加载并通过启用前核对。
+    Available,
+    /// 不可用。
+    Unavailable(UnavailableReason),
+}
+
+/// 执行模式（`docs/executor-spike.md` 第 4.6 节）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkMode {
+    /// 完整前置检查，不调用游戏方法。
+    DryRun,
+    /// 只用于存入，且背包恰好有一件未锁定物品。
+    Test,
+    /// 完整流程。状态机只使用这一种。
+    #[default]
+    Apply,
+}
+
+/// 一次批量执行的请求（`docs/executor-spike.md` 第 5.1 节）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkRequest {
+    /// 轮次 ID。
+    pub round_id: String,
+    /// 批量动作。
+    pub action: BulkAction,
+    /// 分解的品质常量名（只用于分解）。
+    pub rarity: Option<String>,
+    /// 执行模式。
+    pub mode: BulkMode,
+    /// 提交点时的背包摘要：执行器读到的背包与之不同就拒绝，防止在计划之外的背包上执行。
+    pub expected_signature: String,
+}
+
+/// 批量执行的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkOutcome {
+    /// 已执行，至少处理了一件。
+    Ok,
+    /// 已执行，没有可处理的物品。
+    NoOp,
+    /// 没有开始执行（可重试）。
+    NotStarted,
+    /// 执行失败（例如托管异常）。
+    Failed,
+    /// 不知道是否执行（例如执行中超时或游戏退出），需要用户检查游戏。
+    Unknown,
+    /// 执行器在调用前拒绝（前置检查不通过）。
+    Refused,
+}
+
+impl BulkOutcome {
+    /// 文档中的名称。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NoOp => "no_op",
+            Self::NotStarted => "not_started",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// 一次批量执行的回报。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkResult {
+    /// 结果。
+    pub outcome: BulkOutcome,
+    /// 游戏方法的返回值：分解为 `(件数, 0)`，存入为 `(存入格数, 未放入格数)`，出售没有返回值。
+    pub returned: Option<(i32, i32)>,
+    /// 执行前的背包摘要。
+    pub before_signature: Option<String>,
+    /// 执行后的背包摘要。
+    pub after_signature: Option<String>,
+    /// 托管异常文本。
+    pub exception: Option<String>,
+    /// 拒绝或失败的说明。
+    pub detail: Option<String>,
+    /// 执行回执编号（真实的 `ExecReceipt` 由应用层写出）。
+    pub receipt: String,
+}
+
+/// 托管模式的后端。实现者不得模拟输入，也不得改动锁定以外的任何数据；游戏函数只能经
+/// [`ManagedBackend::perform`] 由进程内执行器调用（D-022、D-023）。
 pub trait ManagedBackend {
     /// 当前时间。
     fn now(&self) -> Now;
@@ -104,4 +217,30 @@ pub trait ManagedBackend {
     fn item_name(&self, asset: &str) -> Option<String>;
     /// 批量按钮在游戏中的显示文本。
     fn button_label(&self, action: BulkAction, rarity: Option<&str>) -> String;
+
+    /// 执行器状态。默认不可用，使没有执行器的后端保持 M8 的人工步骤。
+    fn executor_status(&mut self) -> ExecutorStatus {
+        ExecutorStatus::Unavailable(UnavailableReason::NotImplemented)
+    }
+
+    /// 调用一次批量动作。默认返回 [`ManagedError::ExecutorUnavailable`]。
+    fn perform(&mut self, request: &BulkRequest) -> Result<BulkResult, ManagedError> {
+        let _ = request;
+        Err(ManagedError::ExecutorUnavailable)
+    }
+
+    /// 本会话中用户是否已在界面确认“没有在拖拽物品”（D-023）。默认 `false`：未确认就不自动执行。
+    fn drag_confirmed(&self) -> bool {
+        false
+    }
+
+    /// 设置 `writes.allow_online` 的值。默认 `false`：拿不到设置时按不允许处理在线角色。
+    fn writes_allow_online(&self) -> bool {
+        false
+    }
+
+    /// 本数据目录中是否已有成功的自动执行（`apply`）。默认 `false`：首次只允许全部存入（D-023）。
+    fn bulk_applied_before(&self) -> bool {
+        false
+    }
 }
