@@ -1,0 +1,154 @@
+//! 组件跨回调保留的状态（`docs/executor-spec.md` 第 4.3 节）。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use deskrawl_exec_proto::ActionKey;
+
+use crate::runtime::{ClassHandle, MethodInfo};
+
+/// 接收对象的位置：声明类型与静态字段名。只缓存位置，不缓存对象本身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedReceiver {
+    /// 单例所在的类。
+    pub class: ClassHandle,
+    /// 静态字段名。
+    pub field: String,
+}
+
+/// `Arm` 时核对通过的一个条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEntry {
+    /// 逻辑名。
+    pub key: ActionKey,
+    /// 解析出的方法。
+    pub method: MethodInfo,
+    /// 接收对象；静态方法为 `None`。
+    pub receiver: Option<ResolvedReceiver>,
+    /// 允许的分解品质值；其他条目为空。
+    pub args: Vec<u32>,
+}
+
+/// 已启用的三个条目，以及启用时的适配包标识摘要与原始条目（供 `Probe` 重新核对）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmedSet {
+    /// 适配包标识摘要；之后的请求必须携带同一个摘要。
+    pub adapter_digest: [u8; 32],
+    /// `GameAssembly.dll` 的大小与修改时间。
+    pub assembly: (u64, i64),
+    /// 原始条目，`Probe` 用它重新做一次进程内核对。
+    pub entries: Vec<deskrawl_exec_proto::ExecutorEntry>,
+    /// 核对通过的三个条目，顺序与 `entries` 无关，按逻辑名查找。
+    pub resolved: Vec<ResolvedEntry>,
+}
+
+impl ArmedSet {
+    /// 按逻辑名取已核对的条目。
+    pub fn get(&self, key: ActionKey) -> Option<&ResolvedEntry> {
+        self.resolved.iter().find(|e| e.key == key)
+    }
+}
+
+/// 第一次处理时记录的线程编号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadRecord {
+    /// 钩子回调线程。
+    pub callback: u32,
+    /// 游戏窗口线程。
+    pub window: u32,
+}
+
+/// 组件状态。
+#[derive(Debug, Default)]
+pub struct ExecutorState {
+    pub(crate) armed: Option<ArmedSet>,
+    pub(crate) threads: Option<ThreadRecord>,
+    pub(crate) in_progress: bool,
+    pub(crate) last_seq: u64,
+}
+
+impl ExecutorState {
+    /// 新状态：未启用、未记录线程。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 是否已启用。
+    pub fn is_armed(&self) -> bool {
+        self.armed.is_some()
+    }
+
+    /// 已启用的条目。
+    pub fn armed(&self) -> Option<&ArmedSet> {
+        self.armed.as_ref()
+    }
+
+    /// 记录的线程编号。
+    pub fn threads(&self) -> Option<ThreadRecord> {
+        self.threads
+    }
+
+    /// 上次领取的请求序号。
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    /// 是否正在处理一个请求（用于检测重入）。
+    pub fn in_progress(&self) -> bool {
+        self.in_progress
+    }
+
+    /// 标记正在处理（测试用来模拟嵌套进入）。
+    pub fn set_in_progress(&mut self, value: bool) {
+        self.in_progress = value;
+    }
+
+    /// 清除启用状态与全部缓存（`Unload`，或宿主进程编号变化后换了一块共享内存）。
+    pub fn clear(&mut self) {
+        self.armed = None;
+        self.threads = None;
+        self.last_seq = 0;
+    }
+}
+
+/// 模块级重入标志：处理期间再进入的回调直接放行不处理。
+///
+/// 游戏主线程在执行托管代码时可能泵消息（模态对话框、覆盖层），钩子回调会被嵌套调用；
+/// 嵌套的调用不能再碰共享内存与运行时，否则会在一次批量调用中途开始另一次。
+#[derive(Debug)]
+pub struct ReentryFlag(AtomicBool);
+
+impl ReentryFlag {
+    /// 未进入状态。
+    pub const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// 尝试进入；已在处理中时返回 `None`。返回的令牌被丢弃时自动退出。
+    pub fn try_enter(&self) -> Option<ReentryToken<'_>> {
+        self.0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| ReentryToken(&self.0))
+    }
+
+    /// 当前是否在处理中。
+    pub fn is_entered(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Default for ReentryFlag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 进入令牌；丢弃时（包括 panic 展开时）清除标志。
+#[derive(Debug)]
+pub struct ReentryToken<'a>(&'a AtomicBool);
+
+impl Drop for ReentryToken<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}

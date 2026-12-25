@@ -10,6 +10,7 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | --- | --- | --- | --- |
 | `deskrawl-core` | lib | 规则模型、判定、物品/词条模型、预览计算。无 I/O，无 Windows API。 | — |
 | `deskrawl-exec-proto` | lib | 进程内执行器协议（`executor-spec.md` 第 3 节）：4096 字节共享内存布局的定长小端编解码、命令与响应、宿主与组件的纯函数状态转换、背包摘要、`actions.json` 模型与校验、`Arm` 载荷。纯计算，无 I/O、无 `unsafe`；外部依赖只有 `serde`、`serde_json`、`thiserror`、`sha2`。 | — |
+| `deskrawl-executor` | cdylib + rlib | 进程内执行器组件（`executor-spec.md` 第 4 节）：由宿主经 `WH_GETMESSAGE` 线程钩子加载进游戏进程，导出钩子回调 `deskrawl_executor_hook_proc` 与 `deskrawl_executor_version`；在游戏窗口线程处理共享内存中的 `Arm`/`Probe`/批量命令/`Unload`；命令处理是纯安全 Rust，经 `Platform` 与 `Il2cppRuntime` trait 与系统隔离（测试用假实现）。`unsafe` 只在 `sys` 模块（以及 `hook_probe` 示例的 `sys` 模块）。rlib 只供测试与宿主侧示例链接。 | exec-proto |
 | `deskrawl-store` | lib | 数据目录解析、原子写、备份、JSONL 日志、配置迁移。 | core |
 | `deskrawl-game` | lib | 进程/模块枚举、内存读写、PE 与 IL2CPP metadata 解析、物品对象读取、写操作。 | core |
 | `deskrawl-adapt` | lib | 适配包规范（见 `gap-spec.md`）、验签、信任库、来源加载、本机布局生成。 | core, game |
@@ -25,6 +26,17 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 `deskrawl-adapt-cli` 依赖 `deskrawl-store` 只为确定默认信任库位置 `<数据目录>\config\trust.toml`，并在写入时持有数据目录锁、经 `Store` 备份与原子替换；`deskrawl-adapt` 本身不依赖 store，信任库路径由调用方传入。
 
 发布签名（`app-spec.md` 第 4 节）的实现放在 `deskrawl-updater` 的 `release` 模块：更新器（只允许依赖 store）与 `release-sign`/`release-verify` 命令共用这一份实现，因此 `deskrawl-adapt-cli` 依赖 `deskrawl-updater`。私钥文件的读取与公钥的格式检查仍在 `deskrawl-adapt`，命令行把解析出的密钥交给 `release` 模块。
+
+### `deskrawl-executor` 的外部依赖与 panic 策略
+
+| 依赖 | 用途 | 许可证 |
+| --- | --- | --- |
+| `windows-sys` 0.61（与工作区同版本） | 组件：`DisableThreadLibraryCalls`、`CallNextHookEx`、`RegisterWindowMessageW`、`OpenFileMappingW`/`MapViewOfFile`、`VirtualQuery`、`EnumWindows`/`GetWindowThreadProcessId`、`GetModuleHandleW`/`GetProcAddress`（解析 `GameAssembly.dll` 的 IL2CPP 导出）、`K32GetModuleInformation`、`GetTickCount64`；示例另用 `SetWindowsHookExW`、`CreateFileMappingW`（只授予当前用户 SID 的 DACL）、Toolhelp 只读快照 | MIT OR Apache-2.0 |
+
+- 不依赖其他内部 crate，也不新增外部 crate；错误类型手写 `Display`，不引入 `thiserror`。
+- 组件不创建线程，`DllMain` 只对 `DLL_PROCESS_ATTACH` 调用 `DisableThreadLibraryCalls`，不写游戏内存，不修改游戏文件、注册表或 PlayerPrefs；IL2CPP 只经公开导出访问，唯一直接读取的运行时结构是 `MethodInfo` 的首字段（方法代码指针，没有对应导出）。
+- 共享内存的状态字段用 32 位原子比较交换修改：组件“领取”与宿主“撤销”竞争时只有一方成功；组件在本地副本上运行 `deskrawl-exec-proto` 的状态转换，写回时最后以 Release 顺序发布状态。
+- **panic 策略**：工作区 `[profile.release]` 的 `panic` 由 `"abort"` 改为 `"unwind"`（工作区没有 `[profile.dev]` 覆盖，开发构建本来就是 unwind）。组件运行在游戏进程内，panic 必须在 FFI 边界被 `catch_unwind` 捕获并转成 `Failed/Internal` 响应，而不能终止游戏；Cargo 不支持按 crate 设置 panic 策略，因此整个工作区改用 unwind。其他二进制的行为不变：工作区禁止 `panic!`、`unwrap()`、`expect()` 的 lint 继续生效，正常流程不会 panic。组件还在第一次处理消息时为自己的 std 安装静默的 panic 钩子，避免 panic 文本经标准错误进入游戏日志。
 
 ### `deskrawl-app` 的外部依赖
 

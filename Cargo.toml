@@ -6,6 +6,7 @@ members = [
     "crates/deskrawl-app",
     "crates/deskrawl-core",
     "crates/deskrawl-exec-proto",
+    "crates/deskrawl-executor",
     "crates/deskrawl-game",
     "crates/deskrawl-http",
     "crates/deskrawl-managed",
@@ -78,4 +79,7 @@ lto = true
 codegen-units = 1
 strip = true
 opt-level = "s"
-panic = "abort"
+# 进程内执行器（deskrawl-executor）运行在游戏进程中，panic 必须在 FFI 边界被 catch_unwind 捕获并
+# 转成响应，不能终止游戏；Cargo 不支持按 crate 设置 panic 策略，因此整个工作区使用 unwind。
+# 其余二进制正常流程同样不 panic（工作区 lint 禁止 panic/unwrap/expect），行为不变。
+panic = "unwind"

@@ -1,0 +1,55 @@
+[package]
+name = "deskrawl-executor"
+description = "deskrawl_auto 进程内执行器组件：WH_GETMESSAGE 钩子回调、共享内存请求处理、Arm/Probe/Unload 与 IL2CPP 抽象"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib 是由 Windows 加载进游戏进程的组件；rlib 供测试与 hook_probe 示例链接。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+deskrawl-exec-proto = { path = "../deskrawl-exec-proto" }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# 只有宿主侧示例 hook_probe 需要的特性放在这里，不进入组件本身的依赖说明。
+[dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# 与 deskrawl-game 相同：工作区对 unsafe_code 使用 forbid，无法在源码中局部放开；本 crate 需要在
+# `sys` 模块调用 Win32 与 IL2CPP 导出，因此复制工作区 lint 并把 unsafe_code 降为 deny，仅在该模块
+# （以及示例的 `sys` 模块）内 allow。其余 lint 与工作区保持一致。
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"

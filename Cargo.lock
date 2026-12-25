@@ -568,6 +568,7 @@ name = "deskrawl-adapt"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "deskrawl-exec-proto",
  "deskrawl-game",
  "ed25519-dalek",
  "getrandom 0.4.4",
@@ -651,10 +652,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskrawl-executor"
+version = "0.1.0"
+dependencies = [
+ "deskrawl-exec-proto",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "deskrawl-game"
 version = "0.1.0"
 dependencies = [
  "deskrawl-core",
+ "deskrawl-exec-proto",
  "iced-x86",
  "serde",
  "serde_json",

@@ -1,0 +1,437 @@
+//! 测试共用的假运行时、假平台与虚构夹具。所有类型名、token、RVA、地址与代码字节都是编造的，
+//! 与任何真实游戏无关。
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    dead_code,
+    missing_docs
+)]
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use deskrawl_exec_proto::{
+    ActionsFile, ArmPayload, CODE_DIGEST_LEN, ClassRef, Command, ExecutorEntry, MethodSig,
+    ReceiverRef, Request, Response, SHM_SIZE, ShmBuf, TYPE_INT32, TYPE_VOID, adapter_digest,
+    code_digest_hex, host_begin, host_init,
+};
+use deskrawl_executor::{
+    Arg, ClassHandle, ExecutorState, HandleReport, Il2cppRuntime, InvokeResult, ManagedObject,
+    MethodHandle, MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind, StaticFieldRead,
+    Value, handle_request,
+};
+
+pub const ADAPTER_ID: &str = "fixture-0.0.1-b1";
+pub const HOST_PID: u32 = 4242;
+pub const IMAGE: &str = "Fixture.Game.dll";
+pub const BASE: usize = 0x1_8000_0000;
+pub const ASSEMBLY_SIZE: u64 = 123_456_789;
+pub const ASSEMBLY_MTIME: i64 = 1_700_000_000;
+pub const MAIN_TID: u32 = 1111;
+pub const NOW_MS: u64 = 50_000;
+pub const BEFORE_SIG: u64 = 0x1111_2222_3333_4444;
+pub const AFTER_SIG: u64 = 0x5555_6666_7777_8888;
+
+pub const SALVAGE_CLASS: ClassHandle = ClassHandle(0x10);
+pub const TRADER_CLASS: ClassHandle = ClassHandle(0x20);
+pub const VAULT_CLASS: ClassHandle = ClassHandle(0x30);
+pub const SALVAGE_TOKEN: u32 = 0x0600_0001;
+pub const SELL_TOKEN: u32 = 0x0600_0002;
+pub const DEPOSIT_TOKEN: u32 = 0x0600_0003;
+pub const SALVAGE_RVA: u32 = 0x1000;
+pub const SELL_RVA: u32 = 0x2000;
+pub const DEPOSIT_RVA: u32 = 0x3000;
+pub const TRADER_OBJ: ObjectHandle = ObjectHandle(0xA000);
+pub const VAULT_OBJ: ObjectHandle = ObjectHandle(0xB000);
+pub const PAIR_TYPE: &str = "Fixture.Pair";
+pub const TIER_TYPE: &str = "Fixture.Tier";
+
+/// 某个 RVA 处的虚构入口代码。
+pub fn fake_code(rva: u32) -> Vec<u8> {
+    (0..CODE_DIGEST_LEN + 16)
+        .map(|i| (i as u32).wrapping_mul(7).wrapping_add(rva >> 8) as u8)
+        .collect()
+}
+
+fn class_ref(namespace: &str, name: &str) -> ClassRef {
+    ClassRef {
+        image: IMAGE.to_owned(),
+        namespace: namespace.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+pub fn actions() -> ActionsFile {
+    let digest = |rva| code_digest_hex(&fake_code(rva)).unwrap();
+    let file = ActionsFile {
+        schema: 1,
+        executor: vec![
+            ExecutorEntry {
+                key: "salvage_all_by_rarity".to_owned(),
+                class: class_ref("Fixture", "ScrapWorks"),
+                method: MethodSig {
+                    token: SALVAGE_TOKEN,
+                    is_static: true,
+                    params: vec![TIER_TYPE.to_owned()],
+                    returns: TYPE_INT32.to_owned(),
+                },
+                rva: SALVAGE_RVA,
+                code_sha256_16: digest(SALVAGE_RVA),
+                receiver: None,
+                args: vec![0, 1, 2, 3],
+            },
+            ExecutorEntry {
+                key: "merchant_sell_all".to_owned(),
+                class: class_ref("", "TraderPanel"),
+                method: MethodSig {
+                    token: SELL_TOKEN,
+                    is_static: false,
+                    params: vec![],
+                    returns: TYPE_VOID.to_owned(),
+                },
+                rva: SELL_RVA,
+                code_sha256_16: digest(SELL_RVA),
+                receiver: Some(ReceiverRef {
+                    class: class_ref("", "TraderPanel"),
+                    static_field: "Current".to_owned(),
+                }),
+                args: vec![],
+            },
+            ExecutorEntry {
+                key: "storage_deposit_all".to_owned(),
+                class: class_ref("Fixture", "Vault"),
+                method: MethodSig {
+                    token: DEPOSIT_TOKEN,
+                    is_static: false,
+                    params: vec![],
+                    returns: PAIR_TYPE.to_owned(),
+                },
+                rva: DEPOSIT_RVA,
+                code_sha256_16: digest(DEPOSIT_RVA),
+                receiver: Some(ReceiverRef {
+                    class: class_ref("Fixture", "Vault"),
+                    static_field: "Shared".to_owned(),
+                }),
+                args: vec![],
+            },
+        ],
+    };
+    file.validate().unwrap();
+    file
+}
+
+pub fn arm_payload() -> ArmPayload {
+    ArmPayload::from_actions(ADAPTER_ID, ASSEMBLY_SIZE, ASSEMBLY_MTIME, &actions()).unwrap()
+}
+
+fn method(
+    handle: usize,
+    token: u32,
+    is_static: bool,
+    params: &[&str],
+    ret: &str,
+    rva: u32,
+) -> MethodInfo {
+    MethodInfo {
+        handle: MethodHandle(handle),
+        token,
+        is_static,
+        param_count: params.len() as u32,
+        param_types: params.iter().map(|s| (*s).to_owned()).collect(),
+        return_type: ret.to_owned(),
+        code_address: BASE + rva as usize,
+    }
+}
+
+/// 可编程的假 IL2CPP 运行时。
+#[derive(Debug, Clone)]
+pub struct FakeRuntime {
+    pub classes: HashMap<(String, String, String), ClassHandle>,
+    pub methods: HashMap<(ClassHandle, u32), MethodInfo>,
+    pub code: HashMap<usize, Vec<u8>>,
+    pub statics: HashMap<(ClassHandle, String), StaticFieldRead>,
+    pub vm_thread: bool,
+    pub attached: bool,
+    pub save_busy: Option<bool>,
+    pub game_state: Option<bool>,
+    pub inventory_before: Option<u64>,
+    pub inventory_after: Option<u64>,
+    pub invoke_result: InvokeResult,
+    pub invocations: Vec<(MethodHandle, Option<ObjectHandle>, Vec<Arg>, ReturnKind)>,
+    pub panic_on_invoke: bool,
+    pub panic_on_resolve: bool,
+}
+
+impl FakeRuntime {
+    pub fn new() -> Self {
+        let mut classes = HashMap::new();
+        let key = |ns: &str, n: &str| (IMAGE.to_owned(), ns.to_owned(), n.to_owned());
+        classes.insert(key("Fixture", "ScrapWorks"), SALVAGE_CLASS);
+        classes.insert(key("", "TraderPanel"), TRADER_CLASS);
+        classes.insert(key("Fixture", "Vault"), VAULT_CLASS);
+        let mut methods = HashMap::new();
+        methods.insert(
+            (SALVAGE_CLASS, SALVAGE_TOKEN),
+            method(
+                0x100,
+                SALVAGE_TOKEN,
+                true,
+                &[TIER_TYPE],
+                TYPE_INT32,
+                SALVAGE_RVA,
+            ),
+        );
+        methods.insert(
+            (TRADER_CLASS, SELL_TOKEN),
+            method(0x200, SELL_TOKEN, false, &[], TYPE_VOID, SELL_RVA),
+        );
+        methods.insert(
+            (VAULT_CLASS, DEPOSIT_TOKEN),
+            method(0x300, DEPOSIT_TOKEN, false, &[], PAIR_TYPE, DEPOSIT_RVA),
+        );
+        let mut code = HashMap::new();
+        for rva in [SALVAGE_RVA, SELL_RVA, DEPOSIT_RVA] {
+            code.insert(BASE + rva as usize, fake_code(rva));
+        }
+        let mut statics = HashMap::new();
+        statics.insert((TRADER_CLASS, "Current".to_owned()), alive(TRADER_OBJ));
+        statics.insert((VAULT_CLASS, "Shared".to_owned()), alive(VAULT_OBJ));
+        Self {
+            classes,
+            methods,
+            code,
+            statics,
+            vm_thread: true,
+            attached: true,
+            save_busy: Some(false),
+            game_state: None,
+            inventory_before: Some(BEFORE_SIG),
+            inventory_after: Some(AFTER_SIG),
+            invoke_result: InvokeResult::Ok(Value::Void),
+            invocations: Vec::new(),
+            panic_on_invoke: false,
+            panic_on_resolve: false,
+        }
+    }
+
+    pub fn method_mut(&mut self, class: ClassHandle, token: u32) -> &mut MethodInfo {
+        self.methods.get_mut(&(class, token)).unwrap()
+    }
+}
+
+impl Default for FakeRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn alive(handle: ObjectHandle) -> StaticFieldRead {
+    StaticFieldRead {
+        self_typed: true,
+        object: Some(ManagedObject {
+            handle,
+            alive: true,
+        }),
+    }
+}
+
+impl Il2cppRuntime for FakeRuntime {
+    fn resolve_class(&mut self, image: &str, namespace: &str, name: &str) -> Option<ClassHandle> {
+        if self.panic_on_resolve {
+            panic!("注入的解析 panic");
+        }
+        self.classes
+            .get(&(image.to_owned(), namespace.to_owned(), name.to_owned()))
+            .copied()
+    }
+
+    fn find_method_by_token(&mut self, class: ClassHandle, token: u32) -> Option<MethodInfo> {
+        self.methods.get(&(class, token)).cloned()
+    }
+
+    fn read_code_bytes(&mut self, address: usize, len: usize) -> Option<Vec<u8>> {
+        self.code
+            .get(&address)
+            .and_then(|c| c.get(..len))
+            .map(<[u8]>::to_vec)
+    }
+
+    fn static_field_object(&mut self, class: ClassHandle, field: &str) -> Option<StaticFieldRead> {
+        self.statics.get(&(class, field.to_owned())).copied()
+    }
+
+    fn invoke(
+        &mut self,
+        method: &MethodInfo,
+        receiver: Option<ObjectHandle>,
+        args: &[Arg],
+        ret: ReturnKind,
+    ) -> InvokeResult {
+        self.invocations
+            .push((method.handle, receiver, args.to_vec(), ret));
+        if self.panic_on_invoke {
+            panic!("注入的调用 panic");
+        }
+        self.invoke_result.clone()
+    }
+
+    fn is_vm_thread(&mut self) -> bool {
+        self.vm_thread
+    }
+
+    fn thread_attached(&mut self) -> bool {
+        self.attached
+    }
+
+    fn save_system_busy(&mut self) -> Option<bool> {
+        self.save_busy
+    }
+
+    fn game_state_allows(&mut self) -> Option<bool> {
+        self.game_state
+    }
+
+    fn inventory_digest(&mut self) -> Option<u64> {
+        if self.invocations.is_empty() {
+            self.inventory_before
+        } else {
+            self.inventory_after
+        }
+    }
+}
+
+/// 可编程的假平台；微秒时钟每次读取前进 5。
+#[derive(Debug)]
+pub struct FakePlatform {
+    pub current_tid: Cell<u32>,
+    pub window_tid: Cell<Option<u32>>,
+    pub now_ms: Cell<u64>,
+    pub now_us: Cell<u64>,
+    pub module: Option<ModuleInfo>,
+}
+
+impl FakePlatform {
+    pub fn new() -> Self {
+        Self {
+            current_tid: Cell::new(MAIN_TID),
+            window_tid: Cell::new(Some(MAIN_TID)),
+            now_ms: Cell::new(NOW_MS),
+            now_us: Cell::new(1_000),
+            module: Some(ModuleInfo {
+                base: BASE,
+                path: PathBuf::from("C:\\fixture\\GameAssembly.dll"),
+                size: ASSEMBLY_SIZE,
+                mtime_unix: ASSEMBLY_MTIME,
+            }),
+        }
+    }
+}
+
+impl Default for FakePlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Platform for FakePlatform {
+    fn current_thread_id(&self) -> u32 {
+        self.current_tid.get()
+    }
+
+    fn window_thread_id(&self) -> Option<u32> {
+        self.window_tid.get()
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.now_ms.get()
+    }
+
+    fn monotonic_us(&self) -> u64 {
+        let v = self.now_us.get();
+        self.now_us.set(v + 5);
+        v
+    }
+
+    fn game_assembly(&self) -> Option<ModuleInfo> {
+        self.module.clone()
+    }
+}
+
+/// 一个完整的假环境：共享内存、运行时、平台与组件状态。
+pub struct World {
+    pub shm: Box<ShmBuf>,
+    pub rt: FakeRuntime,
+    pub platform: FakePlatform,
+    pub state: ExecutorState,
+}
+
+impl World {
+    pub fn new() -> Self {
+        let mut shm = Box::new([0u8; SHM_SIZE]);
+        host_init(&mut shm, HOST_PID);
+        Self {
+            shm,
+            rt: FakeRuntime::new(),
+            platform: FakePlatform::new(),
+            state: ExecutorState::new(),
+        }
+    }
+
+    /// 宿主侧的请求（截止时间在当前时间之后）。
+    pub fn request(&self, command: Command) -> Request {
+        let digest = match &command {
+            Command::Arm(p) => adapter_digest(&p.adapter_id),
+            _ => adapter_digest(ADAPTER_ID),
+        };
+        Request {
+            command,
+            adapter_digest: digest,
+            expected_signature: BEFORE_SIG,
+            deadline_ms: NOW_MS + 2_000,
+        }
+    }
+
+    /// 宿主开始请求。
+    pub fn begin(&mut self, request: &Request) -> u64 {
+        host_begin(&mut self.shm, request).unwrap()
+    }
+
+    /// 组件处理一次。
+    pub fn handle(&mut self) -> HandleReport {
+        handle_request(&mut self.shm, &mut self.rt, &self.platform, &mut self.state)
+    }
+
+    /// 开始请求、处理并解码响应。
+    pub fn run_request(&mut self, request: &Request) -> (HandleReport, Response) {
+        self.begin(request);
+        let report = self.handle();
+        let response = Response::decode(&self.shm).expect("处理后缓冲区必须能解码出响应");
+        (report, response)
+    }
+
+    pub fn run(&mut self, command: Command) -> (HandleReport, Response) {
+        let request = self.request(command);
+        self.run_request(&request)
+    }
+
+    /// 成功启用。
+    pub fn arm(&mut self) {
+        let (_, r) = self.run(Command::Arm(arm_payload()));
+        assert_eq!(
+            r.outcome,
+            deskrawl_exec_proto::Outcome::Ok,
+            "{:?}",
+            r.exception
+        );
+        assert!(self.state.is_armed());
+    }
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self::new()
+    }
+}

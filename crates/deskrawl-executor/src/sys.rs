@@ -1,0 +1,1050 @@
+//! 本 crate 中唯一调用 Win32 API 与 IL2CPP 导出的模块。
+//!
+//! - `DllMain` 只对 `DLL_PROCESS_ATTACH` 调用 `DisableThreadLibraryCalls`；
+//! - 导出 `deskrawl_executor_hook_proc`（`WH_GETMESSAGE` 的 `GetMsgProc`）与 `deskrawl_executor_version`；
+//! - 共享内存只读写映射宿主创建的 `Local\deskrawl_auto.executor.<宿主进程编号>`；
+//! - IL2CPP 只经 `GameAssembly.dll` 的公开导出访问，不解引用任何托管对象的字段。
+//!
+//! 不创建线程，不写游戏内存，不修改游戏文件、注册表或 PlayerPrefs。
+#![allow(unsafe_code)]
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::iter;
+use std::mem;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, Once, OnceLock, TryLockError};
+use std::time::{Instant, UNIX_EPOCH};
+
+use deskrawl_exec_proto::layout::OFF_STATE;
+use deskrawl_exec_proto::{SHM_SIZE, ShmBuf, State};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
+};
+use windows_sys::Win32::System::Memory::{
+    FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, PAGE_GUARD, PAGE_NOACCESS,
+    UnmapViewOfFile, VirtualQuery,
+};
+use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+    MSG, PM_REMOVE, RegisterWindowMessageW, WM_NULL,
+};
+use windows_sys::core::BOOL;
+
+use crate::handler::{COMPONENT_VERSION, HandleReport, handle_request};
+use crate::runtime::{
+    Arg, ClassHandle, Il2cppRuntime, InvokeResult, ManagedObject, MethodHandle, MethodInfo,
+    ModuleInfo, ObjectHandle, Platform, ReturnKind, StaticFieldRead, Value,
+};
+use crate::state::{ExecutorState, ReentryFlag};
+use crate::{GAME_ASSEMBLY_MODULE, HOOK_MESSAGE_NAME, shm_name};
+
+/// 处理期间再进入的回调直接放行。
+static REENTRY: ReentryFlag = ReentryFlag::new();
+/// 当前会话：宿主进程编号、共享内存映射、组件状态与运行时缓存。
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// 注册消息号；0 表示尚未注册成功。
+static MESSAGE_ID: AtomicU32 = AtomicU32::new(0);
+/// 只设置一次的静默 panic 钩子。
+static QUIET_PANICS: Once = Once::new();
+/// 高精度时钟的起点。
+static CLOCK_START: OnceLock<Instant> = OnceLock::new();
+
+/// DLL 入口。加载器锁下不做任何工作，只关闭线程通知（组件不需要线程挂接回调）。
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> BOOL {
+    if reason == DLL_PROCESS_ATTACH {
+        // SAFETY: module 是加载器传入的本模块句柄；DisableThreadLibraryCalls 在 DllMain 中调用是
+        // 文档允许的，不获取其他锁。失败只意味着仍会收到线程通知，按设计忽略。
+        unsafe { DisableThreadLibraryCalls(module as HMODULE) };
+    }
+    1
+}
+
+/// 组件版本（`major<<16 | minor<<8 | patch`），宿主加载后核对。
+#[unsafe(no_mangle)]
+pub extern "system" fn deskrawl_executor_version() -> u32 {
+    COMPONENT_VERSION.to_u32()
+}
+
+/// `WH_GETMESSAGE` 钩子回调（`GetMsgProc`）。
+///
+/// 只处理 `PM_REMOVE` 取出的本组件注册消息：把消息改成 `WM_NULL` 后处理共享内存中的请求；
+/// 其他消息与 `code < 0` 一律原样交给下一个钩子。任何 panic 都在这里被截住，不跨越 FFI 边界。
+#[unsafe(no_mangle)]
+pub extern "system" fn deskrawl_executor_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && wparam == PM_REMOVE as usize && lparam != 0 {
+        let _ = catch_unwind(AssertUnwindSafe(|| on_message(lparam)));
+    }
+    // SAFETY: CallNextHookEx 的第一个参数会被忽略，可以为空；其余参数原样转交。
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+fn message_id() -> Option<u32> {
+    let cached = MESSAGE_ID.load(Ordering::Relaxed);
+    if cached != 0 {
+        return Some(cached);
+    }
+    let name = to_wide(HOOK_MESSAGE_NAME);
+    // SAFETY: name 是本函数持有的以 NUL 结尾的 UTF-16 缓冲区，调用期间有效。
+    let id = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+    if id == 0 {
+        return None;
+    }
+    MESSAGE_ID.store(id, Ordering::Relaxed);
+    Some(id)
+}
+
+fn on_message(lparam: LPARAM) {
+    let Some(id) = message_id() else {
+        return;
+    };
+    // SAFETY: WH_GETMESSAGE 回调的 lParam 指向系统传入的 MSG，回调返回前有效且可写（文档允许修改）。
+    let msg = unsafe { &mut *(lparam as *mut MSG) };
+    if msg.message != id {
+        return;
+    }
+    // 嵌套进入时原样放行：外层处理结束前不碰共享内存与运行时。
+    let Some(_token) = REENTRY.try_enter() else {
+        return;
+    };
+    // 改成 WM_NULL，游戏的窗口过程只会看到一条空消息。
+    msg.message = WM_NULL;
+    let Ok(host_pid) = u32::try_from(msg.lParam) else {
+        return;
+    };
+    if host_pid == 0 {
+        return;
+    }
+    // 组件自己的 std 有独立的 panic 钩子；静默它，避免 panic 文本经标准错误进入游戏日志。
+    QUIET_PANICS.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+    process(host_pid);
+}
+
+fn process(host_pid: u32) {
+    let mut guard = match SESSION.try_lock() {
+        Ok(g) => g,
+        // 上次处理 panic 过：状态由 handle_request 自己保证一致，继续使用。
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    if guard.as_ref().map(|s| s.host_pid) != Some(host_pid) {
+        // 宿主进程编号变化：释放旧映射与缓存，打开新宿主的共享内存。
+        *guard = None;
+        match SharedView::open(host_pid) {
+            Ok(view) => {
+                *guard = Some(Session {
+                    host_pid,
+                    view,
+                    state: ExecutorState::new(),
+                    runtime: ProcessRuntime::new(),
+                });
+            }
+            Err(_) => return,
+        }
+    }
+    let release = match guard.as_mut() {
+        Some(session) => session.run(),
+        None => false,
+    };
+    if release {
+        // Unload（或共享内存不再可信）：丢弃会话即解除映射、清空缓存。
+        *guard = None;
+    }
+}
+
+struct Session {
+    host_pid: u32,
+    view: SharedView,
+    state: ExecutorState,
+    runtime: ProcessRuntime,
+}
+
+impl Session {
+    /// 处理一次请求；返回是否应释放会话。
+    fn run(&mut self) -> bool {
+        // 先用原子比较交换把“已请求”改成“执行中”：宿主同时撤销时只有一方成功，
+        // 撤销成功则组件不执行；领取成功后宿主按协议不再写共享内存。
+        if !self.view.try_claim() {
+            return false;
+        }
+        let mut local: ShmBuf = [0u8; SHM_SIZE];
+        self.view.copy_out(&mut local);
+        // 本地副本恢复为“已请求”，由 handle_request 按 proto 的状态转换再领取并校验一次。
+        local[OFF_STATE..OFF_STATE + 4].copy_from_slice(&State::Requested.code().to_le_bytes());
+        let report = handle_request(
+            &mut local,
+            &mut self.runtime,
+            &ProcessPlatform,
+            &mut self.state,
+        );
+        match report {
+            HandleReport::Responded { unload, .. } => {
+                self.view.publish(&local);
+                unload
+            }
+            HandleReport::Skipped(_) => {
+                // 没有执行：把状态还原为“已请求”，宿主超时后会撤销。
+                self.view.release_claim();
+                false
+            }
+            HandleReport::RespondFailed(_) => true,
+        }
+    }
+}
+
+/// 宿主创建的共享内存的读写视图。
+struct SharedView {
+    handle: HANDLE,
+    view: *mut u8,
+}
+
+// SAFETY: 视图指针与句柄只在持有 SESSION 互斥锁时使用；映射在进程内任何线程都有效。
+unsafe impl Send for SharedView {}
+
+impl SharedView {
+    fn open(host_pid: u32) -> Result<Self, u32> {
+        let name = to_wide(&shm_name(host_pid));
+        // SAFETY: name 是以 NUL 结尾的 UTF-16 缓冲区；只申请读写映射权限，句柄不可继承。
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, 0, name.as_ptr()) };
+        if handle.is_null() {
+            // SAFETY: 无参数，读取本线程的最后错误码。
+            return Err(unsafe { GetLastError() });
+        }
+        // SAFETY: handle 是刚打开的有效映射句柄；映射长度为协议固定的 SHM_SIZE。
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, SHM_SIZE) };
+        if view.Value.is_null() {
+            // SAFETY: 无参数，读取本线程的最后错误码。
+            let err = unsafe { GetLastError() };
+            // SAFETY: handle 有效且只在这里关闭一次。
+            unsafe { CloseHandle(handle) };
+            return Err(err);
+        }
+        let out = Self {
+            handle,
+            view: view.Value.cast::<u8>(),
+        };
+        // 宿主创建的映射小于协议长度时，后面的读写会越过视图：先确认整段已提交。
+        if region_len(out.view.cast_const()) < SHM_SIZE {
+            return Err(0);
+        }
+        Ok(out)
+    }
+
+    fn state(&self) -> &AtomicU32 {
+        // SAFETY: 视图按页对齐、长度至少 SHM_SIZE（open 已核对），OFF_STATE 是 4 的倍数，
+        // 因此该地址对 AtomicU32 对齐且在视图内；宿主进程对该字段同样只做 32 位原子访问。
+        unsafe { &*self.view.add(OFF_STATE).cast::<AtomicU32>() }
+    }
+
+    fn try_claim(&self) -> bool {
+        self.state()
+            .compare_exchange(
+                State::Requested.code(),
+                State::Executing.code(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn release_claim(&self) {
+        let _ = self.state().compare_exchange(
+            State::Executing.code(),
+            State::Requested.code(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn copy_out(&self, local: &mut ShmBuf) {
+        // SAFETY: 视图至少 SHM_SIZE 字节；领取成功后宿主不再写入，复制期间没有并发写。
+        unsafe { ptr::copy_nonoverlapping(self.view.cast_const(), local.as_mut_ptr(), SHM_SIZE) };
+    }
+
+    /// 写回除状态以外的全部字节，最后以 Release 顺序发布状态，宿主看到“完成”时响应一定已完整。
+    fn publish(&self, local: &ShmBuf) {
+        // SAFETY: 两段范围都在视图内且与状态字段不重叠；领取期间宿主不写共享内存。
+        unsafe {
+            ptr::copy_nonoverlapping(local.as_ptr(), self.view, OFF_STATE);
+            ptr::copy_nonoverlapping(
+                local.as_ptr().add(OFF_STATE + 4),
+                self.view.add(OFF_STATE + 4),
+                SHM_SIZE - OFF_STATE - 4,
+            );
+        }
+        let mut state = [0u8; 4];
+        state.copy_from_slice(&local[OFF_STATE..OFF_STATE + 4]);
+        self.state()
+            .store(u32::from_le_bytes(state), Ordering::Release);
+    }
+}
+
+impl Drop for SharedView {
+    fn drop(&mut self) {
+        // SAFETY: view 与 handle 由 open 取得且有效，只在这里各释放一次。
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view.cast::<c_void>(),
+            });
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// `address` 所在已提交区域从 `address` 起的可访问长度；不可访问时为 0。
+fn region_len(address: *const u8) -> usize {
+    // SAFETY: MEMORY_BASIC_INFORMATION 只含整数与指针，全零是合法值。
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { mem::zeroed() };
+    // SAFETY: VirtualQuery 只查询地址空间，不访问 address 处的内存；info 是本函数持有的结构体。
+    let n = unsafe {
+        VirtualQuery(
+            address.cast::<c_void>(),
+            &mut info,
+            mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if n == 0 || info.State != MEM_COMMIT {
+        return 0;
+    }
+    let protect = info.Protect;
+    if protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || protect & READABLE_PROTECT == 0 {
+        return 0;
+    }
+    let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    end.saturating_sub(address as usize)
+}
+
+/// 可读的页保护：只读、读写、写时复制及其可执行版本。
+const READABLE_PROTECT: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+
+/// Win32 实现的 [`Platform`]。
+struct ProcessPlatform;
+
+struct WindowSearch {
+    pid: u32,
+    thread: Option<u32>,
+}
+
+unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam 是 window_thread_id 传入的 WindowSearch 指针，EnumWindows 返回前一直有效，
+    // 且只在本线程同步访问。
+    let search = unsafe { &mut *(lparam as *mut WindowSearch) };
+    let mut pid = 0u32;
+    // SAFETY: hwnd 由 EnumWindows 提供；pid 指向本函数的局部变量。
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid != search.pid || tid == 0 {
+        return 1;
+    }
+    // SAFETY: hwnd 由 EnumWindows 提供，两个查询都只读窗口属性。
+    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+    // SAFETY: 同上。
+    let owned = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+    if visible && !owned {
+        search.thread = Some(tid);
+        // 返回 0 停止枚举：取第一个可见、无所有者的顶层窗口。
+        return 0;
+    }
+    1
+}
+
+impl Platform for ProcessPlatform {
+    fn current_thread_id(&self) -> u32 {
+        // SAFETY: 无参数。
+        unsafe { GetCurrentThreadId() }
+    }
+
+    fn window_thread_id(&self) -> Option<u32> {
+        let mut search = WindowSearch {
+            // SAFETY: 无参数。
+            pid: unsafe { GetCurrentProcessId() },
+            thread: None,
+        };
+        // SAFETY: 回调签名符合 WNDENUMPROC；lparam 指向本函数的局部变量，EnumWindows 同步返回。
+        // 回调提前停止时返回值为 0，按设计忽略。
+        unsafe {
+            EnumWindows(
+                Some(find_window_proc),
+                &mut search as *mut WindowSearch as LPARAM,
+            )
+        };
+        search.thread
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        // 系统范围的开机毫秒数：宿主与游戏两个进程读到的是同一个时钟。
+        // SAFETY: 无参数。
+        unsafe { GetTickCount64() }
+    }
+
+    fn monotonic_us(&self) -> u64 {
+        let start = CLOCK_START.get_or_init(Instant::now);
+        u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn game_assembly(&self) -> Option<ModuleInfo> {
+        let module = game_assembly_handle()?;
+        let mut buf = vec![0u16; 32 * 1024];
+        // SAFETY: module 是本进程已加载模块的句柄；buf 长度如实传入。
+        let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) };
+        let len = len as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        let path = PathBuf::from(String::from_utf16(&buf[..len]).ok()?);
+        let meta = std::fs::metadata(&path).ok()?;
+        let modified = meta.modified().ok()?;
+        let mtime_unix = match modified.duration_since(UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).ok()?,
+            Err(e) => -i64::try_from(e.duration().as_secs()).ok()?,
+        };
+        Some(ModuleInfo {
+            base: module as usize,
+            path,
+            size: meta.len(),
+            mtime_unix,
+        })
+    }
+}
+
+fn game_assembly_handle() -> Option<HMODULE> {
+    let name = to_wide(GAME_ASSEMBLY_MODULE);
+    // SAFETY: name 是以 NUL 结尾的 UTF-16 缓冲区；GetModuleHandleW 不增加引用计数，
+    // GameAssembly.dll 在游戏进程存续期间不会卸载。
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    (!module.is_null()).then_some(module)
+}
+
+/// 声明 IL2CPP 导出，并在加载时逐个按名称解析；缺少的导出为 `None`，只影响用到它的操作。
+macro_rules! il2cpp_exports {
+    ($( $name:ident : fn($($arg:ty),*) -> $ret:ty; )*) => {
+        #[allow(non_snake_case)]
+        struct Exports {
+            $( $name: Option<unsafe extern "C" fn($($arg),*) -> $ret>, )*
+        }
+
+        impl Exports {
+            fn load(module: HMODULE) -> Self {
+                Self {
+                    $( $name: {
+                        let symbol = concat!(stringify!($name), "\0");
+                        // SAFETY: module 是已加载的 GameAssembly.dll；symbol 以 NUL 结尾。
+                        let proc = unsafe { GetProcAddress(module, symbol.as_ptr()) };
+                        // SAFETY: 导出的签名按 IL2CPP 公开头文件 il2cpp-api-functions.h 声明；
+                        // x64 上 "C" 与 "system" 调用约定相同，函数指针之间按位转换。
+                        proc.map(|f| unsafe {
+                            mem::transmute::<
+                                unsafe extern "system" fn() -> isize,
+                                unsafe extern "C" fn($($arg),*) -> $ret,
+                            >(f)
+                        })
+                    }, )*
+                }
+            }
+        }
+    };
+}
+
+type Ptr = *mut c_void;
+type CPtr = *const c_void;
+
+il2cpp_exports! {
+    il2cpp_domain_get: fn() -> Ptr;
+    il2cpp_domain_get_assemblies: fn(CPtr, *mut usize) -> *const CPtr;
+    il2cpp_assembly_get_image: fn(CPtr) -> CPtr;
+    il2cpp_image_get_name: fn(CPtr) -> *const c_char;
+    il2cpp_class_from_name: fn(CPtr, *const c_char, *const c_char) -> Ptr;
+    il2cpp_class_get_methods: fn(Ptr, *mut Ptr) -> CPtr;
+    il2cpp_class_is_valuetype: fn(CPtr) -> u8;
+    il2cpp_class_is_subclass_of: fn(Ptr, Ptr, u8) -> u8;
+    il2cpp_class_from_type: fn(CPtr) -> Ptr;
+    il2cpp_method_get_token: fn(CPtr) -> u32;
+    il2cpp_method_get_param_count: fn(CPtr) -> u32;
+    il2cpp_method_get_param: fn(CPtr, u32) -> CPtr;
+    il2cpp_method_get_return_type: fn(CPtr) -> CPtr;
+    il2cpp_method_get_flags: fn(CPtr, *mut u32) -> u32;
+    il2cpp_type_get_name: fn(CPtr) -> *mut c_char;
+    il2cpp_free: fn(Ptr) -> ();
+    il2cpp_class_get_field_from_name: fn(Ptr, *const c_char) -> Ptr;
+    il2cpp_field_get_flags: fn(Ptr) -> i32;
+    il2cpp_field_get_type: fn(Ptr) -> CPtr;
+    il2cpp_field_static_get_value: fn(Ptr, Ptr) -> ();
+    il2cpp_field_get_value: fn(Ptr, Ptr, Ptr) -> ();
+    il2cpp_runtime_invoke: fn(CPtr, Ptr, *mut Ptr, *mut Ptr) -> Ptr;
+    il2cpp_object_unbox: fn(Ptr) -> Ptr;
+    il2cpp_format_exception: fn(CPtr, *mut c_char, i32) -> ();
+    il2cpp_is_vm_thread: fn(Ptr) -> u8;
+    il2cpp_thread_current: fn() -> Ptr;
+}
+
+/// ECMA-335 `MethodAttributes.Static`。
+const METHOD_ATTRIBUTE_STATIC: u32 = 0x0010;
+/// ECMA-335 `FieldAttributes.Static`。
+const FIELD_ATTRIBUTE_STATIC: i32 = 0x0010;
+/// Unity 引擎对象所在的映像、命名空间、类型与原生指针字段（Unity 公开 API 结构，不是游戏数据）。
+const UNITY_OBJECT: (&str, &str, &str) = ("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
+const UNITY_NATIVE_PTR_FIELD: &str = "m_CachedPtr";
+/// 托管异常文本缓冲区字节数。
+const EXCEPTION_BUF: usize = 1024;
+
+/// 经 IL2CPP 导出实现的 [`Il2cppRuntime`]。只缓存导出与运行时元数据指针，从不缓存托管对象。
+struct ProcessRuntime {
+    exports: Option<Exports>,
+    unity_object: Option<(Ptr, Ptr)>,
+}
+
+// SAFETY: 只保存函数指针与运行时元数据指针（进程存续期间有效），只在持有 SESSION 锁时于主线程使用。
+unsafe impl Send for ProcessRuntime {}
+
+impl ProcessRuntime {
+    fn new() -> Self {
+        Self {
+            exports: None,
+            unity_object: None,
+        }
+    }
+
+    fn exports(&mut self) -> Option<&Exports> {
+        if self.exports.is_none() {
+            self.exports = Some(Exports::load(game_assembly_handle()?));
+        }
+        self.exports.as_ref()
+    }
+
+    fn type_name(&mut self, ty: CPtr) -> Option<String> {
+        if ty.is_null() {
+            return None;
+        }
+        let ex = self.exports()?;
+        let (get_name, free) = (ex.il2cpp_type_get_name?, ex.il2cpp_free?);
+        // SAFETY: ty 是运行时返回的有效类型指针；返回的字符串由运行时分配，读取后用 il2cpp_free 释放。
+        unsafe {
+            let raw = get_name(ty);
+            if raw.is_null() {
+                return None;
+            }
+            let name = CStr::from_ptr(raw).to_str().ok().map(str::to_owned);
+            free(raw.cast::<c_void>());
+            name
+        }
+    }
+
+    /// `UnityEngine.Object` 类与其原生指针字段（运行时元数据，缓存）。
+    fn unity_object(&mut self) -> Option<(Ptr, Ptr)> {
+        if let Some(v) = self.unity_object {
+            return Some(v);
+        }
+        let (image, ns, name) = UNITY_OBJECT;
+        let class = self.resolve_class(image, ns, name)?.0 as Ptr;
+        let field_name = CString::new(UNITY_NATIVE_PTR_FIELD).ok()?;
+        let get_field = self.exports()?.il2cpp_class_get_field_from_name?;
+        // SAFETY: class 是运行时返回的有效类指针，field_name 以 NUL 结尾。
+        let field = unsafe { get_field(class, field_name.as_ptr()) };
+        if field.is_null() {
+            return None;
+        }
+        self.unity_object = Some((class, field));
+        Some((class, field))
+    }
+
+    /// 对象的原生对象是否存活：只对 `UnityEngine.Object` 的子类有意义，其他托管对象视为存活。
+    fn alive(&mut self, field_class: Ptr, object: Ptr) -> bool {
+        let Some((unity_class, cached_ptr)) = self.unity_object() else {
+            return false;
+        };
+        let Some(ex) = self.exports() else {
+            return false;
+        };
+        let (Some(is_subclass), Some(get_value)) =
+            (ex.il2cpp_class_is_subclass_of, ex.il2cpp_field_get_value)
+        else {
+            return false;
+        };
+        // SAFETY: 两个类指针都由运行时返回；最后一个参数为 false（不检查接口）。
+        let unity =
+            field_class == unity_class || unsafe { is_subclass(field_class, unity_class, 0) } != 0;
+        if !unity {
+            return true;
+        }
+        let mut native: usize = 0;
+        // SAFETY: object 是该字段声明类型（UnityEngine.Object 的子类）的非空实例，cached_ptr 是
+        // UnityEngine.Object 的指针大小实例字段；运行时把字段值写入 native（usize，大小一致）。
+        unsafe {
+            get_value(
+                object,
+                cached_ptr,
+                (&mut native as *mut usize).cast::<c_void>(),
+            )
+        };
+        native != 0
+    }
+}
+
+impl Il2cppRuntime for ProcessRuntime {
+    fn resolve_class(&mut self, image: &str, namespace: &str, name: &str) -> Option<ClassHandle> {
+        let ns = CString::new(namespace).ok()?;
+        let cname = CString::new(name).ok()?;
+        let ex = self.exports()?;
+        let domain_get = ex.il2cpp_domain_get?;
+        let assemblies = ex.il2cpp_domain_get_assemblies?;
+        let get_image = ex.il2cpp_assembly_get_image?;
+        let image_name = ex.il2cpp_image_get_name?;
+        let from_name = ex.il2cpp_class_from_name?;
+        // SAFETY: 以下调用都只传入运行时返回的指针或本函数持有的 C 字符串；程序集数组由运行时
+        // 拥有，长度由 count 给出，只在本函数内读取。
+        unsafe {
+            let domain = domain_get();
+            if domain.is_null() {
+                return None;
+            }
+            let mut count = 0usize;
+            let list = assemblies(domain, &mut count);
+            if list.is_null() {
+                return None;
+            }
+            for i in 0..count {
+                let assembly = *list.add(i);
+                if assembly.is_null() {
+                    continue;
+                }
+                let img = get_image(assembly);
+                if img.is_null() {
+                    continue;
+                }
+                let n = image_name(img);
+                if n.is_null() || CStr::from_ptr(n).to_bytes() != image.as_bytes() {
+                    continue;
+                }
+                let class = from_name(img, ns.as_ptr(), cname.as_ptr());
+                return (!class.is_null()).then_some(ClassHandle(class as usize));
+            }
+        }
+        None
+    }
+
+    fn find_method_by_token(&mut self, class: ClassHandle, token: u32) -> Option<MethodInfo> {
+        let ex = self.exports()?;
+        let get_methods = ex.il2cpp_class_get_methods?;
+        let get_token = ex.il2cpp_method_get_token?;
+        let param_count = ex.il2cpp_method_get_param_count?;
+        let get_param = ex.il2cpp_method_get_param?;
+        let get_return = ex.il2cpp_method_get_return_type?;
+        let get_flags = ex.il2cpp_method_get_flags?;
+        // 调用所需的导出缺一不可：否则即使核对通过也无法执行，不能让 Arm 成功。
+        if ex.il2cpp_runtime_invoke.is_none()
+            || ex.il2cpp_object_unbox.is_none()
+            || ex.il2cpp_format_exception.is_none()
+        {
+            return None;
+        }
+        let mut found: CPtr = ptr::null();
+        let mut iter: Ptr = ptr::null_mut();
+        // SAFETY: class 是 resolve_class 返回的类指针；迭代器状态由运行时维护，返回空指针表示结束。
+        unsafe {
+            loop {
+                let m = get_methods(class.0 as Ptr, &mut iter);
+                if m.is_null() {
+                    break;
+                }
+                if get_token(m) == token {
+                    found = m;
+                    break;
+                }
+            }
+        }
+        if found.is_null() {
+            return None;
+        }
+        // SAFETY: found 是运行时返回的有效方法信息指针。
+        let (count, ret_ty, flags) = unsafe {
+            let mut iflags = 0u32;
+            (
+                param_count(found),
+                get_return(found),
+                get_flags(found, &mut iflags),
+            )
+        };
+        let mut params = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            // SAFETY: i 小于运行时报告的参数个数。
+            let ty = unsafe { get_param(found, i) };
+            params.push(self.type_name(ty)?);
+        }
+        let return_type = self.type_name(ret_ty)?;
+        // IL2CPP 的 MethodInfo 第一个字段是方法代码指针（公开头文件 il2cpp-class-internals.h）；
+        // 这是运行时元数据而不是托管对象，没有对应的导出函数，只能读这一个字段。
+        // SAFETY: found 指向运行时的 MethodInfo，至少有一个指针大小的首字段，按指针对齐。
+        let code_address = unsafe { ptr::read(found.cast::<usize>()) };
+        Some(MethodInfo {
+            handle: MethodHandle(found as usize),
+            token,
+            is_static: flags & METHOD_ATTRIBUTE_STATIC != 0,
+            param_count: count,
+            param_types: params,
+            return_type,
+            code_address,
+        })
+    }
+
+    fn read_code_bytes(&mut self, address: usize, len: usize) -> Option<Vec<u8>> {
+        let module = game_assembly_handle()?;
+        let mut info = MODULEINFO {
+            lpBaseOfDll: ptr::null_mut(),
+            SizeOfImage: 0,
+            EntryPoint: ptr::null_mut(),
+        };
+        // SAFETY: 伪句柄 GetCurrentProcess 无需关闭；info 是本函数持有的结构体，长度如实传入。
+        let ok = unsafe {
+            K32GetModuleInformation(
+                GetCurrentProcess(),
+                module,
+                &mut info,
+                mem::size_of::<MODULEINFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // 只读 GameAssembly.dll 映像范围内、且整段已提交可读的字节，任何越界都返回 None 而不是访问。
+        let base = info.lpBaseOfDll as usize;
+        let end = base.checked_add(info.SizeOfImage as usize)?;
+        let last = address.checked_add(len)?;
+        if address < base || last > end {
+            return None;
+        }
+        if region_len(address as *const u8) < len {
+            return None;
+        }
+        let mut out = vec![0u8; len];
+        // SAFETY: [address, address + len) 在模块映像内且整段已提交、可读（上面已核对）。
+        unsafe { ptr::copy_nonoverlapping(address as *const u8, out.as_mut_ptr(), len) };
+        Some(out)
+    }
+
+    fn static_field_object(&mut self, class: ClassHandle, field: &str) -> Option<StaticFieldRead> {
+        let fname = CString::new(field).ok()?;
+        let ex = self.exports()?;
+        let get_field = ex.il2cpp_class_get_field_from_name?;
+        let field_flags = ex.il2cpp_field_get_flags?;
+        let field_type = ex.il2cpp_field_get_type?;
+        let from_type = ex.il2cpp_class_from_type?;
+        let is_valuetype = ex.il2cpp_class_is_valuetype?;
+        let static_get = ex.il2cpp_field_static_get_value?;
+        let class_ptr = class.0 as Ptr;
+        // SAFETY: class 是运行时返回的类指针，fname 以 NUL 结尾。
+        let f = unsafe { get_field(class_ptr, fname.as_ptr()) };
+        if f.is_null() {
+            return None;
+        }
+        // SAFETY: f 是运行时返回的有效字段信息指针。
+        let (flags, fclass, valuetype) = unsafe {
+            let fc = from_type(field_type(f));
+            (field_flags(f), fc, is_valuetype(class_ptr) != 0)
+        };
+        if flags & FIELD_ATTRIBUTE_STATIC == 0 {
+            return None;
+        }
+        // 只有引用类型的“自身类型”字段才是单例；值类型字段的值可能大于一个指针，不能按指针读。
+        let self_typed = fclass == class_ptr && !valuetype;
+        if !self_typed {
+            return Some(StaticFieldRead {
+                self_typed: false,
+                object: None,
+            });
+        }
+        let mut value: Ptr = ptr::null_mut();
+        // SAFETY: 字段是静态的引用类型字段，运行时把一个对象指针写入 value（指针大小）。
+        unsafe { static_get(f, (&mut value as *mut Ptr).cast::<c_void>()) };
+        let object = if value.is_null() {
+            None
+        } else {
+            Some(ManagedObject {
+                handle: ObjectHandle(value as usize),
+                alive: self.alive(fclass, value),
+            })
+        };
+        Some(StaticFieldRead { self_typed, object })
+    }
+
+    fn invoke(
+        &mut self,
+        method: &MethodInfo,
+        receiver: Option<ObjectHandle>,
+        args: &[Arg],
+        ret: ReturnKind,
+    ) -> InvokeResult {
+        let Some(ex) = self.exports() else {
+            return InvokeResult::ManagedException("调用所需的 IL2CPP 导出缺失".to_owned());
+        };
+        let (Some(invoke), Some(unbox)) = (ex.il2cpp_runtime_invoke, ex.il2cpp_object_unbox) else {
+            return InvokeResult::ManagedException("调用所需的 IL2CPP 导出缺失".to_owned());
+        };
+        let format = ex.il2cpp_format_exception;
+        let mut ints: Vec<i32> = args
+            .iter()
+            .map(|a| match a {
+                Arg::Int32(v) => *v,
+            })
+            .collect();
+        // 值类型参数按“指向值的指针”传入，这是 il2cpp_runtime_invoke 的约定。
+        let mut params: Vec<Ptr> = ints
+            .iter_mut()
+            .map(|v| (v as *mut i32).cast::<c_void>())
+            .collect();
+        let params_ptr = if params.is_empty() {
+            ptr::null_mut()
+        } else {
+            params.as_mut_ptr()
+        };
+        let this = receiver.map_or(ptr::null_mut(), |o| o.0 as Ptr);
+        let mut exc: Ptr = ptr::null_mut();
+        // SAFETY: method 是 Arm 时核对过签名的方法信息；参数个数与类型由核对保证；
+        // receiver 是本次回调内刚读取、非空且存活的对象（静态方法为空）；托管异常经 exc 返回。
+        let result = unsafe { invoke(method.handle.0 as CPtr, this, params_ptr, &mut exc) };
+        if !exc.is_null() {
+            return InvokeResult::ManagedException(format_exception(format, exc));
+        }
+        let value = match ret {
+            ReturnKind::Void => Value::Void,
+            _ if result.is_null() => Value::Void,
+            ReturnKind::Int32 => {
+                // SAFETY: 返回值是装箱的 Int32（签名已核对），拆箱得到指向 4 字节整数的指针。
+                let p = unsafe { unbox(result) };
+                if p.is_null() {
+                    Value::Void
+                } else {
+                    // SAFETY: p 指向装箱对象中的 Int32。
+                    Value::Int32(unsafe { ptr::read_unaligned(p.cast::<i32>()) })
+                }
+            }
+            ReturnKind::Int32Pair => {
+                // SAFETY: 返回值是装箱的 ValueTuple<Int32, Int32>，两个字段顺序排列共 8 字节。
+                let p = unsafe { unbox(result) };
+                if p.is_null() {
+                    Value::Void
+                } else {
+                    // SAFETY: p 指向装箱对象中的两个连续 Int32。
+                    let (a, b) = unsafe {
+                        (
+                            ptr::read_unaligned(p.cast::<i32>()),
+                            ptr::read_unaligned(p.cast::<i32>().add(1)),
+                        )
+                    };
+                    Value::Int32Pair(a, b)
+                }
+            }
+        };
+        InvokeResult::Ok(value)
+    }
+
+    fn is_vm_thread(&mut self) -> bool {
+        let Some(f) = self.exports().and_then(|e| e.il2cpp_is_vm_thread) else {
+            return false;
+        };
+        // SAFETY: 按规范传入空指针（查询当前线程）。
+        unsafe { f(ptr::null_mut()) != 0 }
+    }
+
+    fn thread_attached(&mut self) -> bool {
+        let Some(f) = self.exports().and_then(|e| e.il2cpp_thread_current) else {
+            return false;
+        };
+        // SAFETY: 无参数，只返回当前线程的运行时线程对象或空。
+        !unsafe { f() }.is_null()
+    }
+
+    fn save_system_busy(&mut self) -> Option<bool> {
+        // 存档系统的“忙”字段在 game-spec 中按反汇编位移结构化识别，没有组件能经导出按名称解析的
+        // 稳定标识，Arm 载荷里也没有它的读取规则；不能可靠读取时返回 None，批量动作因此被拒绝。
+        None
+    }
+
+    fn game_state_allows(&mut self) -> Option<bool> {
+        // 规范允许：本轮无法从 IL2CPP 导出可靠取得游戏状态，交给宿主外部只读检查。
+        None
+    }
+
+    fn inventory_digest(&mut self) -> Option<u64> {
+        // 背包格子的读取规则不在 Arm 载荷中，组件无法在进程内可靠枚举；返回 None，
+        // 批量动作因此以 SignatureMismatch 拒绝，而不是在不核对背包的情况下执行。
+        None
+    }
+}
+
+fn format_exception(
+    format: Option<unsafe extern "C" fn(CPtr, *mut c_char, i32) -> ()>,
+    exc: Ptr,
+) -> String {
+    let Some(format) = format else {
+        return "托管异常（无法格式化）".to_owned();
+    };
+    let mut buf = [0 as c_char; EXCEPTION_BUF];
+    // SAFETY: exc 是运行时返回的非空异常对象；缓冲区长度如实传入，运行时写入以 NUL 结尾的文本。
+    unsafe { format(exc.cast_const(), buf.as_mut_ptr(), EXCEPTION_BUF as i32) };
+    // 无论运行时是否写了结尾 NUL，都强制截断在缓冲区内。
+    buf[EXCEPTION_BUF - 1] = 0;
+    // SAFETY: buf 至少在最后一个字节处有 NUL。
+    let text = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    String::from_utf8_lossy(text.to_bytes()).into_owned()
+}
+
+fn to_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use deskrawl_exec_proto::{
+        Block, Command, Outcome, RefusedReason, Request, Response, host_begin, host_cancel,
+        host_init,
+    };
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
+
+    /// 测试进程扮演宿主：创建映射并持有句柄与视图。
+    struct HostMapping {
+        handle: HANDLE,
+        view: *mut u8,
+    }
+
+    impl HostMapping {
+        fn create(pid: u32) -> Self {
+            let name = to_wide(&shm_name(pid));
+            // SAFETY: 页面文件支持的映射；名称以 NUL 结尾；默认安全描述符。
+            let handle = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    SHM_SIZE as u32,
+                    name.as_ptr(),
+                )
+            };
+            assert!(!handle.is_null());
+            // SAFETY: handle 有效，映射长度为 SHM_SIZE。
+            let view =
+                unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, SHM_SIZE) };
+            assert!(!view.Value.is_null());
+            Self {
+                handle,
+                view: view.Value.cast::<u8>(),
+            }
+        }
+
+        fn write(&self, buf: &ShmBuf) {
+            // SAFETY: 视图至少 SHM_SIZE 字节，测试中没有并发访问。
+            unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), self.view, SHM_SIZE) };
+        }
+
+        fn read(&self) -> ShmBuf {
+            let mut out = [0u8; SHM_SIZE];
+            // SAFETY: 同上。
+            unsafe { ptr::copy_nonoverlapping(self.view.cast_const(), out.as_mut_ptr(), SHM_SIZE) };
+            out
+        }
+    }
+
+    impl Drop for HostMapping {
+        fn drop(&mut self) {
+            // SAFETY: 视图与句柄由 create 取得，只释放一次。
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.view.cast::<c_void>(),
+                });
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    fn request(command: Command) -> Request {
+        Request {
+            command,
+            adapter_digest: [0; 32],
+            expected_signature: 0,
+            // SAFETY: 无参数。
+            deadline_ms: unsafe { GetTickCount64() } + 60_000,
+        }
+    }
+
+    #[test]
+    fn probe_and_unload_through_real_shared_memory() {
+        // 用一个不会与真实进程冲突的虚构宿主编号。
+        let pid = u32::MAX - std::process::id();
+        let host = HostMapping::create(pid);
+        let mut local = [0u8; SHM_SIZE];
+        host_init(&mut local, pid);
+        host_begin(&mut local, &request(Command::Probe)).unwrap();
+        host.write(&local);
+
+        process(pid);
+        let after = host.read();
+        let block = Block::decode(&after).unwrap();
+        assert_eq!(block.state, State::Done);
+        assert_eq!(block.done_seq, 1);
+        // 测试进程没有 GameAssembly.dll：线程核对不通过，但响应完整合法。
+        let response = Response::decode(&after).unwrap();
+        assert_eq!(
+            response.outcome,
+            Outcome::Refused(RefusedReason::ThreadMismatch)
+        );
+        assert_eq!(
+            response.callback_thread_id,
+            ProcessPlatform.current_thread_id()
+        );
+
+        // 重复投递同一条消息不会再次处理。
+        process(pid);
+        assert_eq!(host.read(), after);
+
+        let mut local = after;
+        host_begin(&mut local, &request(Command::Unload)).unwrap();
+        host.write(&local);
+        process(pid);
+        let response = Response::decode(&host.read()).unwrap();
+        assert_eq!(response.outcome, Outcome::Ok);
+        assert!(
+            SESSION.lock().map(|g| g.is_none()).unwrap_or(false),
+            "Unload 后会话已释放"
+        );
+    }
+
+    #[test]
+    fn cancelled_request_in_shared_memory_is_not_claimed() {
+        let pid = u32::MAX - std::process::id() - 1;
+        let host = HostMapping::create(pid);
+        let mut local = [0u8; SHM_SIZE];
+        host_init(&mut local, pid);
+        host_begin(&mut local, &request(Command::Probe)).unwrap();
+        host_cancel(&mut local).unwrap();
+        host.write(&local);
+        let view = SharedView::open(pid).unwrap();
+        assert!(!view.try_claim(), "已撤销的请求不能被领取");
+        assert_eq!(host.read(), local);
+    }
+
+    #[test]
+    fn opening_missing_mapping_fails() {
+        assert!(SharedView::open(u32::MAX - std::process::id() - 2).is_err());
+    }
+}
