@@ -540,7 +540,7 @@ fn trust(action: TrustAction) -> Result<()> {
             println!("已把 {id} 加入信任库 {}", location.path().display());
             Ok(())
         }
-        TrustAction::Remove { trust, id } => {
+        TrustAction::Remove { trust, id, yes: _ } => {
             let location = TrustLocation::resolve(&trust)?;
             let removed = location.update(|store| Ok(store.remove(&id)?))?;
             println!(

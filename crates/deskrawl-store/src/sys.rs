@@ -133,11 +133,38 @@ pub(crate) fn unprotect(cipher: &[u8], entropy: &[u8]) -> io::Result<Zeroizing<V
 fn blob(bytes: &[u8]) -> io::Result<CRYPT_INTEGER_BLOB> {
     let len = u32::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "数据过大"))?;
+    let pb_data = if bytes.is_empty() {
+        // 空切片的 as_ptr() 为悬垂非空指针（0x1），传给 Win32 应使用 null。
+        ptr::null_mut()
+    } else {
+        // API 只读取输入缓冲区，结构体字段类型要求可变指针。
+        bytes.as_ptr().cast_mut()
+    };
     Ok(CRYPT_INTEGER_BLOB {
         cbData: len,
-        // API 只读取输入缓冲区，结构体字段类型要求可变指针。
-        pbData: bytes.as_ptr().cast_mut(),
+        pbData: pb_data,
     })
+}
+
+/// RAII 守卫：无论复制是否成功或发生 unwind，退出作用域时均清零（若 `wipe`）并 `LocalFree`。
+struct LocalBlobGuard {
+    ptr: *mut u8,
+    len: usize,
+    wipe: bool,
+}
+
+impl Drop for LocalBlobGuard {
+    fn drop(&mut self) {
+        if self.wipe && !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: 由 take_blob 的调用契约保证 ptr 指向 len 字节的可写系统缓冲。
+            let data = unsafe { slice::from_raw_parts_mut(self.ptr, self.len) };
+            data.zeroize();
+        }
+        if !self.ptr.is_null() {
+            // SAFETY: 缓冲区由 LocalAlloc 分配，文档要求调用方用 LocalFree 释放，只释放一次。
+            unsafe { LocalFree(self.ptr.cast()) };
+        }
+    }
 }
 
 /// 复制系统分配的输出缓冲区并用 `LocalFree` 释放；`wipe` 为真时释放前先清零。
@@ -149,17 +176,14 @@ unsafe fn take_blob(out: &CRYPT_INTEGER_BLOB, wipe: bool) -> Zeroizing<Vec<u8>> 
     if out.pbData.is_null() {
         return Zeroizing::new(Vec::new());
     }
-    let len = out.cbData as usize;
-    // SAFETY: 由调用方保证 pbData 指向 len 字节的可写缓冲区，且只在本函数内借用。
-    let data = unsafe { slice::from_raw_parts_mut(out.pbData, len) };
-    let copy = Zeroizing::new(data.to_vec());
-    if wipe {
-        data.zeroize();
-    }
-    // SAFETY: 缓冲区由系统以 LocalAlloc 分配，文档要求调用方用 LocalFree 释放；上面的切片
-    // 已不再使用。
-    unsafe { LocalFree(out.pbData.cast()) };
-    copy
+    let guard = LocalBlobGuard {
+        ptr: out.pbData,
+        len: out.cbData as usize,
+        wipe,
+    };
+    // SAFETY: 由调用方保证 ptr 指向 len 字节的可读缓冲区，guard 在本函数返回前保持其有效。
+    let data = unsafe { slice::from_raw_parts(guard.ptr, guard.len) };
+    Zeroizing::new(data.to_vec())
 }
 
 fn to_wide(path: &Path) -> Vec<u16> {
@@ -193,5 +217,15 @@ mod tests {
         broken[last] ^= 0xff;
         assert!(unprotect(&broken, b"entropy-a").is_err());
         assert!(unprotect(b"not dpapi", b"entropy-a").is_err());
+    }
+
+    #[test]
+    fn empty_blob_uses_null_pointer_and_dpapi_rejects_empty_input() {
+        let b = blob(&[]).unwrap();
+        assert_eq!(b.cbData, 0);
+        assert!(b.pbData.is_null());
+        assert!(protect(&[], &[]).is_err());
+        let cipher = protect(b"non-empty", &[]).unwrap();
+        assert_eq!(unprotect(&cipher, &[]).unwrap().as_slice(), b"non-empty");
     }
 }

@@ -177,6 +177,9 @@ pub enum TrustAction {
         trust: TrustArgs,
         /// 签名者 ID。
         id: String,
+        /// 不询问，直接移除（与 SECURITY.md 撤销示例一致）。
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -184,6 +187,24 @@ pub enum TrustAction {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn security_md_trust_remove_command_parses() {
+        let cli = Cli::try_parse_from([
+            "deskrawl-adapt",
+            "trust",
+            "remove",
+            "deskrawl-auto-project",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Trust {
+                action: TrustAction::Remove { ref id, yes: true, .. }
+            } if id == "deskrawl-auto-project"
+        ));
+    }
 
     #[test]
     fn command_definition_is_consistent() {

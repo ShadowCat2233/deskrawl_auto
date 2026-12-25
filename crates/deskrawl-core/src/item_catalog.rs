@@ -128,10 +128,8 @@ impl ItemCatalog {
 }
 
 fn pick<'a>(text: &'a LocalizedText, language: &str) -> Option<&'a str> {
-    text.get(language)
-        .or_else(|| text.get(ENGLISH))
-        .filter(|t| !t.is_empty())
-        .map(String::as_str)
+    let non_empty = |lang: &str| text.get(lang).map(String::as_str).filter(|t| !t.is_empty());
+    non_empty(language).or_else(|| non_empty(ENGLISH))
 }
 
 #[cfg(test)]
@@ -150,6 +148,14 @@ mod tests {
             languages: languages.iter().map(|l| (*l).to_owned()).collect(),
             ..ItemCatalog::default()
         }
+    }
+
+    #[test]
+    fn pick_falls_back_to_english_when_selected_language_is_empty() {
+        let t = text(&[(ENGLISH, "Iron Blade"), ("Chinese", "")]);
+        assert_eq!(pick(&t, "Chinese"), Some("Iron Blade"));
+        let both_empty = text(&[(ENGLISH, ""), ("Chinese", "")]);
+        assert_eq!(pick(&both_empty, "Chinese"), None);
     }
 
     #[test]

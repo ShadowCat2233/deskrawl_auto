@@ -862,7 +862,20 @@ async fn auction_start(State(app): AppState, body: Bytes) -> ApiResult {
     let expected_total = required(&map, "expected_total")?
         .as_u64()
         .ok_or_else(|| AppError::InvalidRequest("expected_total 应为非负整数".to_owned()))?;
-    write_accepted(&app.start_auction(&items, expected_total).await?)
+    let expected_currency = match map.get("expected_currency") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    AppError::InvalidRequest("expected_currency 应为非负整数".to_owned())
+                })?,
+        ),
+    };
+    write_accepted(
+        &app.start_auction_checked(&items, expected_total, expected_currency)
+            .await?,
+    )
 }
 
 async fn auction_state(State(app): AppState) -> ApiResult {

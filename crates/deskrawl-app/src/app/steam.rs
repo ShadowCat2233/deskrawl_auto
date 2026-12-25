@@ -903,9 +903,28 @@ impl App {
         items: &[SaleItem],
         expected_total: u64,
     ) -> Result<(String, String), AppError> {
+        self.start_auction_checked(items, expected_total, None)
+            .await
+    }
+
+    /// 核对合计与可选币种后逐项上架（防止预览后切换币种错价上架）。
+    pub async fn start_auction_checked(
+        self: &Arc<Self>,
+        items: &[SaleItem],
+        expected_total: u64,
+        expected_currency: Option<u32>,
+    ) -> Result<(String, String), AppError> {
         self.require_steam_online()?;
         let session = self.steam_session()?;
         let plan = self.plan_sale(items)?;
+        if let Some(expected) = expected_currency
+            && plan.currency != expected
+        {
+            return Err(AppError::StalePreview(format!(
+                "确认的币种代码为 {expected}，当前设置币种代码为 {}，请重新预览确认",
+                plan.currency
+            )));
+        }
         if plan.total_seller != expected_total {
             return Err(AppError::StalePreview(format!(
                 "确认的卖家实得合计为 {expected_total}，按当前库存与费率计算为 {}",

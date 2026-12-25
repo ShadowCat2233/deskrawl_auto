@@ -343,6 +343,14 @@ impl SteamClient {
             )
             .await?;
         if status == StatusCode::OK {
+            // Steam 的撤单接口有时在 HTTP 200 下返回 {"success": false, ...}。
+            if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&body)
+                && root.get("success").and_then(Value::as_bool) == Some(false)
+            {
+                return Err(SteamError::Rejected {
+                    message: model::steam_message(&root),
+                });
+            }
             return Ok(());
         }
         match serde_json::from_slice::<Value>(&body) {
