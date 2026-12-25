@@ -14,8 +14,10 @@ use deskrawl_http::json_value_response;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::HOTKEY_CAPTURE_TIMEOUT;
 use crate::app::{App, WriteMode, WriteRequest, WriteSource, parse_items, receipt_entry};
 use crate::error::AppError;
+use crate::hotkey::HotkeyCapture;
 use crate::query::parse_log_query;
 use crate::rules_ops::{self, ImportMode};
 use crate::settings::{MonitorSettings, Settings, check_interval};
@@ -52,6 +54,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings/open-folder", post(open_folder))
         .route("/logs", get(logs))
         .route("/window/activate", post(window_activate))
+        .route("/window/hotkey-capture", post(window_hotkey_capture))
+        .route("/update", get(update_get))
+        .route("/update/check", post(update_check))
+        .route("/update/install", post(update_install))
         .route("/inventory/lock", post(inventory_lock))
         .route("/inventory/unlock", post(inventory_unlock))
         .route("/rules/apply", post(rules_apply))
@@ -594,4 +600,46 @@ async fn window_activate(State(app): AppState) -> ApiResult {
             "无窗口模式下没有可激活的窗口".to_owned(),
         ))
     }
+}
+
+async fn window_hotkey_capture(State(app): AppState, body: Bytes) -> ApiResult {
+    object(&body)?;
+    let worker = Arc::clone(&app);
+    let result = tokio::task::spawn_blocking(move || {
+        worker.desktop().capture_hotkey(HOTKEY_CAPTURE_TIMEOUT)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))?;
+    match result {
+        HotkeyCapture::Pressed(hotkey) => ok(&json!({ "hotkey": hotkey.to_string() })),
+        HotkeyCapture::Cancelled => ok(&json!({ "hotkey": null, "reason": "cancelled" })),
+        HotkeyCapture::TimedOut => ok(&json!({ "hotkey": null, "reason": "timeout" })),
+        HotkeyCapture::Rejected(reason) => Err(AppError::InvalidRequest(reason)),
+        HotkeyCapture::Busy => Err(AppError::Busy),
+        HotkeyCapture::NoWindow => Err(AppError::Disabled(
+            "无窗口模式下不注册热键，也不能捕获组合键".to_owned(),
+        )),
+    }
+}
+
+// ---- 更新 ----
+
+async fn update_get(State(app): AppState) -> ApiResult {
+    ok(&app.update_json())
+}
+
+async fn update_check(State(app): AppState, body: Bytes) -> ApiResult {
+    object(&body)?;
+    let value = app.start_update_check()?;
+    Ok(json_value_response(StatusCode::ACCEPTED, &value))
+}
+
+async fn update_install(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    if map.get("saved") != Some(&Value::Bool(true)) {
+        return Err(AppError::InvalidRequest(
+            "安装更新需要 saved: true，确认已保存手头的工作".to_owned(),
+        ));
+    }
+    accepted(&app.start_update_install()?)
 }

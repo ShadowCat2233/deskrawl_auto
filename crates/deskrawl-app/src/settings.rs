@@ -6,6 +6,8 @@ use deskrawl_adapt::PackageSource;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::hotkey::Hotkey;
+
 /// settings 文档的当前 schema。
 pub const SETTINGS_SCHEMA: u32 = 1;
 /// 监控刷新间隔的允许范围（秒）。
@@ -28,8 +30,8 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_LANGUAGE_CHARS: usize = 64;
 
 /// 可以单独重置的区块。
-pub const SECTIONS: [&str; 7] = [
-    "language", "monitor", "network", "adapt", "window", "writes", "all",
+pub const SECTIONS: [&str; 9] = [
+    "language", "monitor", "network", "adapt", "window", "writes", "update", "hotkeys", "all",
 ];
 
 /// settings 文档。缺失字段取默认值，未知字段拒绝。
@@ -50,6 +52,28 @@ pub struct Settings {
     pub window: WindowSettings,
     /// 写操作（`docs/write-spec.md` 1.2）。
     pub writes: WritesSettings,
+    /// 更新检查（`docs/m9-spec.md` 1.1）。
+    pub update: UpdateSettings,
+    /// 全局热键（`docs/m9-spec.md` 第 2 节）。
+    pub hotkeys: HotkeySettings,
+}
+
+/// 更新检查设置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateSettings {
+    /// GitHub 仓库 `owner/name`；为空时不检查更新，也不发请求。
+    pub repository: String,
+    /// 是否自动检查：启动 30 秒后一次，之后每 24 小时一次。
+    pub auto_check: bool,
+}
+
+/// 全局热键设置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HotkeySettings {
+    /// 显示或隐藏窗口的老板键，格式如 `Ctrl+Alt+D`；`null` 不注册。
+    pub toggle_window: Option<String>,
 }
 
 /// 写操作设置。
@@ -100,6 +124,8 @@ pub struct WindowSettings {
     pub height: u32,
     /// 是否最大化。
     pub maximized: bool,
+    /// 关闭窗口时只隐藏到托盘。
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +138,8 @@ impl Default for Settings {
             adapt: AdaptSettings::default(),
             window: WindowSettings::default(),
             writes: WritesSettings::default(),
+            update: UpdateSettings::default(),
+            hotkeys: HotkeySettings::default(),
         }
     }
 }
@@ -139,6 +167,7 @@ impl Default for WindowSettings {
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
             maximized: false,
+            close_to_tray: false,
         }
     }
 }
@@ -149,10 +178,28 @@ impl Settings {
         if !value.is_object() {
             return Err("settings 应为 JSON 对象".to_owned());
         }
-        let settings: Self =
+        let mut settings: Self =
             Self::deserialize(value).map_err(|e| format!("字段不符合要求：{e}"))?;
         settings.validate()?;
+        settings.normalize();
         Ok(settings)
+    }
+
+    /// 把已通过校验的热键改写为规范写法（如 `ctrl+alt+d` → `Ctrl+Alt+D`）。
+    pub fn normalize(&mut self) {
+        if let Some(text) = &self.hotkeys.toggle_window
+            && let Ok(hotkey) = Hotkey::parse(text)
+        {
+            self.hotkeys.toggle_window = Some(hotkey.to_string());
+        }
+    }
+
+    /// 已配置的老板键；未配置或无效时为 `None`。
+    pub fn toggle_hotkey(&self) -> Option<Hotkey> {
+        self.hotkeys
+            .toggle_window
+            .as_deref()
+            .and_then(|text| Hotkey::parse(text).ok())
     }
 
     /// 整份校验。
@@ -184,6 +231,13 @@ impl Settings {
                  {MAX_WINDOW_EDGE}×{MAX_WINDOW_EDGE} 之间"
             ));
         }
+        if !self.update.repository.is_empty() {
+            deskrawl_updater::parse_repository(&self.update.repository)
+                .map_err(|e| format!("update.repository：{e}"))?;
+        }
+        if let Some(text) = &self.hotkeys.toggle_window {
+            Hotkey::parse(text).map_err(|e| format!("hotkeys.toggle_window：{e}"))?;
+        }
         Ok(())
     }
 
@@ -197,6 +251,8 @@ impl Settings {
             "adapt" => self.adapt = defaults.adapt,
             "window" => self.window = defaults.window,
             "writes" => self.writes = defaults.writes,
+            "update" => self.update = defaults.update,
+            "hotkeys" => self.hotkeys = defaults.hotkeys,
             "all" => *self = defaults,
             other => {
                 return Err(format!("未知区块 {other:?}，可选：{}", SECTIONS.join("、")));
@@ -235,10 +291,41 @@ mod tests {
                 "monitor": {"enabled": false, "interval_secs": 5},
                 "network": {"enabled": true},
                 "adapt": {"sources": []},
-                "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false},
-                "writes": {"allow_online": false}
+                "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": false},
+                "writes": {"allow_online": false},
+                "update": {"repository": "", "auto_check": false},
+                "hotkeys": {"toggle_window": null}
             })
         );
+    }
+
+    #[test]
+    fn update_and_hotkey_settings_are_validated() {
+        let parsed = Settings::from_value(&json!({
+            "update": {"repository": "owner/name", "auto_check": true},
+            "hotkeys": {"toggle_window": "ctrl+alt+d"},
+            "window": {"close_to_tray": true}
+        }))
+        .unwrap();
+        assert_eq!(parsed.update.repository, "owner/name");
+        assert_eq!(parsed.hotkeys.toggle_window.as_deref(), Some("Ctrl+Alt+D"));
+        assert_eq!(parsed.toggle_hotkey().unwrap().to_string(), "Ctrl+Alt+D");
+        assert!(parsed.window.close_to_tray);
+        for bad in [
+            json!({"update": {"repository": "no-slash"}}),
+            json!({"update": {"repository": "a/b/c"}}),
+            json!({"update": {"channel": "beta"}}),
+            json!({"hotkeys": {"toggle_window": "D"}}),
+            json!({"hotkeys": {"toggle_window": "Ctrl+Nope"}}),
+            json!({"hotkeys": {"toggle_window": ""}}),
+        ] {
+            assert!(Settings::from_value(&bad).is_err(), "{bad}");
+        }
+        let mut settings = parsed;
+        settings.reset_section("hotkeys").unwrap();
+        assert_eq!(settings.hotkeys.toggle_window, None);
+        settings.reset_section("update").unwrap();
+        assert_eq!(settings.update, UpdateSettings::default());
     }
 
     #[test]

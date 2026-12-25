@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use deskrawl_adapt::{RuntimeField, RuntimeType};
 use deskrawl_core::{ContainerKind, EnumCatalog, ItemCatalog, Snapshot};
@@ -10,6 +11,8 @@ use deskrawl_game::{
 };
 
 use crate::error::AppError;
+use crate::hotkey::HotkeyCapture;
+use crate::settings::Settings;
 
 /// 连接成功后的游戏信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,12 +208,19 @@ pub fn runtime_types_of(types: &[deskrawl_game::layouts::TypeLayout]) -> Vec<Run
         .collect()
 }
 
-/// 桌面集成：打开文件夹、激活窗口。由可执行文件按运行模式提供。
+/// 桌面集成：打开文件夹、激活窗口、托盘与老板键。由可执行文件按运行模式提供。
 pub trait Desktop: Send + Sync {
     /// 用资源管理器打开目录。
     fn open_folder(&self, path: &Path) -> Result<(), String>;
     /// 把窗口置前；无窗口模式返回 `false`。
     fn activate_window(&self) -> bool;
+    /// settings 已改变（在文档锁内调用，不能阻塞）：窗口模式据此重新注册老板键。
+    fn settings_changed(&self, _settings: &Settings) {}
+    /// 进入组合键捕获模式，最多等待 `timeout`（阻塞调用）。无窗口模式返回
+    /// [`HotkeyCapture::NoWindow`]。
+    fn capture_hotkey(&self, _timeout: Duration) -> HotkeyCapture {
+        HotkeyCapture::NoWindow
+    }
 }
 
 /// 用资源管理器打开目录（不等待其退出；资源管理器的退出码不表示成败）。

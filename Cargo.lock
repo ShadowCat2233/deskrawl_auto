@@ -604,6 +604,7 @@ dependencies = [
  "deskrawl-game",
  "deskrawl-http",
  "deskrawl-store",
+ "deskrawl-updater",
  "getrandom 0.4.4",
  "http-body",
  "serde",

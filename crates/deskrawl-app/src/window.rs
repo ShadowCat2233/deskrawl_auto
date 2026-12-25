@@ -100,6 +100,7 @@ impl Geometry {
             width: clamp_edge(self.size.width, MIN_WINDOW_WIDTH),
             height: clamp_edge(self.size.height, MIN_WINDOW_HEIGHT),
             maximized,
+            close_to_tray: false,
         }
     }
 }

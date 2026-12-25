@@ -38,7 +38,6 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use reqwest::Url;
 use semver::Version;
 
 pub use error::UpdateError;
@@ -46,6 +45,7 @@ pub use github::{Asset, Candidate, CheckOutcome, parse_repository};
 pub use http::TlsRoots;
 pub use install::{Installed, install_files, remove_leftovers, restart};
 pub use release::{RELEASE_KEY_ID, RELEASE_PUBLIC_KEY, ReleaseKey};
+pub use reqwest::Url;
 pub use semver;
 
 use crate::error::io_error;

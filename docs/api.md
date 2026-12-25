@@ -71,6 +71,7 @@ X-Frame-Options: DENY
 | 405 | `method_not_allowed` | 不支持的请求方法。 |
 | 409 | `busy` | 当前操作尚未完成，请稍候。 |
 | 409 | `conflict` | 文档已被修改或无法写入，请刷新后重试。 |
+| 409 | `no_update` | 没有可安装的更新。 |
 | 409 | `not_connected` | 尚未连接游戏，或还没有读取到快照。 |
 | 409 | `stale_snapshot` | 快照已更新，请先查看最新的预览。 |
 | 410 | `disabled` | 该功能已关闭。 |
@@ -84,6 +85,7 @@ X-Frame-Options: DENY
 - `not_connected`：需要游戏数据的接口在未连接、或连接后尚未读到快照与枚举目录时调用。
 - 游戏读取失败（包括已连接的游戏进程退出）使用 `internal`，原因在 `detail` 中。
 - M7 写操作的错误码见第 10.4 节；`stale_snapshot`、`write_failed`、`first_apply_single` 带 `detail`。
+- `no_update`（M9a，第 11 节）带 `detail`。
 
 ## 6. 静态资源
 
@@ -158,8 +160,9 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | POST | `/api/v1/settings/reset` | M6 | `{section}`，先备份再重置 |
 | POST | `/api/v1/settings/open-folder` | M6 | 只打开固定数据目录，不接受路径参数 |
 | GET | `/api/v1/logs` | M6 | `?category&query&before&limit` 分页 |
-| GET/POST | `/api/v1/update`、`/update/check`、`/update/install` | M9 | `install` 需 `{saved:true}` |
-| POST | `/api/v1/window/draft`、`/window/activate`、`/window/hotkey-capture` | M6 | 仅窗口模式 |
+| GET/POST | `/api/v1/update`、`/update/check`、`/update/install` | M9a | 已实现，见第 11 节 |
+| POST | `/api/v1/window/draft`、`/window/activate` | M6 | 仅窗口模式 |
+| POST | `/api/v1/window/hotkey-capture` | M9a | 已实现，见第 11 节 |
 
 ## 10. M7 写操作：锁定与解锁
 
@@ -227,3 +230,44 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | 409 | `stale_snapshot` | `rules/apply` 的 `expected_snapshot` 不是当前快照 |
 | 500 | `write_failed` | 写入结构无法识别或游戏状态无法读取；单项写入失败记在回执中 |
 | 400 | `first_apply_single` | 本数据目录中还没有成功的 `apply`，而请求的项多于一项 |
+
+## 11. M9a：更新、托盘与老板键
+
+流程与校验以 `m9-spec.md` 第 1、2 节为准，发布与验证方式见 `release.md`。本节是接口契约。
+
+### 11.1 更新接口
+
+| 方法 | 路径 | 请求 | 响应 |
+| --- | --- | --- | --- |
+| GET | `/api/v1/update` | — | 见下 |
+| POST | `/api/v1/update/check` | `{}` | 202，响应体同 `GET /api/v1/update`（`status` 为 `checking`） |
+| POST | `/api/v1/update/install` | `{"saved": true}` | 202 `{"operation_id"}` |
+
+```json
+{
+  "current": "0.1.0", "repository": "owner/name", "auto_check": false,
+  "last_check": "2026-12-25T08:00:00Z", "latest": "0.2.0",
+  "status": "available", "message": "发现新版本 0.2.0",
+  "available": {"version": "0.2.0", "notes": "……", "published_at": "2026-12-24T00:00:00Z"}
+}
+```
+
+- `status`：`idle`（尚未检查）、`checking`、`up_to_date`、`available`、`unavailable`（最新版本缺资产或资产过大，原因在 `message`）、`downloading`、`installing`、`restarting`、`failed`（原因在 `message`，中文）。`available` 只在发现可安装的新版本时出现；`latest` 为最近一次检查看到的最新正式版本号（没有正式版本时为 `null`）。
+- 检查不占用耗时操作槽位；正在检查或安装时再次请求返回 `busy`。离线（`--offline` 或 `network.enabled = false`）或 `update.repository` 为空时返回 410 `disabled`，不发出任何请求。
+- 安装是种类为 `update_install` 的耗时操作：下载到 `<数据目录>\runtime\update\<版本>\`，验证 `SHA256SUMS.sig`、zip 的 SHA-256 与条目后替换可执行文件所在目录中的文件。缺少 `saved: true` 时返回 `invalid_request`；离线返回 410 `disabled`；尚未发现可安装的版本返回 409 `no_update`；有其他操作进行中返回 `busy`。
+- 安装成功后操作为 `done`，`status` 为 `restarting`，服务随即优雅退出，程序以相同参数启动新版本。任何一步失败都不替换文件（替换中途失败时按相反顺序恢复），操作为 `failed`，`status` 为 `failed`，下载的文件保留。
+- 检查与安装各记一条操作日志（类别 `update`）；新版本启动后删除上一版本留下的 `*.old-<版本>` 文件，也记一条日志。
+- SSE 增加 `update` 事件，数据与 `GET /api/v1/update` 相同，在更新状态变化时推送。`GET /api/v1/state` 增加 `update: {status, available}`（`available` 为可安装的版本号或 `null`）。
+- settings 增加 `update: {"repository": "", "auto_check": false}`，可用 `{"section": "update"}` 重置。`repository` 为空或 GitHub 的 `owner/name`；`auto_check` 为真时启动 30 秒后检查一次，之后每 24 小时一次。
+
+### 11.2 托盘、老板键与组合键捕获
+
+| 方法 | 路径 | 请求 | 响应 |
+| --- | --- | --- | --- |
+| POST | `/api/v1/window/hotkey-capture` | `{}` | 200 `{"hotkey": "Ctrl+Alt+D"}`；超时 `{"hotkey": null, "reason": "timeout"}`；按 Esc 取消 `{"hotkey": null, "reason": "cancelled"}` |
+
+- 捕获最多等待 10 秒，只返回组合键，不修改 settings；界面把结果填入表单，由用户保存。
+- 组合键必须至少有一个修饰键（Ctrl、Alt、Shift、Win）；只按单键、只用 Shift 修饰字母/数字/空格、或主键不受支持时返回 400 `invalid_request`，原因在 `detail`。已有一次捕获在进行时返回 `busy`；`--no-window` 模式返回 410 `disabled`。
+- 主键：`A`–`Z`、`0`–`9`、`F1`–`F24`、`Space`、`Insert`、`Delete`、`Home`、`End`、`PageUp`、`PageDown`、`Left`、`Up`、`Right`、`Down`。规范写法按 `Ctrl+Alt+Shift+Win+主键` 排列；保存 settings 时不区分大小写，并改写为规范写法。
+- settings 增加 `window.close_to_tray`（默认 `false`）与 `hotkeys: {"toggle_window": null}`，后者可用 `{"section": "hotkeys"}` 重置。窗口关闭时保存位置不会改变 `close_to_tray`。
+- `GET /api/v1/state` 增加 `shell: {window, tray, tray_error, hotkey, hotkey_registered, hotkey_error}`：托盘是否已创建、老板键是否注册成功；注册失败（例如被其他程序占用）时 `hotkey_error` 为中文原因，不影响启动。`--no-window` 模式下全部为 `false`/`null`。

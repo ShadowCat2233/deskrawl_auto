@@ -1,5 +1,6 @@
 //! 应用状态（`docs/app-spec.md` 第 2 节）：文档、游戏连接、耗时操作、适配、监控与事件。
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use deskrawl_http::ShutdownHandle;
 use deskrawl_store::{
     ActionLog, DocumentKind, DocumentValue, Loaded, LogLevel, LogRecord, Store, StoreError,
 };
+use deskrawl_updater::Updater;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
@@ -22,8 +24,10 @@ use crate::error::AppError;
 use crate::revision::{DocStatus, check_revision, current_revision};
 use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
+mod update;
 mod writes;
 
+pub use update::{AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, UpdateStatus};
 pub use writes::{
     BatchOutcome, BatchReceipt, ItemOutcome, MAX_BATCH, Persistence, RECEIPT_SCHEMA, WriteMode,
     WriteRequest, WriteSource, WriteTarget, add_uid_digests, parse_items, receipt_entry,
@@ -35,7 +39,7 @@ const MONITOR_IDLE: Duration = Duration::from_secs(3600);
 /// 推送给 `GET /api/v1/events` 订阅者的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
-    /// 事件名：`state`、`operation`、`snapshot` 或 `receipt`。
+    /// 事件名：`state`、`operation`、`snapshot`、`receipt` 或 `update`。
     pub name: &'static str,
     /// JSON 文本。
     pub data: String,
@@ -58,7 +62,7 @@ pub enum OperationStatus {
 pub struct OperationRecord {
     /// 操作 ID（UUID v4）。
     pub id: String,
-    /// 种类：`connect`、`refresh`、`adapt_load`、`adapt_verify` 或 `write`。
+    /// 种类：`connect`、`refresh`、`adapt_load`、`adapt_verify`、`write` 或 `update_install`。
     pub kind: &'static str,
     /// 状态。
     pub status: OperationStatus,
@@ -153,6 +157,25 @@ struct Inner {
     write_blocker: Option<String>,
     /// 最近一次读到的写入前置状态。
     save_state: Option<Result<deskrawl_game::SaveState, String>>,
+    update: update::UpdateState,
+    shell: ShellStatus,
+}
+
+/// 托盘与老板键的状态，由可执行文件在创建托盘、注册热键后报告（`docs/m9-spec.md` 第 2 节）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ShellStatus {
+    /// 是否有窗口（`--no-window` 时为 `false`）。
+    pub window: bool,
+    /// 托盘图标是否已创建。
+    pub tray: bool,
+    /// 托盘创建失败的原因。
+    pub tray_error: Option<String>,
+    /// 设置中的老板键（规范写法）。
+    pub hotkey: Option<String>,
+    /// 老板键是否已注册成功。
+    pub hotkey_registered: bool,
+    /// 注册失败（例如被占用）的原因。
+    pub hotkey_error: Option<String>,
 }
 
 /// 构造 [`App`] 所需的组件。
@@ -167,6 +190,10 @@ pub struct AppParts {
     pub shutdown: ShutdownHandle,
     /// 命令行 `--offline`。
     pub offline: bool,
+    /// 更新器。
+    pub updater: Updater,
+    /// 当前可执行文件；安装更新时替换其所在目录中的文件。`None` 时不能安装更新。
+    pub executable: Option<PathBuf>,
 }
 
 /// 应用状态，由 `Arc` 共享；内部状态只在短时间内加锁，从不跨越 `.await` 持有。
@@ -177,10 +204,13 @@ pub struct App {
     desktop: Arc<dyn Desktop>,
     shutdown: ShutdownHandle,
     offline_cli: bool,
+    updater: Updater,
+    executable: Option<PathBuf>,
     inner: Mutex<Inner>,
     documents: Mutex<()>,
     events: broadcast::Sender<Event>,
     monitor_wake: Notify,
+    update_wake: Notify,
     /// 本数据目录中是否已有成功的 `apply`（首次扫描回执后缓存）。
     applied: Mutex<Option<bool>>,
 }
@@ -302,6 +332,8 @@ impl App {
             desktop: parts.desktop,
             shutdown: parts.shutdown,
             offline_cli: parts.offline,
+            updater: parts.updater,
+            executable: parts.executable,
             inner: Mutex::new(Inner {
                 game: GameState::Disconnected,
                 snapshot: None,
@@ -318,10 +350,13 @@ impl App {
                 session: 0,
                 write_blocker: None,
                 save_state: None,
+                update: update::UpdateState::default(),
+                shell: ShellStatus::default(),
             }),
             documents: Mutex::new(()),
             events,
             monitor_wake: Notify::new(),
+            update_wake: Notify::new(),
             applied: Mutex::new(None),
         }))
     }
@@ -446,7 +481,30 @@ impl App {
                 "allow_online": inner.settings.writes.allow_online,
                 "applied_before": *lock(&self.applied),
             },
+            "shell": inner.shell,
+            "update": {
+                "status": inner.update.status(),
+                "available": inner.update.available_version(),
+            },
         })
+    }
+
+    /// 托盘与老板键状态。
+    pub fn shell_status(&self) -> ShellStatus {
+        self.inner().shell.clone()
+    }
+
+    /// 可执行文件报告托盘与老板键状态；有变化时推送 state。
+    pub fn set_shell_status(&self, status: ShellStatus) {
+        let changed = {
+            let mut inner = self.inner();
+            let changed = inner.shell != status;
+            inner.shell = status;
+            changed
+        };
+        if changed {
+            self.publish_state();
+        }
     }
 
     // ---- 耗时操作 ----
@@ -971,17 +1029,27 @@ impl App {
             }
         }
         self.monitor_wake.notify_one();
+        self.update_wake.notify_one();
+        self.desktop.settings_changed(&next);
         self.publish_state();
         Ok((next, revision))
     }
 
-    /// 保存窗口位置与大小（窗口关闭时调用）；未变化时不写盘。
+    /// 保存窗口位置与大小（窗口关闭时调用）；未变化时不写盘。`close_to_tray` 保持设置中的值。
     pub fn save_window(&self, window: WindowSettings) -> Result<(), AppError> {
-        if self.inner().settings.window == window {
+        let current = self.inner().settings.window;
+        let window = WindowSettings {
+            close_to_tray: current.close_to_tray,
+            ..window
+        };
+        if current == window {
             return Ok(());
         }
         self.update_settings(None, false, |settings| {
-            settings.window = window;
+            settings.window = WindowSettings {
+                close_to_tray: settings.window.close_to_tray,
+                ..window
+            };
             Ok(())
         })
         .map(drop)

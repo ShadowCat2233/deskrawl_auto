@@ -7,6 +7,8 @@ mod instance;
 mod sys;
 mod window;
 
+use std::env;
+use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,9 +16,11 @@ use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use deskrawl_app::{App, AppParts, Desktop, GameReader, ITEM_CATALOG_CACHE, routes};
+use deskrawl_app::{App, AppParts, Desktop, GameReader, ITEM_CATALOG_CACHE, UPDATE_DIR, routes};
 use deskrawl_http::{BoundServer, HttpError, Server, ServerConfig};
 use deskrawl_store::{DataDir, Store, StoreError};
+use deskrawl_updater::semver::Version;
+use deskrawl_updater::{Network, Updater, UpdaterConfig};
 use tao::event_loop::{EventLoop, EventLoopBuilder};
 
 use crate::cli::Cli;
@@ -116,12 +120,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
         cli.game_dir.clone(),
         data_dir.runtime_dir().join(ITEM_CATALOG_CACHE),
     );
+    let updater = Updater::new(UpdaterConfig {
+        current: Version::parse(env!("CARGO_PKG_VERSION")).context("当前版本号无效")?,
+        update_dir: data_dir.runtime_dir().join(UPDATE_DIR),
+        network: Network::github()?,
+    });
+    let executable = env::current_exe().ok();
     let app = App::new(AppParts {
         store,
         backend: Arc::new(backend),
         desktop,
         shutdown: shutdown.clone(),
         offline: cli.offline,
+        updater,
+        executable: executable.clone(),
     })?;
     let server = server.with_api(routes::router(Arc::clone(&app)));
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -161,16 +173,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
             served
         }
     };
+    let restart = app.restart_requested();
     drop(app);
     drop(lock);
     served?;
+    if restart {
+        // 单实例锁已释放，新进程可以取得它。
+        let program = executable.context("无法确定当前可执行文件，不能重新启动")?;
+        let args: Vec<OsString> = env::args_os().skip(1).collect();
+        deskrawl_updater::restart(&program, &args)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-/// 运行本机服务直到退出；定时刷新任务与服务共享同一个运行时。
+/// 运行本机服务直到退出；定时刷新、自动检查更新与服务共享同一个运行时。
 fn serve(runtime: &tokio::runtime::Runtime, app: &Arc<App>, server: BoundServer) -> Result<()> {
     runtime.block_on(async {
         app.spawn_monitor();
+        app.spawn_update_checker();
+        app.spawn_leftover_cleanup();
         server.serve().await
     })?;
     Ok(())

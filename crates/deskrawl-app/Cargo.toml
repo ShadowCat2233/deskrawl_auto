@@ -19,6 +19,7 @@ deskrawl-core = { path = "../deskrawl-core" }
 deskrawl-game = { path = "../deskrawl-game" }
 deskrawl-http = { path = "../deskrawl-http" }
 deskrawl-store = { path = "../deskrawl-store" }
+deskrawl-updater = { path = "../deskrawl-updater" }
 getrandom.workspace = true
 http-body.workspace = true
 serde.workspace = true

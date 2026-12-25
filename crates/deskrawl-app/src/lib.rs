@@ -16,12 +16,19 @@
 //!     version: "0.1.0".to_owned(),
 //! })?;
 //! let cache = store.data_dir().runtime_dir().join("item-catalog.json");
+//! let update_dir = store.data_dir().runtime_dir().join("update");
 //! let app = App::new(AppParts {
 //!     store,
 //!     backend: Arc::new(GameReader::new(None, cache)),
 //!     desktop,
 //!     shutdown: bound.shutdown_handle(),
 //!     offline: false,
+//!     updater: deskrawl_updater::Updater::new(deskrawl_updater::UpdaterConfig {
+//!         current: deskrawl_updater::semver::Version::new(0, 1, 0),
+//!         update_dir,
+//!         network: deskrawl_updater::Network::github()?,
+//!     }),
+//!     executable: std::env::current_exe().ok(),
 //! })?;
 //! let _server = bound.with_api(routes::router(app));
 //! # Ok(())
@@ -31,6 +38,7 @@
 mod app;
 mod backend;
 mod error;
+pub mod hotkey;
 pub mod query;
 pub mod revision;
 pub mod routes;
@@ -39,16 +47,22 @@ pub mod settings;
 mod sse;
 
 pub use app::{
-    App, AppParts, BatchOutcome, BatchReceipt, Event, ItemOutcome, MAX_BATCH, OperationRecord,
-    OperationStatus, Persistence, RECEIPT_SCHEMA, StepView, WriteMode, WriteRequest, WriteSource,
-    WriteTarget, new_operation_id,
+    AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, App, AppParts, BatchOutcome, BatchReceipt, Event,
+    ItemOutcome, MAX_BATCH, OperationRecord, OperationStatus, Persistence, RECEIPT_SCHEMA,
+    ShellStatus, StepView, UpdateStatus, WriteMode, WriteRequest, WriteSource, WriteTarget,
+    new_operation_id,
 };
 pub use backend::{
     ConnectInfo, Desktop, GameBackend, GameReader, open_in_explorer, runtime_types_of,
 };
 pub use error::AppError;
 pub use revision::DocStatus;
-pub use settings::{Settings, WindowSettings};
+pub use settings::{HotkeySettings, Settings, UpdateSettings, WindowSettings};
+
+/// 组合键捕获的最长等待时间（`POST /api/v1/window/hotkey-capture`）。
+pub const HOTKEY_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// 下载更新的目录（位于数据目录 `runtime` 下）。
+pub const UPDATE_DIR: &str = "update";
 
 /// 物品目录缓存在数据目录 `runtime` 下的文件名。
 pub const ITEM_CATALOG_CACHE: &str = "item-catalog.json";

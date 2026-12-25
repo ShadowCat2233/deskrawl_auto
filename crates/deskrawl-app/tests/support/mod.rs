@@ -15,7 +15,8 @@ use deskrawl_adapt::manifest::GAME_FILE_KEYS;
 use deskrawl_adapt::{
     AdaptationData, GenerateOptions, RuntimeField, RuntimeType, SecretKey, sign_package,
 };
-use deskrawl_app::{App, AppError, AppParts, ConnectInfo, Desktop, GameBackend, routes};
+use deskrawl_app::hotkey::HotkeyCapture;
+use deskrawl_app::{App, AppError, AppParts, ConnectInfo, Desktop, GameBackend, Settings, routes};
 use deskrawl_core::{
     Affix, Container, ContainerKind, EnumCatalog, EnumKind, Instance, InstanceState, ItemCatalog,
     ItemDef, Slot, Snapshot,
@@ -23,6 +24,8 @@ use deskrawl_core::{
 use deskrawl_game::{ByteOutcome, ByteWrite, LockField, LockSlot, SaveState, uid_digest};
 use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
 use deskrawl_store::{DataDir, Store};
+use deskrawl_updater::semver::Version;
+use deskrawl_updater::{Network, ReleaseKey, TlsRoots, Updater, UpdaterConfig, Url};
 use serde_json::Value;
 
 pub const CHINESE: &str = "Chinese (Simplified)";
@@ -510,6 +513,10 @@ pub struct FakeDesktop {
     pub window: AtomicBool,
     pub activations: AtomicU32,
     pub opened: Mutex<Vec<PathBuf>>,
+    /// 下一次组合键捕获的结果（有窗口时）；`None` 视为超时。
+    pub capture: Mutex<Option<HotkeyCapture>>,
+    /// 每次 settings 变化时记录老板键。
+    pub hotkeys: Mutex<Vec<Option<String>>>,
 }
 
 impl Desktop for FakeDesktop {
@@ -522,9 +529,41 @@ impl Desktop for FakeDesktop {
         self.activations.fetch_add(1, Ordering::SeqCst);
         self.window.load(Ordering::SeqCst)
     }
+
+    fn settings_changed(&self, settings: &Settings) {
+        self.hotkeys
+            .lock()
+            .unwrap()
+            .push(settings.hotkeys.toggle_window.clone());
+    }
+
+    fn capture_hotkey(&self, _timeout: Duration) -> HotkeyCapture {
+        if !self.window.load(Ordering::SeqCst) {
+            return HotkeyCapture::NoWindow;
+        }
+        self.capture
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(HotkeyCapture::TimedOut)
+    }
 }
 
 // ---- 服务 ----
+
+/// 指向本机不可连接端口的更新器：测试中即使发出请求也不会离开本机。
+pub fn unreachable_updater(update_dir: &Path) -> Updater {
+    Updater::new(UpdaterConfig {
+        current: Version::new(0, 1, 0),
+        update_dir: update_dir.to_path_buf(),
+        network: Network {
+            api_base: Url::parse("https://127.0.0.1:1/").unwrap(),
+            release_key: ReleaseKey::builtin().unwrap(),
+            roots: TlsRoots::Only(Vec::new()),
+            resolve: Vec::new(),
+        },
+    })
+}
 
 pub struct Harness {
     pub port: u16,
@@ -562,6 +601,8 @@ impl Harness {
             desktop: desktop.clone(),
             shutdown: bound.shutdown_handle(),
             offline,
+            updater: unreachable_updater(&dir.path().join("data").join("runtime").join("update")),
+            executable: Some(dir.path().join("install").join("deskrawl_auto.exe")),
         })
         .unwrap();
         let port = bound.local_port();

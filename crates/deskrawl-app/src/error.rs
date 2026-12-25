@@ -55,6 +55,9 @@ pub enum AppError {
     /// 本数据目录中第一次 `apply` 必须恰好一项。
     #[error("第一次应用只允许一项（实际 {0} 项）")]
     FirstApplySingle(usize),
+    /// 没有可安装的新版本（尚未检查、已是最新或最新版本不可安装）。
+    #[error("没有可安装的更新：{0}")]
+    NoUpdate(String),
 }
 
 impl AppError {
@@ -66,9 +69,11 @@ impl AppError {
             }
             Self::OnlineCharacter => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) | Self::Busy | Self::NotConnected | Self::StaleSnapshot(_) => {
-                StatusCode::CONFLICT
-            }
+            Self::Conflict(_)
+            | Self::Busy
+            | Self::NotConnected
+            | Self::StaleSnapshot(_)
+            | Self::NoUpdate(_) => StatusCode::CONFLICT,
             Self::Disabled(_) => StatusCode::GONE,
             Self::Game(_) | Self::GameLost { .. } | Self::Internal(_) | Self::WriteFailed(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -91,6 +96,7 @@ impl AppError {
             Self::StaleSnapshot(_) => "stale_snapshot",
             Self::WriteFailed(_) => "write_failed",
             Self::FirstApplySingle(_) => "first_apply_single",
+            Self::NoUpdate(_) => "no_update",
         }
     }
 
@@ -109,6 +115,7 @@ impl AppError {
             Self::StaleSnapshot(_) => "快照已更新，请先查看最新的预览。",
             Self::WriteFailed(_) => "写操作失败。",
             Self::FirstApplySingle(_) => "第一次应用只允许一项，成功后才允许批量。",
+            Self::NoUpdate(_) => "没有可安装的更新。",
         }
     }
 
@@ -129,7 +136,8 @@ impl AppError {
             | Self::Game(detail)
             | Self::Internal(detail)
             | Self::StaleSnapshot(detail)
-            | Self::WriteFailed(detail) => {
+            | Self::WriteFailed(detail)
+            | Self::NoUpdate(detail) => {
                 extra.insert("detail".to_owned(), Value::String(detail.clone()));
             }
         }
@@ -197,6 +205,7 @@ mod tests {
             ),
             (AppError::WriteFailed(String::new()), 500, "write_failed"),
             (AppError::FirstApplySingle(2), 400, "first_apply_single"),
+            (AppError::NoUpdate(String::new()), 409, "no_update"),
         ];
         for (error, status, code) in cases {
             assert_eq!(error.status().as_u16(), status);
