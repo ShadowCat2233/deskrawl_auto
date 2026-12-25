@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
 ### Added
 
 - **M10a**：预研记录 `docs/m10a-spike.md` 与 `docs/game-types.md`；`deskrawl-core` 新增 `ItemCategory` 非装备细分类、`rarity_colors` 与 `item_categories`；`deskrawl-game` 支持 Unity 6000.3 `Sprite`/`Texture2D`（RGBA32、DXT1、DXT5）运行时提取为 PNG（≤128×128，按来源指纹缓存在 `<数据目录>\runtime\item-icons\`）、`GraphicsConfig` 品质配色读取与目录缓存 schema 5；新增 `GET /api/v1/catalog/icon/{asset}`（严格校验资源名、拒绝路径穿越、令牌校验）；前端支持网格/详情图标（`data:` URL + 占位回退）、品类筛选与 Constructable Stylesheets 运行时配色。

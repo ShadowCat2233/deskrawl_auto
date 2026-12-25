@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-adapt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "deskrawl-exec-proto",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-adapt-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-exec-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-executor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deskrawl-exec-proto",
  "windows-sys 0.61.2",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-game"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deskrawl-core",
  "deskrawl-exec-proto",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "getrandom 0.4.4",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-managed"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deskrawl-core",
  "deskrawl-game",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-steam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deskrawl-core",
  "deskrawl-store",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "deskrawl-updater"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",

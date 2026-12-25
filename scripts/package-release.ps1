@@ -23,6 +23,13 @@ $Binaries = @('deskrawl_auto.exe', 'deskrawl-adapt.exe', 'deskrawl_executor.dll'
 $Documents = @('LICENSE-MIT', 'LICENSE-APACHE', 'README.md', 'README.en.md', 'CHANGELOG.md')
 $OptionalDocuments = @('README.en.md')
 $LicenseFilePattern = '^(licen[cs]e|copying|unlicense|notice)'
+# crate 未随包附带许可证文件时，MIT 标准文本的版权行；以下四项已按上游仓库 LICENSE 核对（P-004）。
+$MitCopyrightOverrides = @{
+    'webview2-com'       = 'Copyright (c) 2021 Bill Avery'
+    'webview2-com-sys'   = 'Copyright (c) 2021 Bill Avery'
+    'webview2-com-macros' = 'Copyright (c) 2021 Bill Avery'
+    'iced-x86'           = 'Copyright (C) 2018-present iced project and contributors'
+}
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
 $MitText = @'
@@ -219,16 +226,19 @@ function Get-LicenseTexts($Package) {
             throw "$($Package.name) $($Package.version)（$($Package.license)）没有随 crate 附带许可证文件，无法生成全文。"
         }
         $authors = @($Package.authors | Where-Object { $_ }) -join ', '
-        if ($authors) {
-            $holder = $authors
+        if ($MitCopyrightOverrides.ContainsKey($Package.name)) {
+            $copyright = $MitCopyrightOverrides[$Package.name]
+            $note = 'crate 未附带许可证文件：MIT 标准文本，版权行取自上游仓库 LICENSE（P-004 核对）'
+        } elseif ($authors) {
+            $copyright = "Copyright (c) $authors"
             $note = 'crate 未附带许可证文件：MIT 标准文本，版权人取自 Cargo.toml 的 authors'
         } elseif ($Package.repository) {
-            $holder = "$($Package.name) contributors ($($Package.repository))"
+            $copyright = "Copyright (c) $($Package.name) contributors ($($Package.repository))"
             $note = 'crate 未附带许可证文件，也没有 authors：MIT 标准文本，版权人以仓库地址注明'
         } else {
             throw "$($Package.name) $($Package.version) 没有许可证文件、authors 与仓库地址，无法确定版权人。"
         }
-        $text = "MIT License`n`nCopyright (c) $holder`n`n" + (ConvertTo-LfText $MitText)
+        $text = "MIT License`n`n$copyright`n`n" + (ConvertTo-LfText $MitText)
         $texts.Add([pscustomobject]@{ Source = $note; Text = $text })
     }
     return , $texts.ToArray()
