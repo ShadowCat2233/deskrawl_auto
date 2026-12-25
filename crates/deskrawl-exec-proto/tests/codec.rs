@@ -526,3 +526,44 @@ fn signature_and_deadline_fields_are_little_endian() {
     put_u64(&mut copy, OFF_DEADLINE_MS, 5);
     assert_eq!(Request::decode(&copy).unwrap().deadline_ms, 5);
 }
+
+#[test]
+fn host_begin_at_advances_seq_from_idle_and_rejects_non_monotonic() {
+    let mut buf = [0u8; SHM_SIZE];
+    host_init(&mut buf, HOST_PID);
+    let req = request(Command::Probe);
+
+    // 序号 0 不合法。
+    assert_eq!(
+        deskrawl_exec_proto::host_begin_at(&mut buf, &req, 0),
+        Err(ProtoError::SeqOrder {
+            state: State::Idle,
+            request_seq: 0,
+            done_seq: 0,
+        })
+    );
+
+    // 从 Idle 直接跳到 17，后续领取、响应与 host_begin 均严格合法。
+    assert_eq!(
+        deskrawl_exec_proto::host_begin_at(&mut buf, &req, 17),
+        Ok(17)
+    );
+    let claimed = component_claim(&mut buf).unwrap();
+    assert_eq!(claimed.seq, 17);
+    let resp = Response::with_outcome(Outcome::Ok);
+    component_respond(&mut buf, &resp).unwrap();
+
+    // 不允许回退或重复序号。
+    assert_eq!(
+        deskrawl_exec_proto::host_begin_at(&mut buf, &req, 17),
+        Err(ProtoError::SeqOrder {
+            state: State::Done,
+            request_seq: 17,
+            done_seq: 17,
+        })
+    );
+
+    // 后续正常 host_begin 递增到 18。
+    assert_eq!(deskrawl_exec_proto::host_begin(&mut buf, &req), Ok(18));
+    assert_eq!(component_claim(&mut buf).unwrap().seq, 18);
+}

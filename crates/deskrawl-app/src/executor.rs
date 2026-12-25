@@ -10,10 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use deskrawl_exec_proto::layout::{OFF_DONE_SEQ, OFF_REQUEST_SEQ};
 use deskrawl_exec_proto::{
     Block, Command, ComponentVersion, Outcome, PROTOCOL_VERSION, Request, Response, SHM_SIZE,
-    ShmBuf, State, host_begin, host_init,
+    ShmBuf, State, host_begin, host_begin_at, host_init,
 };
 use deskrawl_managed::{BulkAction, BulkMode, BulkOutcome};
 use serde::Serialize;
@@ -163,14 +162,17 @@ impl Executor for Win32Executor {
         if version.major == 0 && version.minor == 0 && version.patch == 0 {
             return Err(ExecError::Dll("执行器组件版本号无效".to_owned()));
         }
-        let hook = library.install_hook(target).map_err(ExecError::Hook)?;
-        let seq_base = self.next_seq.fetch_add(SEQ_STRIDE, Ordering::Relaxed);
+        let first_seq = self
+            .next_seq
+            .fetch_add(SEQ_STRIDE, Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or_else(|| ExecError::Protocol("执行器请求序号已耗尽".to_owned()))?;
         let mut local: ShmBuf = [0u8; SHM_SIZE];
+        // 保持 Idle 时序号为 (0, 0) 以满足协议校验，首次 send 时经 host_begin_at 跳至 first_seq。
         host_init(&mut local, host_pid);
-        // 把初始序号推进到本会话的起点，确保 request_seq 严格大于之前任何会话的 last_seq。
-        local[OFF_REQUEST_SEQ..OFF_REQUEST_SEQ + 8].copy_from_slice(&seq_base.to_le_bytes());
-        local[OFF_DONE_SEQ..OFF_DONE_SEQ + 8].copy_from_slice(&seq_base.to_le_bytes());
         shm.publish(&local);
+        // 共享内存就绪后再安装钩子，保证回调触发时不会看到未初始化内存。
+        let hook = library.install_hook(target).map_err(ExecError::Hook)?;
         Ok(Box::new(Win32Session {
             pid,
             host_pid,
@@ -178,6 +180,7 @@ impl Executor for Win32Executor {
             _library: library,
             hook: Some(hook),
             local,
+            first_seq: Some(first_seq),
         }))
     }
 }
@@ -190,6 +193,8 @@ struct Win32Session {
     /// 持有 DLL 引用直到钩子卸载完毕，防止卸载顺序错误。
     _library: sys::ExecutorLibrary,
     local: ShmBuf,
+    /// 本会话首条请求使用的起始序号；首条发出后置 `None`，后续由 `host_begin` 递增。
+    first_seq: Option<u64>,
 }
 
 impl Win32Session {
@@ -259,8 +264,16 @@ impl ExecSession for Win32Session {
         let Some(hook) = &self.hook else {
             return Err(ExecError::Hook("执行器钩子已关闭".to_owned()));
         };
-        let seq = host_begin(&mut self.local, request)
-            .map_err(|e| ExecError::Protocol(format!("构造请求失败：{e}")))?;
+        let seq = match self.first_seq {
+            Some(first) => {
+                let s = host_begin_at(&mut self.local, request, first)
+                    .map_err(|e| ExecError::Protocol(format!("构造请求失败：{e}")))?;
+                self.first_seq = None;
+                s
+            }
+            None => host_begin(&mut self.local, request)
+                .map_err(|e| ExecError::Protocol(format!("构造请求失败：{e}")))?,
+        };
         self.shm.publish(&self.local);
         hook.post(self.host_pid).map_err(ExecError::Hook)?;
         self.wait_for(seq, claim_timeout, done_timeout)
@@ -542,5 +555,63 @@ mod tests {
         assert!(parse_dll_manifest(&format!("{}  {EXECUTOR_DLL}\n", "A".repeat(64))).is_err());
         assert!(parse_dll_manifest(&format!("{}  {EXECUTOR_DLL}\n", "a".repeat(63))).is_err());
         assert!(parse_dll_manifest("not a manifest").is_err());
+    }
+
+    #[test]
+    fn multi_session_seq_stride_produces_valid_protocol_blocks() {
+        use deskrawl_exec_proto::{component_claim, component_respond};
+
+        let exec = Win32Executor::new();
+        let host_pid = 4242;
+        let req = Request {
+            command: Command::Probe,
+            adapter_digest: [0; 32],
+            expected_signature: 0,
+            deadline_ms: 100_000,
+        };
+        let ok_resp = Response {
+            outcome: Outcome::Ok,
+            returned_a: 0,
+            returned_b: 0,
+            main_thread_ok: true,
+            armed: false,
+            callback_thread_id: 1,
+            window_thread_id: 1,
+            elapsed_us: 1,
+            component_version: ComponentVersion {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            before_signature: 0,
+            after_signature: 0,
+            exception: None,
+        };
+
+        // 连续模拟 3 个会话（起始序号分别为 1、17、33），验证每个会话首条与后续请求都通过协议校验。
+        for expected_first in [1u64, 1 + SEQ_STRIDE, 1 + 2 * SEQ_STRIDE] {
+            let first = exec
+                .next_seq
+                .fetch_add(SEQ_STRIDE, Ordering::Relaxed)
+                .checked_add(1)
+                .unwrap();
+            assert_eq!(first, expected_first);
+
+            let mut buf: ShmBuf = [0u8; SHM_SIZE];
+            host_init(&mut buf, host_pid);
+            assert_eq!(Block::decode(&buf).unwrap().state, State::Idle);
+
+            let seq1 = host_begin_at(&mut buf, &req, first).unwrap();
+            assert_eq!(seq1, expected_first);
+            let claimed = component_claim(&mut buf).unwrap();
+            assert_eq!(claimed.seq, expected_first);
+            component_respond(&mut buf, &ok_resp).unwrap();
+
+            let seq2 = host_begin(&mut buf, &req).unwrap();
+            assert_eq!(seq2, expected_first + 1);
+            let claimed2 = component_claim(&mut buf).unwrap();
+            assert_eq!(claimed2.seq, expected_first + 1);
+            component_respond(&mut buf, &ok_resp).unwrap();
+        }
     }
 }

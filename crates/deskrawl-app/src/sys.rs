@@ -5,16 +5,19 @@ use std::ffi::c_void;
 use std::io;
 use std::iter;
 use std::mem;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use deskrawl_exec_proto::layout::OFF_STATE;
 use deskrawl_exec_proto::{SHM_SIZE, ShmBuf, State};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, FreeLibrary, GetLastError, HANDLE, HMODULE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BAD_LENGTH, FreeLibrary, GetLastError, HANDLE,
+    HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LocalFree, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -128,15 +131,32 @@ pub fn find_window(pid: u32) -> Result<WindowTarget, String> {
         .ok_or_else(|| format!("进程 {pid} 没有可见的无所有者顶层窗口"))
 }
 
+/// Toolhelp 模块枚举遇到瞬态 `ERROR_BAD_LENGTH`（例如目标进程正在卸载 DLL）时的最大重试次数与间隔。
+const SNAPSHOT_RETRIES: usize = 16;
+const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(10);
+
 /// 用只读 Toolhelp 快照检查指定进程是否已加载某模块（不区分大小写）。
 pub fn module_present(pid: u32, module_name: &str) -> Result<bool, String> {
-    // SAFETY: 只读枚举目标进程的模块列表；失败返回 INVALID_HANDLE_VALUE。
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
-    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+    let mut snap = INVALID_HANDLE_VALUE;
+    for attempt in 0..SNAPSHOT_RETRIES {
+        // SAFETY: 只读枚举目标进程的模块列表；失败返回 INVALID_HANDLE_VALUE。
+        snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+            break;
+        }
+        // SAFETY: 无参数，读取刚失败的 Win32 调用错误码。
+        let code = unsafe { GetLastError() };
+        if code == ERROR_BAD_LENGTH && attempt + 1 < SNAPSHOT_RETRIES {
+            thread::sleep(SNAPSHOT_RETRY_DELAY);
+            continue;
+        }
         return Err(format!(
             "无法枚举进程 {pid} 的模块：{}",
-            io::Error::last_os_error()
+            io::Error::from_raw_os_error(code as i32)
         ));
+    }
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return Err(format!("无法枚举进程 {pid} 的模块：快照重试耗尽"));
     }
     let _guard = OwnedHandle(snap);
     // SAFETY: MODULEENTRY32W 只含整数与定长数组，全零是合法初值。
@@ -173,8 +193,20 @@ impl Drop for OwnedHandle {
     }
 }
 
+/// 自动以 `LocalFree` 释放的 Win32 堆内存守卫（保证 `panic = "unwind"` 时也不泄漏）。
+struct LocalMem(*mut c_void);
+
+impl Drop for LocalMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: 指针由 Win32 LocalAlloc 家族 API 分配，只在这里释放一次。
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
 /// 只授予当前用户 SID 访问权限的安全描述符（受保护的 DACL）。
-struct UserOnlyDescriptor(*mut c_void);
+struct UserOnlyDescriptor(LocalMem);
 
 impl UserOnlyDescriptor {
     fn new() -> Result<Self, String> {
@@ -190,7 +222,13 @@ impl UserOnlyDescriptor {
         let mut needed = 0u32;
         // SAFETY: 首次调用只查询所需长度，缓冲区为空指针。
         unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed) };
-        let mut buf = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+        if needed == 0 {
+            return Err(format!(
+                "GetTokenInformation 未返回所需长度：{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
         // SAFETY: buf 按 8 字节对齐且长度足够。
         if unsafe {
             GetTokenInformation(
@@ -210,23 +248,22 @@ impl UserOnlyDescriptor {
         // SAFETY: 成功返回后 buf 开头是 TOKEN_USER，其 SID 指针指向 buf 内部。
         let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         let mut sid_text: *mut u16 = ptr::null_mut();
-        // SAFETY: sid 有效；输出文本由系统分配，随后以 LocalFree 释放。
+        // SAFETY: sid 有效；输出文本由系统分配，交由 LocalMem 在任何退出路径自动释放。
         if unsafe { ConvertSidToStringSidW(sid, &mut sid_text) } == 0 {
             return Err(format!(
                 "ConvertSidToStringSidW 失败：{}",
                 io::Error::last_os_error()
             ));
         }
-        // SAFETY: sid_text 是以 NUL 结尾的 UTF-16 字符串。
+        let _sid_guard = LocalMem(sid_text.cast::<c_void>());
+        // SAFETY: sid_text 是以 NUL 结尾的 UTF-16 字符串，_sid_guard 保证本作用域内有效。
         let sid_string = unsafe {
             let len = (0..).take_while(|&i| *sid_text.add(i) != 0).count();
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
-            LocalFree(sid_text.cast::<c_void>());
-            s
+            String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len))
         };
         let sddl = to_wide(&format!("D:P(A;;GA;;;{sid_string})"));
         let mut sd: *mut c_void = ptr::null_mut();
-        // SAFETY: sddl 以 NUL 结尾；描述符在 Drop 中经 LocalFree 释放。
+        // SAFETY: sddl 以 NUL 结尾；描述符在 Drop 中经 LocalMem::drop 释放。
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
@@ -241,14 +278,11 @@ impl UserOnlyDescriptor {
                 io::Error::last_os_error()
             ));
         }
-        Ok(Self(sd))
+        Ok(Self(LocalMem(sd)))
     }
-}
 
-impl Drop for UserOnlyDescriptor {
-    fn drop(&mut self) {
-        // SAFETY: 描述符由 ConvertStringSecurityDescriptorToSecurityDescriptorW 分配，只释放一次。
-        unsafe { LocalFree(self.0) };
+    fn as_ptr(&self) -> *mut c_void {
+        self.0.0
     }
 }
 
@@ -273,7 +307,7 @@ impl HostShm {
         let sd = UserOnlyDescriptor::new()?;
         let attrs = SECURITY_ATTRIBUTES {
             nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
+            lpSecurityDescriptor: sd.as_ptr(),
             bInheritHandle: 0,
         };
         let wide = to_wide(name);
@@ -402,7 +436,7 @@ unsafe impl Send for ExecutorLibrary {}
 impl ExecutorLibrary {
     /// 加载已校验 SHA-256 的执行器 DLL，解析并核对导出符号与注册消息。
     pub fn load(dll_path: &Path) -> Result<Self, String> {
-        let wide = to_wide(&dll_path.to_string_lossy());
+        let wide = path_to_wide(dll_path);
         // SAFETY: 调用方已严格校验 dll_path 位于程序旁且 SHA-256 匹配随包清单。
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
         if module.is_null() {
@@ -611,6 +645,13 @@ impl Drop for NamedEvent {
 
 fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(iter::once(0)).collect()
+}
+
+fn path_to_wide(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect()
 }
 
 #[cfg(test)]

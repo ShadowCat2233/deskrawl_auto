@@ -12,15 +12,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deskrawl_core::EnumKind;
 use deskrawl_exec_proto::{
-    ActionsFile, ArmPayload, Command as ExecCommand, Outcome as ProtoOutcome, Rarity,
+    ActionKey, ActionsFile, ArmPayload, Command as ExecCommand, Outcome as ProtoOutcome, Rarity,
     Request as ExecRequest, adapter_digest,
 };
 use deskrawl_managed::{
     BulkAction, BulkMode, BulkOutcome, BulkRequest, BulkResult, Command, CommandError,
     ExecutorStatus, LockRecord, LockRequest, LockResult, MANAGED_SCHEMA, MAX_LOCKS_PER_ROUND,
-    Machine, ManagedBackend, ManagedDocument, ManagedError, ManagedSettings, Now, Observation,
-    Report, Status, UnavailableReason, button_label, inventory_signature, make_plan, readiness,
-    restore_state, slot_locked,
+    Machine, MachineState, ManagedBackend, ManagedDocument, ManagedError, ManagedSettings, Now,
+    Observation, Report, Status, StopOutcome, UnavailableReason, button_label, inventory_signature,
+    make_plan, readiness, restore_state, slot_locked,
 };
 use deskrawl_store::{DocumentKind, Loaded, Store, StoreError};
 use serde_json::{Value, json};
@@ -51,6 +51,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct ManagedSlot {
     machine: Machine,
     status: DocStatus,
+    /// 每次收到用户命令或修改设置时单调递增，避免无锁 tick 合并时的状态 ABA 问题。
+    command_gen: u64,
 }
 
 impl ManagedSlot {
@@ -95,6 +97,7 @@ pub(super) fn load(store: &Store) -> Result<ManagedSlot, AppError> {
     Ok(ManagedSlot {
         machine: Machine::new(doc.settings, restored),
         status,
+        command_gen: 0,
     })
 }
 
@@ -231,35 +234,27 @@ impl App {
     /// 推进一次；未运行时返回 `None`，否则返回状态是否改变。
     ///
     /// 在克隆的状态机副本上无锁执行 `tick`（`perform()` 最多耗时 12 秒以上），完成后再短锁合并，
-    /// 保证暂停/停止/查询接口不会被长时间阻塞。
+    /// 保证暂停/停止/查询接口不会被长时间阻塞。使用单调递增的 `command_gen` 判断期间是否收到
+    /// 任何用户命令，避免状态值恰好相同导致的 ABA 覆盖。
     fn managed_tick(self: &Arc<Self>) -> Option<bool> {
         let _tick_guard = lock(&self.managed_tick_lock);
-        let (mut machine_copy, before_status) = {
+        let (mut machine_copy, before_gen) = {
             let slot = lock(&self.managed);
             if !slot.machine.state.status.is_active() {
                 return None;
             }
-            (slot.machine.clone(), slot.machine.state.status)
+            (slot.machine.clone(), slot.command_gen)
         };
         let report = machine_copy.tick(&mut LiveBackend { app: self });
         let changed = report.changed;
         let mut slot = lock(&self.managed);
-        if slot.machine.state.status == before_status {
-            // 期间没有收到用户命令，直接采用新状态。
+        if slot.command_gen == before_gen {
+            // 期间没有收到任何用户命令或设置变更，直接采用新状态。
             slot.machine = machine_copy;
         } else {
-            // 期间用户发出了暂停/停止/重置：保留用户命令后的状态，但把本次执行产生的
-            // round.bulk / verification / not_started 等记录合并进去，避免丢失回执与执行事实。
-            let current = &mut slot.machine.state;
-            if current.status != Status::Idle
-                && let (Some(dst), Some(src)) =
-                    (current.round.as_mut(), machine_copy.state.round.as_ref())
-                && dst.id == src.id
-            {
-                dst.bulk = src.bulk.clone();
-                dst.verification = src.verification.clone();
-                current.not_started = machine_copy.state.not_started;
-            }
+            // 期间用户发出了暂停/停止/重置等命令：保留用户命令后的控制状态，
+            // 同时完整合并本次 tick 已对外生效的轮次事实，避免丢失刚完成的锁定/回滚/执行记录。
+            merge_tick_facts(&mut slot.machine.state, &machine_copy.state);
         }
         if let Err(error) = self.apply_managed_report(&mut slot, report, false) {
             self.log(
@@ -340,6 +335,7 @@ impl App {
                 .machine
                 .command(command, &now())
                 .map_err(command_error)?;
+            slot.command_gen = slot.command_gen.wrapping_add(1);
             app.apply_managed_report(&mut slot, report, false)
         })
         .await?;
@@ -385,6 +381,7 @@ impl App {
             slot.machine
                 .set_settings(settings.clone())
                 .map_err(command_error)?;
+            slot.command_gen = slot.command_gen.wrapping_add(1);
             if enabling_auto {
                 app.log(
                     "managed",
@@ -461,6 +458,8 @@ impl App {
     }
 
     /// 供 API 单独触发一次 `dry_run` 或 `test` 模式的执行器调用（M8c-6 入口）。
+    ///
+    /// 与托管驱动锁及应用操作槽互斥，避免和活动中的托管任务或 M7 写批次争抢共享内存与存档备份。
     pub async fn run_executor_action(
         self: &Arc<Self>,
         action: BulkAction,
@@ -474,27 +473,39 @@ impl App {
         }
         let app = Arc::clone(self);
         blocking(move || {
-            let obs = app
-                .managed_observe()
-                .map_err(|e| AppError::Game(e.to_string()))?;
-            let sig = deskrawl_managed::inventory(&obs)
-                .map(inventory_signature)
-                .unwrap_or_default();
-            let request = BulkRequest {
-                round_id: "manual".to_owned(),
-                action,
-                rarity,
-                mode,
-                expected_signature: sig,
-            };
-            let result = app
-                .execute_bulk(&request)
-                .map_err(|e| AppError::Game(e.to_string()))?;
-            let receipt = app.store.read_receipt(&result.receipt)?;
-            Ok(json!({
-                "result": result,
-                "receipt": receipt,
-            }))
+            let _tick_guard = lock(&app.managed_tick_lock);
+            if lock(&app.managed).machine.state.status.is_active() {
+                return Err(AppError::Busy);
+            }
+            let op = app.begin("executor")?;
+            let outcome: Result<Value, AppError> = (|| {
+                let obs = app
+                    .managed_observe()
+                    .map_err(|e| AppError::Game(e.to_string()))?;
+                let sig = deskrawl_managed::inventory(&obs)
+                    .map(inventory_signature)
+                    .unwrap_or_default();
+                let request = BulkRequest {
+                    round_id: "manual".to_owned(),
+                    action,
+                    rarity,
+                    mode,
+                    expected_signature: sig,
+                };
+                let result = app
+                    .execute_bulk(&request)
+                    .map_err(|e| AppError::Game(e.to_string()))?;
+                let receipt = app.store.read_receipt(&result.receipt)?;
+                Ok(json!({
+                    "result": result,
+                    "receipt": receipt,
+                }))
+            })();
+            match &outcome {
+                Ok(_) => app.finish(&op.id, Ok("执行器调用完成".to_owned())),
+                Err(err) => app.finish(&op.id, Err(err.to_string())),
+            }
+            outcome
         })
         .await
     }
@@ -925,11 +936,18 @@ impl App {
                     .enum_catalog
                     .as_ref()
                     .and_then(|c| c.value_of(EnumKind::Rarity, name));
-                let Some(rarity) = value
-                    .and_then(|v| u32::try_from(v).ok())
+                let raw_value = value.and_then(|v| u32::try_from(v).ok());
+                let allowed_by_actions = raw_value.is_some_and(|v| {
+                    ready
+                        .actions
+                        .entry(ActionKey::SalvageAllByRarity)
+                        .is_some_and(|e| e.args.contains(&v))
+                });
+                let Some(rarity) = raw_value
+                    .filter(|_| allowed_by_actions)
                     .and_then(Rarity::from_value)
                 else {
-                    let reason = format!("未知的分解品质：{name}");
+                    let reason = format!("分解品质 {name} 不在执行器规则允许的参数列表中");
                     receipt
                         .preconditions
                         .push(check("rarity", false, Some(reason.clone())));
@@ -1340,5 +1358,153 @@ impl App {
             }
             other => ManagedError::Read(other.to_string()),
         }
+    }
+}
+
+/// 无锁 `tick` 期间收到了用户命令（暂停/停止/重置等）时，将本次 `tick` 对外部已生效的轮次事实
+/// 完整合并回当前状态，避免丢失刚完成的锁定、回滚、提交、执行或核验记录。
+fn merge_tick_facts(dst: &mut MachineState, src: &MachineState) {
+    if dst.status == Status::Idle {
+        // 用户已重置，不把旧轮次写回。
+        return;
+    }
+    match (dst.round.as_mut(), src.round.as_ref()) {
+        (Some(dst_r), Some(src_r)) if dst_r.id == src_r.id => {
+            if dst_r.plan.is_none() && src_r.plan.is_some() {
+                dst_r.plan = src_r.plan.clone();
+            }
+            if src_r.steps.len() > dst_r.steps.len() {
+                dst_r.steps = src_r.steps.clone();
+            }
+            if src_r.locked.len() > dst_r.locked.len() {
+                dst_r.locked = src_r.locked.clone();
+            }
+            if dst_r.commit.is_none() && src_r.commit.is_some() {
+                dst_r.commit = src_r.commit.clone();
+            }
+            if src_r.bulk.len() > dst_r.bulk.len() {
+                dst_r.bulk = src_r.bulk.clone();
+            }
+            if dst_r.verification.is_none() && src_r.verification.is_some() {
+                dst_r.verification = src_r.verification.clone();
+            }
+            if src_r.rollback.len() > dst_r.rollback.len() {
+                dst_r.rollback = src_r.rollback.clone();
+            }
+            dst.not_started = src.not_started;
+            // 若 tick 检测到严重异常（例如保留物品丢失），绝不能被并发暂停掩盖。
+            if src.stop == Some(StopOutcome::Critical) && dst.status != Status::Stopped {
+                dst.status = Status::Stopped;
+                dst.stop = Some(StopOutcome::Critical);
+                dst.reason = src.reason.clone();
+            }
+        }
+        (None, Some(src_r))
+            if dst.status == Status::Paused
+                && src_r.outcome.is_none()
+                && (!src_r.locked.is_empty() || src_r.plan.is_some()) =>
+        {
+            dst.round = Some(src_r.clone());
+            dst.rounds = dst.rounds.max(src.rounds);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use deskrawl_managed::{Commit, ItemRef, RollbackEntry, Round};
+
+    fn sample_round(id: &str) -> Round {
+        Round::new(id.to_owned(), 1, "2026-12-25T00:00:00Z")
+    }
+
+    fn sample_lock(index: u32) -> LockRecord {
+        LockRecord {
+            item: ItemRef {
+                index,
+                uid_digest: Some("abcd".to_owned()),
+                asset: Some("Sword".to_owned()),
+                name: Some("剑".to_owned()),
+                rarity: None,
+            },
+            receipt: Some(format!("r-{index}")),
+            at: "2026-12-25T00:00:01Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn merge_tick_facts_preserves_locks_rollbacks_and_commit_on_concurrent_pause() {
+        let mut dst = MachineState {
+            status: Status::Paused,
+            round: Some(sample_round("m-1")),
+            ..MachineState::default()
+        };
+        let mut src_round = sample_round("m-1");
+        src_round.locked.push(sample_lock(0));
+        src_round.locked.push(sample_lock(3));
+        src_round.commit = Some(Commit {
+            at: "2026-12-25T00:00:02Z".to_owned(),
+            since_ms: 2000,
+            signature: "sig-1".to_owned(),
+            button: "全部存入".to_owned(),
+            action: BulkAction::Deposit,
+            affected: 2,
+            auto: true,
+            manual: None,
+        });
+        src_round.rollback.push(RollbackEntry {
+            item: sample_lock(0).item,
+            receipt: Some("rb-0".to_owned()),
+            ok: true,
+            detail: None,
+            at: "2026-12-25T00:00:03Z".to_owned(),
+        });
+        let src = MachineState {
+            status: Status::AwaitingUser,
+            round: Some(src_round),
+            not_started: 2,
+            ..MachineState::default()
+        };
+
+        merge_tick_facts(&mut dst, &src);
+        assert_eq!(dst.status, Status::Paused, "保留用户的暂停指令");
+        let r = dst.round.as_ref().unwrap();
+        assert_eq!(r.locked.len(), 2, "并发暂停不得丢失 tick 中刚写入的锁记录");
+        assert!(r.commit.is_some(), "并发暂停不得丢失提交点");
+        assert_eq!(r.rollback.len(), 1, "并发暂停不得丢失回滚记录");
+        assert_eq!(dst.not_started, 2);
+    }
+
+    #[test]
+    fn merge_tick_facts_escalates_critical_stop_and_respects_reset() {
+        let mut dst = MachineState {
+            status: Status::Paused,
+            round: Some(sample_round("m-2")),
+            ..MachineState::default()
+        };
+        let src = MachineState {
+            status: Status::Stopped,
+            stop: Some(StopOutcome::Critical),
+            reason: Some("保留物品丢失".to_owned()),
+            round: Some(sample_round("m-2")),
+            ..MachineState::default()
+        };
+        merge_tick_facts(&mut dst, &src);
+        assert_eq!(dst.status, Status::Stopped);
+        assert_eq!(dst.stop, Some(StopOutcome::Critical));
+
+        // Reset（Idle）后绝不把旧轮次合并回来。
+        let mut idle = MachineState {
+            status: Status::Idle,
+            round: None,
+            ..MachineState::default()
+        };
+        merge_tick_facts(&mut idle, &src);
+        assert!(idle.round.is_none());
+        assert_eq!(idle.status, Status::Idle);
     }
 }

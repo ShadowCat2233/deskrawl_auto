@@ -108,9 +108,11 @@ impl ExecSession for FakeSession {
     }
 }
 
-impl Executor for FakeExecutor {
+struct SharedFakeExecutor(Arc<FakeExecutor>);
+
+impl Executor for SharedFakeExecutor {
     fn mouse_left_down(&self) -> bool {
-        self.mouse_down.load(Ordering::SeqCst)
+        self.0.mouse_down.load(Ordering::SeqCst)
     }
 
     fn monotonic_ms(&self) -> u64 {
@@ -118,52 +120,20 @@ impl Executor for FakeExecutor {
     }
 
     fn window_available(&self, _pid: u32) -> Result<(), ExecError> {
-        if let Some(err) = self.window_err.lock().unwrap().clone() {
+        if let Some(err) = self.0.window_err.lock().unwrap().clone() {
             return Err(ExecError::Hook(err));
         }
         Ok(())
     }
 
     fn verify_dll(&self, executable: &Path) -> Result<(PathBuf, String), ExecError> {
-        if let Some(err) = self.verify_err.lock().unwrap().clone() {
+        if let Some(err) = self.0.verify_err.lock().unwrap().clone() {
             return Err(ExecError::Dll(err));
         }
         Ok((
             executable.parent().unwrap().join(EXECUTOR_DLL),
             "0".repeat(64),
         ))
-    }
-
-    fn open_session(&self, _pid: u32, _dll_path: &Path) -> Result<Box<dyn ExecSession>, ExecError> {
-        if let Some(err) = self.open_err.lock().unwrap().clone() {
-            return Err(ExecError::Hook(err));
-        }
-        Ok(Box::new(FakeSession {
-            exec: Arc::new(FakeExecutor {
-                // 共享记录引用通过单独实现完成，这里直接在下方用 Arc wrapper。
-                ..Default::default()
-            }),
-        }))
-    }
-}
-
-struct SharedFakeExecutor(Arc<FakeExecutor>);
-
-impl Executor for SharedFakeExecutor {
-    fn mouse_left_down(&self) -> bool {
-        self.0.mouse_left_down()
-    }
-
-    fn monotonic_ms(&self) -> u64 {
-        self.0.monotonic_ms()
-    }
-
-    fn window_available(&self, pid: u32) -> Result<(), ExecError> {
-        self.0.window_available(pid)
-    }
-
-    fn verify_dll(&self, executable: &Path) -> Result<(PathBuf, String), ExecError> {
-        self.0.verify_dll(executable)
     }
 
     fn open_session(&self, _pid: u32, _dll_path: &Path) -> Result<Box<dyn ExecSession>, ExecError> {
@@ -543,4 +513,163 @@ fn test_mode_checks_constraints_backs_up_writes_expected_sig_zero_and_isolates_m
         &json!({ "action": "deposit", "mode": "test" }),
     );
     assert_eq!(resp.json()["result"]["outcome"], "refused");
+}
+
+#[test]
+fn manual_executor_rejects_while_managed_active_and_checks_salvage_args() {
+    let (h, _fake) = setup("exec-busy-and-args");
+
+    // 未知/不在 actions.json args 列表中的分解品质被拒绝。
+    let resp = h.post(
+        "/api/v1/managed/executor",
+        &json!({ "action": "salvage", "rarity": "RarityLegend", "mode": "dry_run" }),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    assert_eq!(resp.json()["result"]["outcome"], "refused");
+    assert!(
+        resp.json()["result"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("参数列表"),
+        "{}",
+        resp.text()
+    );
+
+    // 添加一条启用规则并设为不在城镇，使托管稳定停留在 active 的 Observing 状态，此时手动执行器必须返回 409 busy。
+    let revision = h.get("/api/v1/rules").json()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rule = json!({
+        "id": "keep-none",
+        "name": "高阶保留",
+        "enabled": true,
+        "action": "lock",
+        "filter": {
+            "containers": [], "item_types": [], "equip_slots": [],
+            "rarities": ["TierGrand"], "classes": [],
+            "level": {"min": 999, "max": null}, "locked": null, "ancient": null
+        },
+        "stats": [],
+        "min_hits": 0
+    });
+    assert_eq!(
+        h.post(
+            "/api/v1/rules/save",
+            &json!({ "rule": rule, "expected_revision": revision }),
+        )
+        .status,
+        200
+    );
+    *h.backend.area.lock().unwrap() = Some("Combat".to_owned());
+    let resp = h.post("/api/v1/managed/run", &json!({}));
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let resp = h.post(
+        "/api/v1/managed/executor",
+        &json!({ "action": "deposit", "mode": "dry_run" }),
+    );
+    resp.assert_error(409, "busy");
+    let _ = h.post("/api/v1/managed/stop", &json!({ "rollback": false }));
+    *h.backend.area.lock().unwrap() = None;
+}
+
+#[test]
+fn managed_apply_sets_bulk_applied_before_without_affecting_m7_applied() {
+    let (h, fake) = setup("exec-managed-apply-isolation");
+    // 添加一条启用但不命中当前背包物品的规则（计划 0 锁直接进入提交点）。
+    let revision = h.get("/api/v1/rules").json()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let no_match_rule = json!({
+        "id": "keep-none",
+        "name": "高阶保留",
+        "enabled": true,
+        "action": "lock",
+        "filter": {
+            "containers": [], "item_types": [], "equip_slots": [],
+            "rarities": ["TierGrand"], "classes": [],
+            "level": {"min": 999, "max": null}, "locked": null, "ancient": null
+        },
+        "stats": [],
+        "min_hits": 0
+    });
+    let resp = h.post(
+        "/api/v1/rules/save",
+        &json!({ "rule": no_match_rule, "expected_revision": revision }),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+
+    // 开启自动执行（存入）并确认未拖拽；计划 0 锁直接进入提交点。
+    let resp = h.post(
+        "/api/v1/managed",
+        &json!({
+            "settings": { "action": "deposit", "auto_execute": true },
+            "confirm_risk": true
+        }),
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    h.post(
+        "/api/v1/managed/drag-confirm",
+        &json!({ "confirmed": true }),
+    );
+    assert_eq!(
+        h.get("/api/v1/managed").json()["bulk_applied_before"],
+        false
+    );
+
+    // 脚本：Arm 成功 + DepositAll 成功（返回存入 2 格）。
+    fake.push(Ok(SendOutcome::Responded(FakeExecutor::ok_response(
+        ProtoOutcome::Ok,
+        0,
+        0,
+    ))));
+    fake.push(Ok(SendOutcome::Responded(FakeExecutor::ok_response(
+        ProtoOutcome::Ok,
+        2,
+        0,
+    ))));
+
+    let resp = h.post("/api/v1/managed/run", &json!({}));
+    assert_eq!(resp.status, 200, "{}", resp.text());
+
+    // 等待托管执行一次 DepositAll 并置位 bulk_applied_before。
+    let done = support::wait_until(Duration::from_secs(10), || {
+        h.get("/api/v1/managed").json()["bulk_applied_before"] == true
+    });
+    assert!(done, "托管自动执行存入成功后应置位 bulk_applied_before");
+
+    let _ = h.post("/api/v1/managed/stop", &json!({ "rollback": false }));
+
+    // M7 锁定仍必须被视为首次（单件限制隔离）：对 2 个格子发 apply 应被 first_apply_single 拒绝。
+    let snap = h.get("/api/v1/game/snapshot").json();
+    let inv = snap["snapshot"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "inventory")
+        .unwrap();
+    let items: Vec<Value> = inv["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["item"].is_object())
+        .take(2)
+        .map(|s| {
+            json!({
+                "container": "inventory",
+                "index": s["index"],
+                "uid_digest": s["uid_digest"],
+            })
+        })
+        .collect();
+    assert_eq!(items.len(), 2);
+    let resp = h.post(
+        "/api/v1/inventory/lock",
+        &json!({
+            "mode": "apply",
+            "items": items,
+        }),
+    );
+    resp.assert_error(400, "first_apply_single");
 }

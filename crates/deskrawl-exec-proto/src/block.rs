@@ -270,21 +270,41 @@ pub fn host_init(buf: &mut ShmBuf, host_pid: u32) {
 /// 与后续轮次在真实共享内存中“状态最后发布”的顺序一致。
 pub fn host_begin(buf: &mut ShmBuf, request: &Request) -> Result<u64, ProtoError> {
     let block = Block::decode(buf)?;
+    let seq = block
+        .request_seq
+        .checked_add(1)
+        .ok_or(ProtoError::SeqExhausted)?;
+    host_begin_at(buf, request, seq)
+}
+
+/// 宿主：以指定序号 `next_seq` 开始一个新请求（供长驻宿主跨会话单调递增序号使用）。
+///
+/// 只能在没有未完成请求时开始（空闲、完成或已撤销），且 `next_seq` 必须严格大于当前
+/// `request_seq`（空闲时 `request_seq` 为 0，因此任意 `next_seq >= 1` 均合法）。
+pub fn host_begin_at(
+    buf: &mut ShmBuf,
+    request: &Request,
+    next_seq: u64,
+) -> Result<u64, ProtoError> {
+    let block = Block::decode(buf)?;
     if !matches!(block.state, State::Idle | State::Done | State::Cancelled) {
         return Err(ProtoError::InvalidTransition {
             from: block.state,
             action: "开始请求",
         });
     }
-    let seq = block
-        .request_seq
-        .checked_add(1)
-        .ok_or(ProtoError::SeqExhausted)?;
+    if next_seq <= block.request_seq {
+        return Err(ProtoError::SeqOrder {
+            state: block.state,
+            request_seq: next_seq,
+            done_seq: block.done_seq,
+        });
+    }
     request.encode(buf)?;
     zero(buf, OFF_RESPONSE, RESPONSE_END);
-    write_u64(buf, OFF_REQUEST_SEQ, seq);
+    write_u64(buf, OFF_REQUEST_SEQ, next_seq);
     write_u32(buf, OFF_STATE, State::Requested.code());
-    Ok(seq)
+    Ok(next_seq)
 }
 
 /// 宿主：撤销尚未被组件领取的请求。已开始执行的请求不能撤销（批量方法不可中断）。

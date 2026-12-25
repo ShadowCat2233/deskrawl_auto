@@ -52,7 +52,7 @@ pub use actions::{
 };
 pub use block::{
     Block, Claimed, Request, State, adapter_digest, component_claim, component_respond, host_begin,
-    host_cancel, host_init,
+    host_begin_at, host_cancel, host_init,
 };
 pub use command::{Command, CommandKind, Rarity};
 pub use digest::{CODE_DIGEST_HEX_LEN, CODE_DIGEST_LEN, code_digest_hex};
