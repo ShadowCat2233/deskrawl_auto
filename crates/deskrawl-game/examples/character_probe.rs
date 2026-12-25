@@ -70,6 +70,7 @@ const MAX_ARRAY_LEN: u64 = 4096;
 struct Args {
     game: Option<PathBuf>,
     pid: Option<u32>,
+    items: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -86,6 +87,7 @@ fn parse_args() -> Result<Args, String> {
             Some("--pid") => {
                 parsed.pid = Some(value("--pid")?.parse().map_err(|_| "--pid 需要整数")?);
             }
+            Some("--items") => parsed.items = Some(value("--items")?),
             _ => return Err(format!("无法识别的参数：{}", arg.to_string_lossy())),
         }
     }
@@ -1381,9 +1383,16 @@ fn minion_items(ctx: &Ctx, aux: &AuxiliaryRuntime) -> Result<(), BoxError> {
         )?;
         // FixedStats（StatModifier[]）。
         let id = ctx.index("ItemData")?;
-        let iclass = ctx.class_of_object(item, id)?;
+        let obj_class = read_class(
+            ctx.process,
+            ctx.rt.offsets(),
+            read_u64(ctx.process, item + ctx.rt.offsets().object_class)?,
+        )?;
+        let iclass = ancestor_class(ctx, &obj_class, id)?;
+        // FixedStats 声明在 ItemData 上；子类（如 RandomEquipment）对象的基类字段偏移与 metadata 相同。
         let stats_field = ctx.named_field(id, "FixedStats")?;
-        let array = read_u64(ctx.process, item + ctx.offset(&iclass, &stats_field)?)?;
+        let stats_off = u64::try_from(stats_field.offset.ok_or("FixedStats 没有偏移")?)?;
+        let array = read_u64(ctx.process, item + stats_off)?;
         let mut stats = Vec::new();
         if array != 0 {
             let len = read_u64(ctx.process, array + ctx.rt.offsets().array_length)?;
@@ -1412,11 +1421,6 @@ fn minion_items(ctx: &Ctx, aux: &AuxiliaryRuntime) -> Result<(), BoxError> {
             }
         }
         // 实际运行时类名（ItemData 的派生类）、Effect 枚举、EquipmentEffects 数组、AncientOf。
-        let obj_class = read_class(
-            ctx.process,
-            ctx.rt.offsets(),
-            read_u64(ctx.process, item + ctx.rt.offsets().object_class)?,
-        )?;
         let effect_field = ctx.named_field(id, "Effect")?;
         let effect = read_u32(ctx.process, item + ctx.offset(&iclass, &effect_field)?)? as i32;
         let effects_field = ctx.named_field(id, "EquipmentEffects")?;
@@ -1456,6 +1460,54 @@ fn minion_items(ctx: &Ctx, aux: &AuxiliaryRuntime) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// 列出某个 `EquipSlotType` 的全部物品定义（资源名、类型、基础品质、固定词条数），用于构造测试夹具。
+fn list_slot_items(ctx: &Ctx, aux: &AuxiliaryRuntime, slot_name: &str) -> Result<(), BoxError> {
+    let ss = ctx.index("SaveSystem")?;
+    let Some((class, object)) = ctx.singleton(ss)? else {
+        println!("存档系统：单例为空");
+        return Ok(());
+    };
+    let field = ctx.named_field(ss, "oyx")?;
+    let dictionary = read_u64(ctx.process, object + ctx.offset(&class, &field)?)?;
+    let entries = ctx.ref_dict(dictionary)?;
+    let plan = &ctx.rt.plan().definition;
+    let wanted = ctx.enum_value("EquipSlotType", slot_name)?;
+    let id = ctx.index("ItemData")?;
+    for (_, item) in entries {
+        let bytes = read_bytes(ctx.process, item, plan.size)?;
+        let slot = scalar(plan.equip_slot, &bytes).unwrap_or(-1) as i32;
+        if slot != wanted {
+            continue;
+        }
+        let asset = aux
+            .asset_of(ctx.process, ctx.rt, item)?
+            .unwrap_or_else(|| "?".into());
+        let item_type = ctx.enum_name(
+            "ItemType",
+            scalar(plan.item_type, &bytes).unwrap_or(-1) as i32,
+        )?;
+        let rarity = ctx.enum_name(
+            "ItemRarity",
+            scalar(plan.base_rarity, &bytes).unwrap_or(-1) as i32,
+        )?;
+        // FixedStats 声明在 ItemData 上；子类（如 RandomEquipment）对象的基类字段偏移与 metadata 相同。
+        let stats_field = ctx.named_field(id, "FixedStats")?;
+        let stats_off = u64::try_from(stats_field.offset.ok_or("FixedStats 没有偏移")?)?;
+        let array = read_u64(ctx.process, item + stats_off)?;
+        let stats_len = if array == 0 {
+            0
+        } else {
+            read_u64(ctx.process, array + ctx.rt.offsets().array_length)?
+        };
+        let classes = ctx.enum_name(
+            "HeroClass",
+            scalar(plan.class_mask, &bytes).unwrap_or(-1) as i32,
+        )?;
+        println!("{asset} | {item_type} | {rarity} | FixedStats={stats_len} | 职业={classes}");
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<(), BoxError> {
     let conn = GameConnection::connect(args.game.as_deref(), args.pid)?;
     let pid = conn.pid();
@@ -1492,6 +1544,9 @@ fn run(args: &Args) -> Result<(), BoxError> {
     let aux = conn
         .save_system()
         .map_err(|e| format!("存档系统未唯一识别：{e}"))?;
+    if let Some(slot) = &args.items {
+        return list_slot_items(&ctx, aux, slot);
+    }
     let report = |what: &str, r: Result<(), BoxError>| {
         if let Err(e) = r {
             println!("{what}读取失败：{e}");

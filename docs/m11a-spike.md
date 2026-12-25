@@ -5,15 +5,17 @@
 配套探针：`crates/deskrawl-game/examples/character_probe.rs`（只读，输出仅到控制台）。
 
 ```
-cargo run -p deskrawl-game --example character_probe -- [--game <游戏目录>] [--pid <PID>]
+cargo run -p deskrawl-game --example character_probe -- [--game <游戏目录>] [--pid <PID>] [--items <EquipSlotType>]
 ```
+
+`--items` 仅列出指定 `EquipSlotType` 的全部物品定义（资源名、类型、基础品质、固定词条数），用于构造复核夹具。
 
 ## 1. 范围与结论摘要
 
 | 项目 | 结论 |
 | --- | --- |
 | 已穿戴槽位 | `EquipmentManager` 单例（MonoBehaviour）。静态 `EquipSlotId[] AllSlots` 给出全部 13 个槽位（顺序：Weapon、Helm、Chest、Pants、Boots、Belt、Ring1、Ring2、Necklace、Shoulder、Gloves、Back、Minion）。实例字段两个以 `EquipSlotId` 为键的字典：`Dictionary<EquipSlotId, ItemData>`（槽位 → 物品定义）与 `Dictionary<EquipSlotId, string>`（槽位 → 物品唯一 ID）。两个字典的 `_count` 恒等于 13（13 个键全部预置），空槽的值为空引用，读取时必须按非空值过滤 |
-| 已穿戴装备实例 | 非空槽位的 uid 在物品注册表（`gw` 的静态 `Dictionary<string, GeneratedItemData>`，与背包同一张表）中查到装备实例；实例字段与背包完全同构：`ItemLevel`、`Rarity`、`Modifiers`（`StatModifier[]`）、`UpgradeLevel`、`UpgradeAttempts`、`RuneLevel`、`SocketCount`、`IsAncient`、`Locked`、`IsBlackMist`、`Bound`、`InstanceId`。词条解码沿用 M3b 的 `ObscuredFloat` 实现 |
+| 已穿戴装备实例 | 非空槽位的 uid 在物品注册表（`gw` 的静态 `Dictionary<string, GeneratedItemData>`，与背包同一张表）中查到装备实例；实例字段与背包完全同构：`ItemLevel`、`Rarity`、`Modifiers`（`StatModifier[]`）、`UpgradeLevel`、`UpgradeAttempts`、`RuneLevel`、`SocketCount`、`IsAncient`、`Locked`、`IsBlackMist`、`Bound`、`InstanceId`。词条解码沿用 M3b 的 `ObscuredFloat` 实现。已用单人测试角色夹具复核 4 个非空槽位（Weapon、Ring1、Ring2、Minion，见 2.4 节） |
 | 与存档对照 | `SaveSystem` → `SaveContainer.LocalSlots` / `OnlineSlots`（`List<SaveSlotRecord>`）→ `SaveSlotRecord.Data`（`SaveData`）。`SaveData.EquipmentSlots` 为 `List<SavedEquipSlot>`（`SlotId` / `ItemName` / `ItemUid`），与运行时逐槽对应（实机 1 个槽位一致） |
 | 英雄与职业 | `GameManager` 单例：`GameState`（MainMenu / Playing）、`AvailableHeroes`（`List<HeroData>`，本机 4 个）、当前 `HeroData` 引用。`HeroData`（ScriptableObject）有 `HeroName`、`Class`（`HeroClass` 位标志：None=0、Barbarian=1、Mage=2、Hunter=4、Monk=8、All=15）、`PrimaryStat`（Strength / Dexterity / Intelligence）、`StartingWeapon`、`Abilities` 等 |
 | 职业掩码 | 物品定义的 `UsableClasses` 是 `HeroClass` 位掩码（实机初始武器掩码 = 9，即 Barbarian | Monk） |
@@ -21,7 +23,7 @@ cargo run -p deskrawl-game --example character_probe -- [--game <游戏目录>] 
 | 属性聚合字典 | `Player` 有 7 个 `Dictionary<StatType, ObscuredDouble>`。实机 Lv1 角色：第一个字典 3 条，键与已穿戴武器的 3 条词条属性名完全一致，解码值也与这 3 条词条数值一致（`ObscuredDouble` 解码已校验通过）；另一个字典 1 条（移动速度百分比，基础值）。其余 5 个为空。各字典的语义（尤其哪一个代表最终面板值）尚未确认，见第 5 节开放问题 |
 | 仆从定义与拥有 | `SlaveManager` 单例（MonoBehaviour）：`pcr` = `Dictionary<string, SlaveData>`（本机 69 条定义）；`pcv` = `List<SlaveData>`（已拥有，实机 1 个默认坐骑）；`pcw` 当前选中；`pcu` = `Dictionary<SlaveData, SlaveManager+jr>`（每仆从进度：`pcd` 等级候选、`pce` 经验候选、`pcf`/`pcg` 两个 `int[]`，实机 1 条：1、0、1、0）；`pde` = `bool[]` 长度 2 且全真；`pdd` 静态 `SlaveEquipSlot[]` = [Skill, Equipment] |
 | 仆从解锁物品 ≠ 仆从装备 | `pcs` = `Dictionary<SlaveData, ItemData>`（实机 67 条）的值全部是 `Rein_*` 消耗品（`Type=Consumable`、`EquipSlotType=None`、`FixedStats` 为空），是每个仆从对应的解锁/召唤物品，**不是**装备栏，也不进入装备规则 |
-| 仆从装备标识 | 装备部位 `EquipSlotType.Minion`（= 12）与 `EquipSlotId.Minion`（= 12）。全部物品定义按部位统计：None=421、Weapon=41、Helm=28、Chest=23、Pants=21、Boots=18、Belt=30、Ring=30、Necklace=22、Gloves=26、Shoulder=25、Back=12、Minion=4。4 件 Minion 装备均为 `Type=Equipment`（1 件传说 + 3 件稀有），`Effect=None`、`EquipmentEffects` 为空、`FixedStats` 为空（普通词条来自生成实例）。`EquipSlotId.Minion` 是角色装备面板的第 13 槽（`EquipmentUI` 有 `MinionSlot`） |
+| 仆从装备标识 | 装备部位 `EquipSlotType.Minion`（= 12）与 `EquipSlotId.Minion`（= 12）。全部物品定义按部位统计：None=421、Weapon=41、Helm=28、Chest=23、Pants=21、Boots=18、Belt=30、Ring=30、Necklace=22、Gloves=26、Shoulder=25、Back=12、Minion=4。4 件 Minion 装备均为 `Type=Equipment`（1 件传说 + 3 件稀有），`Effect=None`、`EquipmentEffects` 为空、`FixedStats` 为空（普通词条来自生成实例）。`EquipSlotId.Minion` 是角色装备面板的第 13 槽（`EquipmentUI` 有 `MinionSlot`）。Minion 槽真装备实例的读取与词条解码已复核（2.4 节） |
 | 词条结构 | `StatModifier`（值类型，3 个字段）：`Stat`（`StatType` 枚举）、`Type`（`ModifierType`：Flat / PercentAdd / PercentMult）、`Value`（`ObscuredFloat`）。物品定义的 `FixedStats` 与装备实例的 `Modifiers` 都是 `StatModifier[]`；仆从装备实例的词条结构与角色装备完全相同（同一 `StatModifier` 与同一 `ObscuredFloat` 解码） |
 | 仆从技能借用不是装备 | `SaveData.SlaveEquip`（`SavedSlaveEquip`：`BorrowedSlave`、`BorrowedKind`、`BorrowedIndex`）与 `SlaveManager` 的当前选择（`SlaveSkillKind` + 索引）描述的是“借用其他仆从的技能/被动”，与装备无关，不纳入 M11a 的装备规则 |
 
@@ -60,6 +62,18 @@ cargo run -p deskrawl-game --example character_probe -- [--game <游戏目录>] 
 - `SavedEquipSlot`：`SlotId`（即 `EquipSlotId` 的成员名）、`ItemName`、`ItemUid`。
 - 实机：本地记录 1 个槽位（`SlotId=Weapon`、`ItemUid` 长度 36），与运行时 `EquipmentManager` 一致；在线记录存在（70 级角色）但本次采样读到的 `Data` 字段为默认空数据（不读取在线存档内容）。
 
+### 2.4 多槽位与 Minion 槽真装备复核
+
+为复核双戒指槽（Ring1 / Ring2）与 Minion 槽的真装备读取，给单人测试角色（仅用于预研，复核后已还原存档）临时装备了两枚戒指与一件 Minion 装备（资源名 `RareRing1`、`LegendaryRing2`、`RareMinionGear1`，各带独立 uid 与 2–4 条 `Modifiers`，覆盖 Flat / PercentAdd / PercentMult 三种 `ModifierType`），重新进入角色后用 `character_probe` 复核：
+
+- `odv` / `odw` 各有 4 个非空槽位（Weapon、Ring1、Ring2、Minion），`_count` 仍为 13；
+- Ring1 与 Ring2 的物品定义均为 `EquipSlotType.Ring`，分别对应 `EquipSlotId.Ring1` / `Ring2` 两个键，互不干扰；两槽实例的 `ItemLevel`、品质（Rare / Legendary）与词条全部解码且完整性校验通过（Ring1 4 条：PercentMult 0.05、Flat 15、Flat 0.02、Flat 120；Ring2 3 条：Flat 0.12、PercentAdd 0.1、Flat 0.01）；
+- Minion 槽读到真装备实例（`EquipSlotType.Minion`、`Type=Equipment`、品质 Rare）：`ItemLevel` 与 2 条词条（PercentAdd 0.1、Flat 0.005）解码与校验通过——仆从装备的实例词条与角色装备使用同一 `StatModifier` 结构与解码路径；
+- `SaveData.EquipmentSlots` 4 条（Weapon、Ring1、Ring2、Minion）与运行时逐槽一致（`ItemName`、`ItemUid` 长度均正常）；
+- `PlayerData.MaxHP` 由 100 变为 220（Ring1 的 `MaxHealth` Flat 120 生效），说明装备词条与角色数值的联动可观测；
+- `Player` 的 `pmu` 字典由 3 条变为 5 条，键为已穿戴装备词条属性的并集：`WeaponSpeed=1.07`（= 0.95 + 0.12）、`WeaponDamage=25.1`、`AttackSpeed=0.062`、`CritChance=0.02`、`MaxHealth=120`；其中 Minion 槽装备的 2 条词条没有按同名数值相加体现（`AttackSpeed=0.062` = 武器 0.002 + Ring2 的 0.01 + Ring1 的 PercentMult 0.05，不含 Minion 的 Flat 0.005；`WeaponDamage=25.1` 也不等于简单的 Flat / PercentAdd 混合结果）——`pmu` 的合并方式未确定，且 Minion 装备的词条可能不计入角色属性字典（与“仆从装备独立”一致），需规范阶段结合游戏面板确认；
+- `Player` 的 `pnb`、`pnd`（`List<EquipmentEffectBehavior>`）由 0 变为 1；其具体语义未确认，本记录不据此下结论。
+
 ## 3. 英雄、职业与基础属性
 
 ### 3.1 当前英雄与职业
@@ -96,7 +110,7 @@ cargo run -p deskrawl-game --example character_probe -- [--game <游戏目录>] 
 - 另一个字典 1 条（`MoveSpeedPercent`，约 0.05），来源未定（可能是基础值或坐骑/成长带来的常量）；
 - 其余 5 个为空。
 
-7 个字典的各自语义（哪一个是最终面板值、是否含天赋/成长/Buff、三个 `ModifierType` 如何合并）尚未确认；这是后续“换装战力估算”规范化前必须回答的问题，本次预研只确认读取路径与解码正确性。
+7 个字典的各自语义（哪一个是最终面板值、是否含天赋/成长/Buff、三个 `ModifierType` 如何合并）尚未确认；这是后续“换装战力估算”规范化前必须回答的问题，本次预研只确认读取路径与解码正确性。多槽位夹具复核（2.4 节）给出的新观察是：装备两枚戒指与一件 Minion 装备后只有 `pmu` 的条目变化（5 条），且 Minion 装备的词条未按同名数值相加计入；`pmy` 的 1 条不受影响。
 
 ## 4. 仆从与仆从装备
 
@@ -158,8 +172,8 @@ M11a 需要的角色数值多了三种包装类型（此前只实现了 `Obscure
 
 ## 7. 开放问题与后续验收
 
-1. **多槽位实机复核**：本次实机采样时在线角色暂不可进入，因此使用新建单人角色（仅初始武器 1 槽）完成运行时路径与解码验证。需在拥有多件已穿戴装备的角色上复核 13 槽、双戒指槽（Ring1/Ring2）、以及 `Minion` 槽真装备实例的词条读取。
-2. **属性聚合字典语义**：7 个 `Dictionary<StatType, ObscuredDouble>` 的各自含义（装备词条汇总已确认其一）、最终面板数值对应哪一个、三类 `ModifierType` 的合并公式，以及天赋/成长/Buff 是否计入，需在规范阶段结合游戏面板对照确定。
+1. **多槽位复核**：已在单人测试角色上用临时装备夹具完成双戒指槽（Ring1 / Ring2）与 Minion 槽真装备实例的复核（2.4 节）。仍建议在线角色恢复可用后，在真实高等级角色（多件已穿戴装备、强化等级、宝石孔等）上再验证一次，确认 `UpgradeLevel`、`SocketCount`、`SocketedGemBaseIds` 等字段对显示与估算的影响。
+2. **属性聚合字典语义**：7 个 `Dictionary<StatType, ObscuredDouble>` 的各自含义（装备词条汇总已确认其一）、最终面板数值对应哪一个、三类 `ModifierType` 的合并公式（2.4 节的 `WeaponDamage=25.1`、`AttackSpeed=0.062` 尚不能由简单相加解释）、天赋/成长/Buff 是否计入，以及 Minion 槽装备词条是否计入角色属性字典，均需在规范阶段结合游戏面板对照确定。
 3. **换装战力估算口径**：单目标参考战力的属性权重、与游戏面板的偏差说明、不模拟特殊装备效果（`EquipmentEffect_*`）的界定，由 `docs/m11a-spec.md` 规定。
 4. **规则文档扩展**：区分角色装备与仆从装备的字段（按装备归属）、`POST /api/v1/rules/copy` 的请求体与错误码，由规范定义。
 5. 仆从槽位解锁标志（`pde` 长度 2、静态 `pdd` = [Skill, Equipment]）与存档 `SavedStash.SkillSlotUnlocked` / `EquipmentSlotUnlocked` 的对应关系待确认（与装备规则无直接依赖）。
