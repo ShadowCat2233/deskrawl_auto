@@ -200,6 +200,36 @@ fn identifies_write_support_without_writing() {
     println!("推出存档目录 {} 个", dirs.len());
 }
 
+/// M8 托管模式的只读状态：各部分都能读到，且不打开写句柄。
+#[test]
+fn reads_game_state_without_writing() {
+    let Some(dir) = live("reads_game_state_without_writing") else {
+        return;
+    };
+    let mut connection = GameConnection::connect(dir.as_deref(), None).unwrap();
+    let status = connection.game_state().unwrap();
+    println!(
+        "游戏状态 {:?}，区域 {:?}，本局计划 {:?}（波次 {:?}），玩家 {:?}，马车 {:?}/{:?}，完成界面 {:?}",
+        status.game_state,
+        status.area,
+        status.run_active,
+        status.waves,
+        status.player,
+        status.carriage_items,
+        status.carriage_capacity,
+        status.completion_shown
+    );
+    assert!(status.issues.is_empty(), "{:?}", status.issues);
+    assert!(status.game_state.is_some());
+    assert!(status.area.is_some());
+    assert!(status.automation.is_some_and(|a| !a.tables.is_empty()));
+    assert!(status.completion_shown.is_some());
+    let catalog = connection.item_catalog(None).unwrap().catalog;
+    for key in deskrawl_game::item_catalog::UI_TEXT_KEYS {
+        assert!(catalog.ui_texts.contains_key(key), "本地化表中缺少按钮键");
+    }
+}
+
 #[test]
 fn memory_localization_matches_asset_files() {
     let Some(dir) = live("memory_localization_matches_asset_files") else {

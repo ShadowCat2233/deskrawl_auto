@@ -345,7 +345,8 @@ const SHEET_ONE: &str = "Key,English,Chinese (Simplified)\n\
 SwordOne,Sword One,一号剑\n\
 Rein,Pact: {slave},契约：{slave}\n\
 FoxSlave,Fox,狐狸\n\
-UI.Ancient,Ancient,远古\n";
+UI.Ancient,Ancient,远古\n\
+UI.StoreAll,Stash all,全部存放\n";
 const SHEET_TWO: &str = "Key,Chinese (Simplified),English,Elvish\n\
 Stats.StatA,属性甲,Stat A,\n\
 Stats.Other,别的,Other,\n\
@@ -477,6 +478,9 @@ fn builds_catalog_from_synthetic_install() {
         ])
     );
     assert_eq!(catalog.stat_names.keys().collect::<Vec<_>>(), ["StatA"]);
+    // 只收录固定的按钮键，表中没有的键不出现。
+    assert_eq!(catalog.ui_texts.keys().collect::<Vec<_>>(), ["UI.StoreAll"]);
+    assert_eq!(catalog.ui_text("UI.StoreAll", ZH), Some("全部存放"));
     // 品质有一半以上的常量有键；物品类型只有四分之一，视为巧合；装备部位没有键。
     assert_eq!(
         catalog.enum_labels.keys().collect::<Vec<_>>(),
@@ -513,7 +517,7 @@ fn builds_catalog_from_synthetic_install() {
             files: 2,
             sheets: 2,
             fallback_table: false,
-            keys: 9,
+            keys: 10,
             duplicate_keys: 0,
             definitions: 4,
             duplicate_definitions: 1,

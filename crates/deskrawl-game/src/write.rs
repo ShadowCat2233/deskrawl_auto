@@ -248,7 +248,7 @@ pub(crate) struct ManagerFields {
     pub(crate) playing: i64,
 }
 
-fn scalar_size(kind: u8) -> Option<u8> {
+pub(crate) fn scalar_size(kind: u8) -> Option<u8> {
     match kind {
         element::BOOLEAN | element::I1 | element::U1 => Some(1),
         element::CHAR | element::I2 | element::U2 => Some(2),
@@ -488,7 +488,11 @@ pub(crate) fn identify_game_manager(
     ))
 }
 
-fn read_int(mem: &(impl MemoryReader + ?Sized), address: u64, size: u8) -> Result<i64, GameError> {
+pub(crate) fn read_int(
+    mem: &(impl MemoryReader + ?Sized),
+    address: u64,
+    size: u8,
+) -> Result<i64, GameError> {
     let bytes = read_bytes(mem, address, u64::from(size))?;
     let mut b = [0u8; 8];
     b[..bytes.len()].copy_from_slice(&bytes);

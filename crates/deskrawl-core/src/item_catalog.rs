@@ -30,6 +30,9 @@ pub struct ItemCatalog {
     /// 资源名到 Steam 物品定义编号；两个编号都没有的定义不出现。
     #[serde(default)]
     pub steam_item_defs: BTreeMap<String, SteamItemDefs>,
+    /// 界面文本：固定本地化键到各语言文本（托管模式提示的游戏按钮名称）；表中没有的键不出现。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ui_texts: BTreeMap<String, LocalizedText>,
     /// 构建来源指纹。
     pub source: CatalogSource,
 }
@@ -105,6 +108,11 @@ impl ItemCatalog {
             return self.stat_name(constant, language);
         }
         pick(self.enum_labels.get(&kind)?.get(constant)?, language)
+    }
+
+    /// 界面文本：所选语言 → [`ENGLISH`]；都没有时为 `None`。
+    pub fn ui_text(&self, key: &str, language: &str) -> Option<&str> {
+        pick(self.ui_texts.get(key)?, language)
     }
 
     /// 物品的 Steam 物品定义编号：黑雾物品取黑雾版本的编号，其余取普通版本；没有时为 `None`，
@@ -234,6 +242,21 @@ mod tests {
             "{text}"
         );
         assert_eq!(serde_json::from_str::<ItemCatalog>(&text).ok(), Some(c));
+    }
+
+    #[test]
+    fn ui_texts_are_optional_and_fall_back_to_english() {
+        let mut c = catalog(&["Elvish", "English"]);
+        assert!(!serde_json::to_string(&c).unwrap().contains("ui_texts"));
+        c.ui_texts.insert(
+            "UI.Key".to_owned(),
+            text(&[("Elvish", "Elf Key"), ("English", "Key")]),
+        );
+        assert_eq!(c.ui_text("UI.Key", "Elvish"), Some("Elf Key"));
+        assert_eq!(c.ui_text("UI.Key", "Dwarvish"), Some("Key"));
+        assert_eq!(c.ui_text("UI.Other", "Elvish"), None);
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<ItemCatalog>(&json).ok(), Some(c));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::auxiliary::{
 use crate::bytes::{u16_at, u32_at};
 use crate::catalog::enum_catalog;
 use crate::error::GameError;
+use crate::game_state::{GameStatus, StateRuntime, StateTypes};
 use crate::identify::{LogicalKey, identify};
 use crate::il2cpp::{ExpectedClass, RuntimeOffsets, type_info_slots_for};
 use crate::install::{GAME_ASSEMBLY, GameInstall};
@@ -88,6 +89,7 @@ struct Auxiliary {
     localization: Result<AuxiliaryRuntime, String>,
     inputs: Result<CatalogInputs, String>,
     write: Result<WriteRuntime, String>,
+    state: StateRuntime,
 }
 
 /// 辅助类型错误只保留原因部分，其余错误保留完整文本。
@@ -145,9 +147,11 @@ fn locate(
     let save = identify_save_system(&model, &logical);
     let localization = identify_localization_manager(&model);
     let manager = identify_game_manager(&model);
+    let state = StateTypes::identify(&model);
     let mut indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
     indices.extend(save.iter().chain(&localization).map(|t| t.index));
     indices.extend(manager.iter().map(|(t, _)| t.index));
+    indices.extend(state.indices());
     let by_index = type_info_slots_for(model.pe(), &model, &indices)?;
     let addresses = |index: u32| -> Option<Vec<u64>> {
         by_index
@@ -185,6 +189,7 @@ fn locate(
         localization: auxiliary(localization),
         inputs: CatalogInputs::from_model(&model, &logical, &catalog).map_err(reason),
         write: write.map_err(|r| format!("写入所需的游戏结构无法识别：{r}")),
+        state: state.into_runtime(addresses),
     };
     Ok((runtime, catalog, aux, layouts))
 }
@@ -336,6 +341,13 @@ impl GameConnection {
         write
             .state(&self.process, &self.runtime, save)
             .map_err(sanitize)
+    }
+
+    /// 读取托管模式用的只读游戏状态（`docs/managed-spec.md`）。各部分独立读取，失败的部分为
+    /// `None` 并记入 `issues`；只有进程退出或模块变化无法重新定位时返回错误。
+    pub fn game_state(&mut self) -> Result<GameStatus, GameError> {
+        self.refresh()?;
+        Ok(self.aux.state.read(&self.process, &self.runtime))
     }
 
     /// 读取一个格子的锁定状态与身份（只读）。

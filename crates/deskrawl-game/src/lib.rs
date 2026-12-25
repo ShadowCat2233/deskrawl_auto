@@ -10,6 +10,7 @@
 //!   并在快照中附上物品定义的资源名（`docs/catalog-spec.md`）。
 //! - M7：锁定与解锁（`docs/write-spec.md`）。写入时另开带 `PROCESS_VM_WRITE | PROCESS_VM_OPERATION`
 //!   的句柄，只写格子或装备实例的 `Locked` 字节与存档系统的待保存标志，用完立即关闭。
+//! - M8：托管模式用的只读游戏状态（[`GameConnection::game_state`]）。
 
 pub mod assets;
 pub mod auxiliary;
@@ -19,6 +20,7 @@ mod code;
 pub mod connection;
 mod convert;
 mod error;
+mod game_state;
 pub mod identify;
 pub mod il2cpp;
 pub mod install;
@@ -40,6 +42,7 @@ pub mod write;
 pub use catalog::enum_catalog;
 pub use connection::GameConnection;
 pub use error::GameError;
+pub use game_state::{CarriageAutomation, GameStatus};
 pub use identify::{LogicalKey, LogicalTypes, identify};
 pub use install::{GameInstall, steam_app_id, steam_build_id};
 pub use layouts::{Layouts, build_layouts, generate_layouts, sha256_file};

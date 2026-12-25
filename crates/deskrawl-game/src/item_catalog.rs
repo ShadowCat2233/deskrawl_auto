@@ -48,7 +48,18 @@ pub const DATA_DIR: &str = "Deskrawl_Data";
 /// 本地化表首行首格。
 pub const KEY_HEADER: &str = "Key";
 /// 缓存文件结构版本。
-pub const CACHE_SCHEMA: u64 = 3;
+pub const CACHE_SCHEMA: u64 = 4;
+/// 分解面板按品质“全部分解”按钮的文本键；文本中的 [`RARITY_PLACEHOLDER`] 由游戏替换为品质名
+/// （由反汇编分解面板设置按钮文本的方法确认）。
+pub const SALVAGE_ALL_KEY: &str = "UI.SalvageAll";
+/// [`SALVAGE_ALL_KEY`] 文本中的品质占位符。
+pub const RARITY_PLACEHOLDER: &str = "{rarity}";
+/// 商人面板出售区按钮的文本键（场景中该按钮的本地化组件引用的键）。
+pub const SELL_ALL_KEY: &str = "UI.Dialogue.Sell";
+/// 仓库面板“全部存入”按钮的文本键（场景中该按钮的本地化组件引用的键）。
+pub const STORE_ALL_KEY: &str = "UI.StoreAll";
+/// 写入目录 `ui_texts` 的键。
+pub const UI_TEXT_KEYS: [&str; 3] = [SALVAGE_ALL_KEY, SELL_ALL_KEY, STORE_ALL_KEY];
 /// 回退语言列名。
 pub const ENGLISH: &str = deskrawl_core::ENGLISH;
 const MAX_SHEET_BYTES: usize = 64 * 1024 * 1024;
@@ -920,6 +931,14 @@ pub fn build_from_files(
         }
     }
 
+    let ui_texts = UI_TEXT_KEYS
+        .iter()
+        .filter_map(|key| {
+            let text = table.text(key)?;
+            (!text.is_empty()).then(|| ((*key).to_owned(), text))
+        })
+        .collect();
+
     Ok(CatalogBuild {
         catalog: ItemCatalog {
             languages: table.languages().to_vec(),
@@ -927,6 +946,7 @@ pub fn build_from_files(
             stat_names,
             enum_labels,
             steam_item_defs,
+            ui_texts,
             source: CatalogSource::default(),
         },
         stats,
