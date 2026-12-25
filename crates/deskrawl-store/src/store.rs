@@ -177,7 +177,27 @@ impl Store {
         }
         let bytes = document::serialize(kind, value)?;
         let _guard = lock_document(kind);
-        self.commit(kind, &bytes)
+        self.commit(kind, &bytes, true)
+    }
+
+    /// 原子保存 [`DocumentKind::Managed`]，不先备份旧文件。托管状态在每次状态转换时写入，
+    /// 逐次备份会无限增长；其余规则（格式、schema、版本过新拒绝写入）同 [`Store::save`]。
+    pub fn save_managed_as<T: Serialize + ?Sized>(
+        &self,
+        value: &T,
+    ) -> Result<SaveOutcome, StoreError> {
+        let kind = DocumentKind::Managed;
+        let value = DocumentValue::from_serialize(kind, value)?;
+        let current = self.current_schema(kind);
+        if value.schema() != Some(u64::from(current)) {
+            return Err(StoreError::InvalidDocument {
+                kind,
+                reason: format!("schema 必须为当前版本 {current}"),
+            });
+        }
+        let bytes = document::serialize(kind, &value)?;
+        let _guard = lock_document(kind);
+        self.commit(kind, &bytes, false)
     }
 
     /// 把可序列化的值按文档格式转换后保存，规则同 [`Store::save`]。
@@ -225,11 +245,16 @@ impl Store {
             });
         }
         let _guard = lock_document(kind);
-        self.commit(kind, &bytes)
+        self.commit(kind, &bytes, true)
     }
 
-    /// 在持有文档锁的前提下写入：相同则跳过，否则先备份再原子替换。
-    fn commit(&self, kind: DocumentKind, bytes: &[u8]) -> Result<SaveOutcome, StoreError> {
+    /// 在持有文档锁的前提下写入：相同则跳过，否则（`backup` 为真时先备份）原子替换。
+    fn commit(
+        &self,
+        kind: DocumentKind,
+        bytes: &[u8],
+        backup: bool,
+    ) -> Result<SaveOutcome, StoreError> {
         if self.is_refused(kind) {
             return Err(StoreError::WriteRefused { kind });
         }
@@ -239,7 +264,7 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(io_error(&target)(e)),
         };
-        let backup = match current {
+        let backup_id = match current {
             Some(current) if current == bytes => return Ok(SaveOutcome::Unchanged),
             Some(current) => {
                 // 即使调用方没有先 load，也不能让旧版本覆盖新版本写入的文件。
@@ -249,13 +274,17 @@ impl Store {
                     self.refuse(kind);
                     return Err(StoreError::WriteRefused { kind });
                 }
-                self.backup(kind, &current)?
+                if backup {
+                    self.backup(kind, &current)?
+                } else {
+                    None
+                }
             }
             None => None,
         };
         fs::create_dir_all(self.dir.config_dir()).map_err(io_error(&self.dir.config_dir()))?;
         write_atomic(&target, bytes)?;
-        Ok(SaveOutcome::Saved { backup })
+        Ok(SaveOutcome::Saved { backup: backup_id })
     }
 
     /// 备份当前文件字节；与最新备份相同则不新建。
@@ -321,7 +350,17 @@ impl Store {
         limit: usize,
         before: Option<&str>,
     ) -> Result<Vec<ReceiptFile>, StoreError> {
-        receipts::list(&self.dir.receipts_dir(), limit, before)
+        receipts::list(&self.dir.receipts_dir(), limit, before, false)
+    }
+
+    /// 列出托管摘要回执（`managed-<id>`），规则同 [`Store::list_receipts`]；`before` 也必须是
+    /// 托管摘要回执 ID。写入与读取沿用 [`Store::write_receipt`]、[`Store::read_receipt`]。
+    pub fn list_managed_receipts(
+        &self,
+        limit: usize,
+        before: Option<&str>,
+    ) -> Result<Vec<ReceiptFile>, StoreError> {
+        receipts::list(&self.dir.receipts_dir(), limit, before, true)
     }
 
     fn refused_flags(&self) -> MutexGuard<'_, [bool; 4]> {

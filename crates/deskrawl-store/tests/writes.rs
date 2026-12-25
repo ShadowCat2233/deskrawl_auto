@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use deskrawl_store::{
     DataDir, DataDirLocation, DataDirSource, MANIFEST_FILE, Store, StoreError, StoreOptions,
-    is_receipt_id,
+    is_managed_receipt_id, is_receipt_id,
 };
 use serde_json::json;
 use support::{ManualClock, TempDir, entry_names};
@@ -171,6 +171,61 @@ fn receipts_round_trip_and_list_newest_first() {
         store.read_receipt(&ids[0]),
         Err(StoreError::CorruptReceipt { .. })
     ));
+}
+
+#[test]
+fn managed_receipts_are_listed_separately() {
+    let temp = TempDir::new();
+    let clock = Arc::new(ManualClock::at("2026-12-25T08:00:00.000Z"));
+    let store = open(&temp, clock.clone());
+    let write_id = store.new_receipt_id().unwrap();
+    store
+        .write_receipt(&write_id, &json!({"mode": "apply"}))
+        .unwrap();
+    let mut managed = Vec::new();
+    for n in 0..2 {
+        clock.advance_millis(5);
+        let id = format!("managed-{}", store.new_receipt_id().unwrap());
+        assert!(is_managed_receipt_id(&id) && !is_receipt_id(&id));
+        store.write_receipt(&id, &json!({"round": n})).unwrap();
+        managed.push(id);
+    }
+    assert_eq!(
+        store.read_receipt(&managed[0]).unwrap(),
+        Some(json!({"round": 0}))
+    );
+    let writes: Vec<String> = store
+        .list_receipts(10, None)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(writes, std::slice::from_ref(&write_id));
+    let listed: Vec<String> = store
+        .list_managed_receipts(10, None)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(listed, [managed[1].clone(), managed[0].clone()]);
+    let page = store.list_managed_receipts(10, Some(&managed[1])).unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(matches!(
+        store.list_managed_receipts(10, Some(&write_id)),
+        Err(StoreError::InvalidReceiptId)
+    ));
+    for bad in [
+        "managed-",
+        "managed-x",
+        "managed-..\\x",
+        "Managed-20261225T080000000Z-00000000",
+    ] {
+        assert!(!is_managed_receipt_id(bad), "{bad}");
+        assert!(matches!(
+            store.write_receipt(bad, &json!({})),
+            Err(StoreError::InvalidReceiptId)
+        ));
+    }
 }
 
 #[test]

@@ -25,7 +25,7 @@
   backups/<文档名>/     每个文档的历史备份
   backups/game-saves/   写入前的游戏存档备份（M7，第 9 节）
   logs/                 操作日志 JSONL
-  logs/receipts/        写入回执（M7，第 10 节）
+  logs/receipts/        写入回执（M7，第 10 节）与托管摘要回执（M8）
   runtime/              可再生的运行时文件（快照缓存等），丢失无害
 ```
 
@@ -126,6 +126,7 @@ JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶�
 - 日志：脱敏（含嵌套对象）；按天文件名；查询过滤、排序、limit 边界、损坏行跳过；多线程并发追加不产生交错行。
 - 游戏存档备份（M7，临时目录中的合成文件）：清单字段与每个文件的 SHA-256 正确；成功后只剩改名后的目录；复制中途失败（源文件被独占打开）、来源为空、不存在、相对路径或没有文件时都报错且不留下任何目录。
 - 回执（M7）：ID 格式与按时间排序；写入、覆盖、读取；列表新到旧、`before` 分页、`limit` 边界；损坏文件在列表中带原因、单独读取报错；非法 ID 与非对象内容被拒绝。
+- 托管（M8）：摘要回执与写入回执分开列出，ID 校验；`save_managed_as` 不产生备份、schema 不符与版本过新时拒绝。
 
 ## 9. 游戏存档备份（M7）
 
@@ -148,3 +149,17 @@ JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶�
 - `read_receipt(id)`：不存在返回 `None`；损坏返回 `CorruptReceipt`，不改动文件。
 - `list_receipts(limit, before)`：`limit` 1–200；`before` 为回执 ID 上界（不含）；新到旧返回 `ReceiptFile { id, content }`，损坏文件的 `content` 为原因说明，不报错；其他文件忽略。
 - 回执内容由 `deskrawl-app` 决定（`write-spec.md` 1.6），本 crate 不解释。**不自动删除任何回执。**
+- **托管摘要回执（M8）**：
+  - 同一目录下的 `managed-<id>.json`，`<id>` 同上；`is_managed_receipt_id` 校验；
+  - `write_receipt`、`read_receipt` 同时接受两种 ID；
+  - `list_receipts` 只列写入回执；`list_managed_receipts(limit, before)` 只列托管摘要回执，`before` 也必须是托管摘要回执 ID。
+
+## 11. 托管文档（M8）
+
+`config/managed.json`（schema 1）由 `deskrawl-managed` 定义字段（`managed-spec.md`），本 crate 不解释内容。
+
+- 托管状态在每次状态转换时写入。逐次备份会无限增长，而第 4 节不允许自动删除备份，因此提供 `save_managed_as(value)`：
+  - 只用于 `Managed`；
+  - 按 3.2 原子写，但跳过第 3 步的备份；
+  - 其余规则不变：schema 必须为当前版本，版本过新的文件拒绝覆盖，内容相同返回 `Unchanged`。
+- 文档损坏或版本过新时，读取规则同 3.1；应用层以默认值运行，不覆盖文件。

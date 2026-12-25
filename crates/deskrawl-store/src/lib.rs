@@ -46,6 +46,8 @@ pub use document::{DocumentFormat, DocumentKind, DocumentValue};
 pub use error::StoreError;
 pub use game_saves::{GameSaveBackup, MANIFEST_FILE};
 pub use migration::{MigrationError, MigrationFn, MigrationTable};
-pub use receipts::{MAX_RECEIPT_LIMIT, ReceiptFile, is_receipt_id};
+pub use receipts::{
+    MANAGED_RECEIPT_PREFIX, MAX_RECEIPT_LIMIT, ReceiptFile, is_managed_receipt_id, is_receipt_id,
+};
 pub use store::{Loaded, LoadedDocument, SaveOutcome, Store, StoreOptions};
 pub use time::{Clock, SystemClock, UtcTime};

@@ -8,6 +8,8 @@ use crate::time::UtcTime;
 
 /// [`crate::Store::list_receipts`] 单次最多返回的条数。
 pub const MAX_RECEIPT_LIMIT: usize = 200;
+/// 托管模式每轮摘要回执的 ID 前缀（`docs/managed-spec.md` 第 2 节）。
+pub const MANAGED_RECEIPT_PREFIX: &str = "managed-";
 
 const EXTENSION: &str = ".json";
 
@@ -36,8 +38,19 @@ pub fn is_receipt_id(id: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
 }
 
+/// 校验托管摘要回执 ID：[`MANAGED_RECEIPT_PREFIX`] 加上 [`is_receipt_id`] 接受的 ID。
+pub fn is_managed_receipt_id(id: &str) -> bool {
+    id.strip_prefix(MANAGED_RECEIPT_PREFIX)
+        .is_some_and(is_receipt_id)
+}
+
+/// 可以读写的文件名：写入回执或托管摘要回执。
+fn is_any_receipt_id(id: &str) -> bool {
+    is_receipt_id(id) || is_managed_receipt_id(id)
+}
+
 pub(crate) fn write(dir: &Path, id: &str, value: &serde_json::Value) -> Result<(), StoreError> {
-    if !is_receipt_id(id) {
+    if !is_any_receipt_id(id) {
         return Err(StoreError::InvalidReceiptId);
     }
     if !value.is_object() {
@@ -56,7 +69,7 @@ pub(crate) fn write(dir: &Path, id: &str, value: &serde_json::Value) -> Result<(
 }
 
 pub(crate) fn read(dir: &Path, id: &str) -> Result<Option<serde_json::Value>, StoreError> {
-    if !is_receipt_id(id) {
+    if !is_any_receipt_id(id) {
         return Err(StoreError::InvalidReceiptId);
     }
     let path = dir.join(format!("{id}{EXTENSION}"));
@@ -81,19 +94,26 @@ fn parse(bytes: &[u8]) -> Result<serde_json::Value, String> {
     }
 }
 
-/// 列出回执 ID 小于 `before` 的最多 `limit` 份，新到旧。
+/// 列出 ID 小于 `before` 的最多 `limit` 份，新到旧。`managed` 为真时只列托管摘要回执，
+/// 否则只列写入回执。
 pub(crate) fn list(
     dir: &Path,
     limit: usize,
     before: Option<&str>,
+    managed: bool,
 ) -> Result<Vec<ReceiptFile>, StoreError> {
+    let accept = if managed {
+        is_managed_receipt_id
+    } else {
+        is_receipt_id
+    };
     if limit == 0 || limit > MAX_RECEIPT_LIMIT {
         return Err(StoreError::InvalidReceiptQuery {
             reason: format!("limit 必须在 1–{MAX_RECEIPT_LIMIT} 之间"),
         });
     }
     if let Some(before) = before
-        && !is_receipt_id(before)
+        && !accept(before)
     {
         return Err(StoreError::InvalidReceiptId);
     }
@@ -109,7 +129,7 @@ pub(crate) fn list(
         let Some(id) = name.to_str().and_then(|n| n.strip_suffix(EXTENSION)) else {
             continue;
         };
-        if is_receipt_id(id) && before.is_none_or(|b| id < b) {
+        if accept(id) && before.is_none_or(|b| id < b) {
             ids.push(id.to_owned());
         }
     }

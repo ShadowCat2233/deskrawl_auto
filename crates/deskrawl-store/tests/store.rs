@@ -347,6 +347,41 @@ fn too_new_document_is_not_overwritten_even_without_load() {
 }
 
 #[test]
+fn managed_state_saves_without_backups() {
+    let f = fixture();
+    for n in 0..3 {
+        f.clock.advance_millis(1_000);
+        let outcome = f
+            .store
+            .save_managed_as(&json!({"schema": 1, "round": n}))
+            .unwrap();
+        assert_eq!(outcome, SaveOutcome::Saved { backup: None });
+    }
+    assert!(f.backup_ids(DocumentKind::Managed).is_empty());
+    assert_eq!(
+        loaded(&f.store, DocumentKind::Managed).value,
+        DocumentValue::Json(json!({"schema": 1, "round": 2}))
+    );
+    assert_eq!(
+        f.store
+            .save_managed_as(&json!({"schema": 1, "round": 2}))
+            .unwrap(),
+        SaveOutcome::Unchanged
+    );
+    assert!(matches!(
+        f.store.save_managed_as(&json!({"schema": 2})),
+        Err(StoreError::InvalidDocument { .. })
+    ));
+    let newer = b"{\"schema\": 7}".to_vec();
+    fs::write(f.path(DocumentKind::Managed), &newer).unwrap();
+    assert!(matches!(
+        f.store.save_managed_as(&json!({"schema": 1})),
+        Err(StoreError::WriteRefused { .. })
+    ));
+    assert_eq!(fs::read(f.path(DocumentKind::Managed)).unwrap(), newer);
+}
+
+#[test]
 fn too_new_document_refuses_restore() {
     let f = fixture();
     f.save_json(DocumentKind::Rules, json!({"schema": 1, "v": 1}));
