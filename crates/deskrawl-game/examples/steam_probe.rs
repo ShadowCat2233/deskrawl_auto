@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use deskrawl_core::{ItemCatalog, SteamItemDefs};
+use deskrawl_core::{EnumKind, ItemCatalog, SteamItemDefs};
 use deskrawl_game::item_catalog::{CatalogInputs, build_item_catalog};
 use deskrawl_game::process::{find_game_process, read_bytes};
 use deskrawl_game::{
@@ -223,11 +223,13 @@ fn compare_memory(
             .and_then(|o| u64::try_from(o).ok())
             .ok_or(format!("缺少字段 {name} 的偏移"))
     };
-    let (id_at, retired_at, mist_at) = (
+    let (id_at, retired_at, mist_at, type_at) = (
         offset("SteamItemDefId")?,
         offset("SteamRetired")?,
         offset("BlackMistSteamItemDefId")?,
+        offset("Type")?,
     );
+    let mut by_type: BTreeMap<i32, (usize, usize)> = BTreeMap::new();
     let process = GameProcess::open(connection.pid())?;
     let save = connection.save_system()?;
     let assets = save.read_item_assets(&process, connection.runtime())?;
@@ -246,9 +248,12 @@ fn compare_memory(
             black_mist: u32::try_from(mist).ok().filter(|&v| v > 0),
             retired: flag,
         };
+        let kind = by_type.entry(i32_at(object + type_at)?).or_default();
+        kind.0 += 1;
         if memory.normal.is_none() && memory.black_mist.is_none() {
             continue;
         }
+        kind.1 += 1;
         by_asset.insert(asset.clone(), memory);
         with_id += 1;
         normal += usize::from(memory.normal.is_some());
@@ -270,6 +275,16 @@ fn compare_memory(
          与文件路线一致 {same}，不一致 {differ}，文件路线缺失 {file_missing}，只在文件路线 {file_only}",
         assets.len()
     );
+    let names: BTreeMap<i64, &str> = connection
+        .catalog()
+        .constants(EnumKind::ItemType)
+        .iter()
+        .map(|(n, v)| (*v, n.as_str()))
+        .collect();
+    for (kind, (total, with_id)) in &by_type {
+        let name = names.get(&i64::from(*kind)).copied().unwrap_or("?");
+        println!("  物品类型 {kind}（{name}）：定义 {total}，有编号 {with_id}");
+    }
     Ok(by_asset)
 }
 
