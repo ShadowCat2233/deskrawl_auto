@@ -58,6 +58,21 @@ pub enum AppError {
     /// 没有可安装的新版本（尚未检查、已是最新或最新版本不可安装）。
     #[error("没有可安装的更新：{0}")]
     NoUpdate(String),
+    /// 尚未登录 Steam，或会话已失效。
+    #[error("需要登录 Steam：{0}")]
+    SteamLoginRequired(String),
+    /// `expected_total` 与重新计算的预览不一致。
+    #[error("预览已过期：{0}")]
+    StalePreview(String),
+    /// Steam 请求失败（网络、非预期状态码、无法解析或被 Steam 拒绝）。
+    #[error("Steam 请求失败：{0}")]
+    SteamFailed(String),
+    /// Steam 返回 429 后的退避期内。
+    #[error("Steam 请求过于频繁，请 {0} 秒后再试")]
+    SteamRateLimited(u64),
+    /// Steam 功能的前置步骤未完成：尚未读取库存或挂单列表，或无法确定游戏的 AppID。
+    #[error("Steam 前置步骤未完成：{0}")]
+    SteamNotReady(String),
 }
 
 impl AppError {
@@ -73,8 +88,13 @@ impl AppError {
             | Self::Busy
             | Self::NotConnected
             | Self::StaleSnapshot(_)
-            | Self::NoUpdate(_) => StatusCode::CONFLICT,
+            | Self::NoUpdate(_)
+            | Self::SteamLoginRequired(_)
+            | Self::StalePreview(_)
+            | Self::SteamNotReady(_) => StatusCode::CONFLICT,
             Self::Disabled(_) => StatusCode::GONE,
+            Self::SteamFailed(_) => StatusCode::BAD_GATEWAY,
+            Self::SteamRateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Game(_) | Self::GameLost { .. } | Self::Internal(_) | Self::WriteFailed(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -97,6 +117,11 @@ impl AppError {
             Self::WriteFailed(_) => "write_failed",
             Self::FirstApplySingle(_) => "first_apply_single",
             Self::NoUpdate(_) => "no_update",
+            Self::SteamLoginRequired(_) => "steam_login_required",
+            Self::StalePreview(_) => "stale_preview",
+            Self::SteamFailed(_) => "steam_failed",
+            Self::SteamRateLimited(_) => "steam_rate_limited",
+            Self::SteamNotReady(_) => "steam_not_ready",
         }
     }
 
@@ -116,6 +141,11 @@ impl AppError {
             Self::WriteFailed(_) => "写操作失败。",
             Self::FirstApplySingle(_) => "第一次应用只允许一项，成功后才允许批量。",
             Self::NoUpdate(_) => "没有可安装的更新。",
+            Self::SteamLoginRequired(_) => "需要登录 Steam。",
+            Self::StalePreview(_) => "预览已过期，请重新预览后再确认。",
+            Self::SteamFailed(_) => "Steam 请求失败。",
+            Self::SteamRateLimited(_) => "Steam 请求过于频繁，请稍后再试。",
+            Self::SteamNotReady(_) => "请先读取 Steam 库存或挂单列表（并确认能找到游戏安装目录）。",
         }
     }
 
@@ -128,6 +158,16 @@ impl AppError {
             Self::Busy | Self::NotConnected | Self::OnlineCharacter => {}
             Self::GameLost { .. } | Self::FirstApplySingle(_) => {
                 extra.insert("detail".to_owned(), Value::String(self.to_string()));
+            }
+            Self::SteamRateLimited(secs) => {
+                extra.insert("detail".to_owned(), Value::String(self.to_string()));
+                extra.insert("retry_after".to_owned(), json!(secs));
+            }
+            Self::SteamLoginRequired(detail)
+            | Self::StalePreview(detail)
+            | Self::SteamFailed(detail)
+            | Self::SteamNotReady(detail) => {
+                extra.insert("detail".to_owned(), Value::String(detail.clone()));
             }
             Self::InvalidRequest(detail)
             | Self::NotFound(detail)
@@ -206,6 +246,19 @@ mod tests {
             (AppError::WriteFailed(String::new()), 500, "write_failed"),
             (AppError::FirstApplySingle(2), 400, "first_apply_single"),
             (AppError::NoUpdate(String::new()), 409, "no_update"),
+            (
+                AppError::SteamLoginRequired(String::new()),
+                409,
+                "steam_login_required",
+            ),
+            (AppError::StalePreview(String::new()), 409, "stale_preview"),
+            (AppError::SteamFailed(String::new()), 502, "steam_failed"),
+            (AppError::SteamRateLimited(60), 429, "steam_rate_limited"),
+            (
+                AppError::SteamNotReady(String::new()),
+                409,
+                "steam_not_ready",
+            ),
         ];
         for (error, status, code) in cases {
             assert_eq!(error.status().as_u16(), status);
@@ -233,5 +286,11 @@ mod tests {
             reason: "x".to_owned(),
         });
         assert_eq!(invalid.code(), "invalid_request");
+    }
+
+    #[test]
+    fn rate_limit_reports_retry_after() {
+        let extra = Value::Object(AppError::SteamRateLimited(42).extra());
+        assert_eq!(extra["retry_after"], 42);
     }
 }

@@ -19,6 +19,7 @@ deskrawl-core = { path = "../deskrawl-core" }
 deskrawl-game = { path = "../deskrawl-game" }
 deskrawl-http = { path = "../deskrawl-http" }
 deskrawl-managed = { path = "../deskrawl-managed" }
+deskrawl-steam = { path = "../deskrawl-steam" }
 deskrawl-store = { path = "../deskrawl-store" }
 deskrawl-updater = { path = "../deskrawl-updater" }
 getrandom.workspace = true
@@ -42,7 +43,11 @@ windows-sys = { workspace = true, features = [
 wry.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls.workspace = true
 
 # 工作区对 unsafe_code 使用 forbid，无法在源码中局部放开；可执行文件需要在 `sys` 模块调用
 # AttachConsole、CreateEventW/OpenEventW/SetEvent/WaitForSingleObject、MessageBoxW 与

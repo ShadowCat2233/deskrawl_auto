@@ -16,7 +16,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::HOTKEY_CAPTURE_TIMEOUT;
-use crate::app::{App, WriteMode, WriteRequest, WriteSource, parse_items, receipt_entry};
+use crate::app::{
+    App, WriteMode, WriteRequest, WriteSource, parse_items, parse_sale_items, receipt_entry,
+};
 use crate::error::AppError;
 use crate::hotkey::HotkeyCapture;
 use crate::query::parse_log_query;
@@ -69,6 +71,19 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/managed/pause", post(managed_pause))
         .route("/managed/stop", post(managed_stop))
         .route("/managed/reset", post(managed_reset))
+        .route("/steam/state", get(steam_state))
+        .route("/steam/login", post(steam_login))
+        .route("/steam/logout", post(steam_logout))
+        .route("/steam/inventory", get(steam_inventory))
+        .route("/market/quotes", post(market_quotes))
+        .route(
+            "/market/settings",
+            get(market_settings_get).post(market_settings_post),
+        )
+        .route("/auction/preview", post(auction_preview))
+        .route("/auction/start", post(auction_start))
+        .route("/auction/state", get(auction_state))
+        .route("/auction/cancel", post(auction_cancel))
         .with_state(app)
 }
 
@@ -662,6 +677,153 @@ async fn window_hotkey_capture(State(app): AppState, body: Bytes) -> ApiResult {
             "无窗口模式下不注册热键，也不能捕获组合键".to_owned(),
         )),
     }
+}
+
+// ---- Steam（`docs/steam-spec.md`） ----
+
+/// 只接受 `name=1` 形式的布尔参数，其他参数报错。
+fn flag_query(uri: &Uri, name: &str) -> Result<bool, AppError> {
+    let mut value = false;
+    for pair in uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        match pair.split_once('=').unwrap_or((pair, "")) {
+            (key, "1") if key == name => value = true,
+            (key, "0") if key == name => value = false,
+            (key, other) if key == name => {
+                return Err(AppError::InvalidRequest(format!(
+                    "{name} 应为 0 或 1，实际为 {other}"
+                )));
+            }
+            (key, _) => return Err(AppError::InvalidRequest(format!("未知参数 {key}"))),
+        }
+    }
+    Ok(value)
+}
+
+fn require_confirm(map: &Map<String, Value>, what: &str) -> Result<(), AppError> {
+    if map.get("confirm") == Some(&Value::Bool(true)) {
+        Ok(())
+    } else {
+        Err(AppError::InvalidRequest(format!(
+            "{what}需要 confirm: true"
+        )))
+    }
+}
+
+fn string_list(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, AppError> {
+    let invalid = || AppError::InvalidRequest(format!("{key} 应为字符串数组"));
+    required(map, key)?
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid))
+        .collect()
+}
+
+async fn steam_state(State(app): AppState, uri: Uri) -> ApiResult {
+    if flag_query(&uri, "check")? {
+        ok(&app.steam_check().await?)
+    } else {
+        ok(&app.steam_state_json())
+    }
+}
+
+async fn steam_login(State(app): AppState, body: Bytes) -> ApiResult {
+    object(&body)?;
+    ok(&app.start_steam_login()?)
+}
+
+async fn steam_logout(State(app): AppState, body: Bytes) -> ApiResult {
+    object(&body)?;
+    ok(&app.steam_logout()?)
+}
+
+async fn steam_inventory(State(app): AppState, uri: Uri) -> ApiResult {
+    let refresh = flag_query(&uri, "refresh")?;
+    ok(&app.steam_inventory(refresh).await?)
+}
+
+async fn market_quotes(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let names = string_list(&map, "market_hash_names")?;
+    ok(&app.market_quotes(names).await?)
+}
+
+async fn market_settings_get(State(app): AppState) -> ApiResult {
+    ok(&app.market_settings_json())
+}
+
+async fn market_settings_post(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    for key in map.keys() {
+        if !["currency", "steam_fee", "publisher_fee"].contains(&key.as_str()) {
+            return Err(AppError::InvalidRequest(format!("未知字段 {key}")));
+        }
+    }
+    let currency = optional_u32(&map, "currency")?;
+    let fee = |key: &str| -> Result<Option<f64>, AppError> {
+        match map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .map(Some)
+                .ok_or_else(|| AppError::InvalidRequest(format!("{key} 应为数字"))),
+        }
+    };
+    let (steam_fee, publisher_fee) = (fee("steam_fee")?, fee("publisher_fee")?);
+    let (settings, revision) = app.update_settings(None, true, |settings| {
+        if let Some(currency) = currency {
+            settings.market.currency = currency;
+        }
+        if let Some(rate) = steam_fee {
+            settings.market.steam_fee = rate;
+        }
+        if let Some(rate) = publisher_fee {
+            settings.market.publisher_fee = rate;
+        }
+        Ok(())
+    })?;
+    app.log(
+        "settings",
+        "market_saved",
+        format!(
+            "保存市场设置：货币 {}，Steam 手续费 {}，游戏手续费 {}",
+            settings.market.currency, settings.market.steam_fee, settings.market.publisher_fee
+        ),
+        json!({ "market": settings.market, "revision": revision }),
+    );
+    ok(&json!(settings.market))
+}
+
+async fn auction_preview(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let items = parse_sale_items(&map)?;
+    ok(&app.auction_preview(&items)?)
+}
+
+async fn auction_start(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    require_confirm(&map, "上架出售")?;
+    let items = parse_sale_items(&map)?;
+    let expected_total = required(&map, "expected_total")?
+        .as_u64()
+        .ok_or_else(|| AppError::InvalidRequest("expected_total 应为非负整数".to_owned()))?;
+    write_accepted(&app.start_auction(&items, expected_total).await?)
+}
+
+async fn auction_state(State(app): AppState) -> ApiResult {
+    ok(&app.auction_state().await?)
+}
+
+async fn auction_cancel(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    require_confirm(&map, "撤销挂单")?;
+    let ids = string_list(&map, "listing_ids")?;
+    write_accepted(&app.start_cancel(ids).await?)
 }
 
 // ---- 更新 ----

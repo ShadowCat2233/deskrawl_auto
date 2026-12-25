@@ -68,6 +68,13 @@ pub trait GameBackend: Send + Sync {
     fn mark_save_dirty(&self) -> Result<bool, AppError>;
     /// 游戏存档目录（用于备份）。
     fn save_directories(&self) -> Result<Vec<PathBuf>, AppError>;
+
+    /// 游戏的 Steam AppID（M9b，取自安装目录的 Steam 清单）；无法确定时为 `None`。
+    fn steam_app_id(&self) -> Option<u32> {
+        self.game_dir()
+            .as_deref()
+            .and_then(deskrawl_game::steam_app_id)
+    }
 }
 
 /// 基于 `deskrawl-game` 连接的实现：常驻句柄只读，锁定写入经 game 的窄接口临时打开写句柄。
@@ -228,6 +235,14 @@ pub trait Desktop: Send + Sync {
     fn capture_hotkey(&self, _timeout: Duration) -> HotkeyCapture {
         HotkeyCapture::NoWindow
     }
+    /// 打开独立的 Steam 登录窗口（`docs/steam-spec.md` 第 2 节）。窗口读到会话 Cookie 后调用
+    /// [`crate::App::complete_steam_login`]，关闭时调用 [`crate::App::steam_login_closed`]。
+    /// 无窗口模式返回原因。
+    fn open_steam_login(&self) -> Result<(), String> {
+        Err("无窗口模式下不能打开 Steam 登录窗口".to_owned())
+    }
+    /// 关闭 Steam 登录窗口（退出登录时）；没有打开时什么也不做。
+    fn close_steam_login(&self) {}
 }
 
 /// 用资源管理器打开目录（不等待其退出；资源管理器的退出码不表示成败）。

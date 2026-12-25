@@ -1,6 +1,7 @@
 //! 应用状态（`docs/app-spec.md` 第 2 节）：文档、游戏连接、耗时操作、适配、监控与事件。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use deskrawl_adapt::{
 };
 use deskrawl_core::{EnumCatalog, ItemCatalog, Preview, RuleSet, Snapshot, label_preview, preview};
 use deskrawl_http::ShutdownHandle;
+use deskrawl_steam::{SteamClient, SteamConfig};
 use deskrawl_store::{
     ActionLog, DocumentKind, DocumentValue, Loaded, LogLevel, LogRecord, Store, StoreError,
 };
@@ -25,9 +27,13 @@ use crate::revision::{DocStatus, check_revision, current_revision};
 use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
 mod managed;
+mod steam;
 mod update;
 mod writes;
 
+pub use steam::{
+    CookieSource, INVENTORY_TTL, LoginPoll, MAX_STEAM_ITEMS, QUOTE_TTL, SaleItem, parse_sale_items,
+};
 pub use update::{AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, UpdateStatus};
 pub use writes::{
     BatchOutcome, BatchReceipt, ItemOutcome, MAX_BATCH, Persistence, RECEIPT_SCHEMA, WriteMode,
@@ -40,7 +46,7 @@ const MONITOR_IDLE: Duration = Duration::from_secs(3600);
 /// 推送给 `GET /api/v1/events` 订阅者的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
-    /// 事件名：`state`、`operation`、`snapshot`、`receipt`、`update` 或 `managed`。
+    /// 事件名：`state`、`operation`、`snapshot`、`receipt`、`update`、`managed` 或 `steam`。
     pub name: &'static str,
     /// JSON 文本。
     pub data: String,
@@ -63,7 +69,8 @@ pub enum OperationStatus {
 pub struct OperationRecord {
     /// 操作 ID（UUID v4）。
     pub id: String,
-    /// 种类：`connect`、`refresh`、`adapt_load`、`adapt_verify`、`write` 或 `update_install`。
+    /// 种类：`connect`、`refresh`、`adapt_load`、`adapt_verify`、`write`、`update_install`、
+    /// `steam_sell` 或 `steam_cancel`。
     pub kind: &'static str,
     /// 状态。
     pub status: OperationStatus,
@@ -195,6 +202,8 @@ pub struct AppParts {
     pub updater: Updater,
     /// 当前可执行文件；安装更新时替换其所在目录中的文件。`None` 时不能安装更新。
     pub executable: Option<PathBuf>,
+    /// Steam 社区客户端参数（`docs/steam-spec.md`）。
+    pub steam: SteamConfig,
 }
 
 /// 应用状态，由 `Arc` 共享；内部状态只在短时间内加锁，从不跨越 `.await` 持有。
@@ -221,6 +230,12 @@ pub struct App {
     managed_wake: Notify,
     /// 托管当前轮次共用的存档备份。
     managed_backup: Mutex<Option<(String, writes::BackupInfo)>>,
+    /// Steam 社区客户端；每次请求前经 `network_off` 与 `offline_cli` 判断是否离线。
+    steam_client: SteamClient,
+    /// Steam 功能状态（与内部状态锁不嵌套持有）。
+    steam: Mutex<steam::SteamState>,
+    /// settings 中 `network.enabled` 为假（供 Steam 客户端在请求前查询）。
+    network_off: Arc<AtomicBool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -335,6 +350,15 @@ impl App {
         let managed_summary = managed::summary(managed.machine());
         let log = ActionLog::new(parts.store.data_dir());
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let network_off = Arc::new(AtomicBool::new(!settings.network.enabled));
+        let probe = {
+            let network_off = Arc::clone(&network_off);
+            let offline_cli = parts.offline;
+            Arc::new(move || offline_cli || network_off.load(Ordering::SeqCst))
+        };
+        let steam_client = SteamClient::new(parts.steam, probe)
+            .map_err(|e| AppError::Internal(format!("无法创建 Steam 客户端：{e}")))?;
+        let steam = steam::load_state(&parts.store);
         Ok(Arc::new(Self {
             store: parts.store,
             log,
@@ -372,6 +396,9 @@ impl App {
             managed_summary: Mutex::new(managed_summary),
             managed_wake: Notify::new(),
             managed_backup: Mutex::new(None),
+            steam_client,
+            steam: Mutex::new(steam),
+            network_off,
         }))
     }
 
@@ -1053,6 +1080,8 @@ impl App {
                 inner.settings_status = DocStatus::Ok;
             }
         }
+        self.network_off
+            .store(!next.network.enabled, Ordering::SeqCst);
         self.monitor_wake.notify_one();
         self.update_wake.notify_one();
         self.desktop.settings_changed(&next);

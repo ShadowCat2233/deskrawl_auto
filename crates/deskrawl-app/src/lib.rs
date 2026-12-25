@@ -5,6 +5,8 @@
 //! 游戏访问经 [`GameBackend`] 抽象，桌面集成经 [`Desktop`] 抽象，便于用测试替身驱动接口。
 //! 写操作（M7，`docs/write-spec.md`）只有锁定与解锁：本 crate 负责模式、批次、前置检查、游戏存档
 //! 备份、回执与持久化观察，内存写入本身经 [`GameBackend`] 的窄接口由 `deskrawl-game` 完成。
+//! Steam 会话功能（M9c，`docs/steam-spec.md`）的接口与回执在本 crate，请求由 `deskrawl-steam`
+//! 发出，登录窗口经 [`Desktop`] 由可执行文件提供。
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -29,6 +31,7 @@
 //!         network: deskrawl_updater::Network::github()?,
 //!     }),
 //!     executable: std::env::current_exe().ok(),
+//!     steam: deskrawl_steam::SteamConfig::official("0.1.0")?,
 //! })?;
 //! let _server = bound.with_api(routes::router(app));
 //! # Ok(())
@@ -47,17 +50,18 @@ pub mod settings;
 mod sse;
 
 pub use app::{
-    AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, App, AppParts, BatchOutcome, BatchReceipt, Event,
-    ItemOutcome, MAX_BATCH, OperationRecord, OperationStatus, Persistence, RECEIPT_SCHEMA,
-    ShellStatus, StepView, UpdateStatus, WriteMode, WriteRequest, WriteSource, WriteTarget,
-    new_operation_id,
+    AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, App, AppParts, BatchOutcome, BatchReceipt, CookieSource,
+    Event, INVENTORY_TTL, ItemOutcome, LoginPoll, MAX_BATCH, MAX_STEAM_ITEMS, OperationRecord,
+    OperationStatus, Persistence, QUOTE_TTL, RECEIPT_SCHEMA, SaleItem, ShellStatus, StepView,
+    UpdateStatus, WriteMode, WriteRequest, WriteSource, WriteTarget, new_operation_id,
+    parse_sale_items,
 };
 pub use backend::{
     ConnectInfo, Desktop, GameBackend, GameReader, open_in_explorer, runtime_types_of,
 };
 pub use error::AppError;
 pub use revision::DocStatus;
-pub use settings::{HotkeySettings, Settings, UpdateSettings, WindowSettings};
+pub use settings::{HotkeySettings, MarketSettings, Settings, UpdateSettings, WindowSettings};
 
 /// 组合键捕获的最长等待时间（`POST /api/v1/window/hotkey-capture`）。
 pub const HOTKEY_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

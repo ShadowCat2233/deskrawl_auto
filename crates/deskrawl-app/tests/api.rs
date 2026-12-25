@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 41] = [
+const ENDPOINTS: [(&str, &str); 52] = [
     ("GET", "/api/v1/state"),
     ("GET", "/api/v1/events"),
     ("POST", "/api/v1/game/connect"),
@@ -52,6 +52,17 @@ const ENDPOINTS: [(&str, &str); 41] = [
     ("POST", "/api/v1/managed/pause"),
     ("POST", "/api/v1/managed/stop"),
     ("POST", "/api/v1/managed/reset"),
+    ("GET", "/api/v1/steam/state"),
+    ("POST", "/api/v1/steam/login"),
+    ("POST", "/api/v1/steam/logout"),
+    ("GET", "/api/v1/steam/inventory"),
+    ("POST", "/api/v1/market/quotes"),
+    ("GET", "/api/v1/market/settings"),
+    ("POST", "/api/v1/market/settings"),
+    ("POST", "/api/v1/auction/preview"),
+    ("POST", "/api/v1/auction/start"),
+    ("GET", "/api/v1/auction/state"),
+    ("POST", "/api/v1/auction/cancel"),
 ];
 
 fn rule(id: &str) -> Value {

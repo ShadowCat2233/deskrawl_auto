@@ -19,6 +19,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use deskrawl_app::{App, AppParts, Desktop, GameReader, ITEM_CATALOG_CACHE, UPDATE_DIR, routes};
 use deskrawl_http::{BoundServer, HttpError, Server, ServerConfig};
+use deskrawl_steam::SteamConfig;
 use deskrawl_store::{DataDir, Store, StoreError};
 use deskrawl_updater::semver::Version;
 use deskrawl_updater::{Network, Updater, UpdaterConfig};
@@ -137,6 +138,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         offline: cli.offline,
         updater,
         executable: executable.clone(),
+        steam: SteamConfig::official(env!("CARGO_PKG_VERSION"))?,
     })?;
     let server = server.with_api(routes::router(Arc::clone(&app)));
     let runtime = tokio::runtime::Builder::new_multi_thread()

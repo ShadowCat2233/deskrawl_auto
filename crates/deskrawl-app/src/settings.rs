@@ -3,6 +3,7 @@
 use std::ops::RangeInclusive;
 
 use deskrawl_adapt::PackageSource;
+use deskrawl_core::market::FeeRates;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,12 +31,17 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_LANGUAGE_CHARS: usize = 64;
 
 /// 可以单独重置的区块。
-pub const SECTIONS: [&str; 9] = [
-    "language", "monitor", "network", "adapt", "window", "writes", "update", "hotkeys", "all",
+pub const SECTIONS: [&str; 10] = [
+    "language", "monitor", "network", "adapt", "window", "writes", "update", "hotkeys", "market",
+    "all",
 ];
+/// Steam 货币代码的允许范围。
+pub const MARKET_CURRENCY: RangeInclusive<u32> = 1..=255;
+/// 默认货币：23（人民币）。
+pub const DEFAULT_MARKET_CURRENCY: u32 = 23;
 
 /// settings 文档。缺失字段取默认值，未知字段拒绝。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// 文档 schema。
@@ -56,6 +62,49 @@ pub struct Settings {
     pub update: UpdateSettings,
     /// 全局热键（`docs/m9-spec.md` 第 2 节）。
     pub hotkeys: HotkeySettings,
+    /// Steam 社区市场（`docs/steam-spec.md` 第 4–5 节）。
+    pub market: MarketSettings,
+}
+
+/// Steam 社区市场设置。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MarketSettings {
+    /// 行情查询使用的 Steam 货币代码，默认 23（人民币）。
+    pub currency: u32,
+    /// Steam 手续费率，默认 0.05。
+    pub steam_fee: f64,
+    /// 游戏（发行商）手续费率，默认 0.10。
+    pub publisher_fee: f64,
+}
+
+impl Default for MarketSettings {
+    fn default() -> Self {
+        Self {
+            currency: DEFAULT_MARKET_CURRENCY,
+            steam_fee: 0.05,
+            publisher_fee: 0.10,
+        }
+    }
+}
+
+impl MarketSettings {
+    /// 费率（百万分之一精度）；超出 0–0.5 或不是有限数时报错。
+    pub fn rates(&self) -> Result<FeeRates, String> {
+        FeeRates::from_fractions(self.steam_fee, self.publisher_fee)
+    }
+
+    /// 校验货币与费率。
+    pub fn validate(&self) -> Result<(), String> {
+        if !MARKET_CURRENCY.contains(&self.currency) {
+            return Err(format!(
+                "market.currency 必须在 {}–{} 之间",
+                MARKET_CURRENCY.start(),
+                MARKET_CURRENCY.end()
+            ));
+        }
+        self.rates().map(drop).map_err(|e| format!("market：{e}"))
+    }
 }
 
 /// 更新检查设置。
@@ -140,6 +189,7 @@ impl Default for Settings {
             writes: WritesSettings::default(),
             update: UpdateSettings::default(),
             hotkeys: HotkeySettings::default(),
+            market: MarketSettings::default(),
         }
     }
 }
@@ -238,7 +288,7 @@ impl Settings {
         if let Some(text) = &self.hotkeys.toggle_window {
             Hotkey::parse(text).map_err(|e| format!("hotkeys.toggle_window：{e}"))?;
         }
-        Ok(())
+        self.market.validate()
     }
 
     /// 把一个区块恢复为默认值；`all` 恢复整份文档。
@@ -253,6 +303,7 @@ impl Settings {
             "writes" => self.writes = defaults.writes,
             "update" => self.update = defaults.update,
             "hotkeys" => self.hotkeys = defaults.hotkeys,
+            "market" => self.market = defaults.market,
             "all" => *self = defaults,
             other => {
                 return Err(format!("未知区块 {other:?}，可选：{}", SECTIONS.join("、")));
@@ -294,9 +345,33 @@ mod tests {
                 "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": false},
                 "writes": {"allow_online": false},
                 "update": {"repository": "", "auto_check": false},
-                "hotkeys": {"toggle_window": null}
+                "hotkeys": {"toggle_window": null},
+                "market": {"currency": 23, "steam_fee": 0.05, "publisher_fee": 0.1}
             })
         );
+    }
+
+    #[test]
+    fn market_settings_are_validated() {
+        let parsed = Settings::from_value(&json!({
+            "market": {"currency": 1, "steam_fee": 0.0, "publisher_fee": 0.15}
+        }))
+        .unwrap();
+        assert_eq!(parsed.market.currency, 1);
+        assert_eq!(parsed.market.rates().unwrap().publisher_ppm(), 150_000);
+        for bad in [
+            json!({"market": {"currency": 0}}),
+            json!({"market": {"currency": 256}}),
+            json!({"market": {"steam_fee": -0.01}}),
+            json!({"market": {"publisher_fee": 0.6}}),
+            json!({"market": {"steam_fee": "0.05"}}),
+            json!({"market": {"fee": 1}}),
+        ] {
+            assert!(Settings::from_value(&bad).is_err(), "{bad}");
+        }
+        let mut settings = parsed;
+        settings.reset_section("market").unwrap();
+        assert_eq!(settings.market, MarketSettings::default());
     }
 
     #[test]

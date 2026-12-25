@@ -25,6 +25,7 @@ use deskrawl_game::{
     ByteOutcome, ByteWrite, GameStatus, LockField, LockSlot, SaveState, uid_digest,
 };
 use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
+use deskrawl_steam::{SteamConfig, TlsRoots as SteamRoots};
 use deskrawl_store::{DataDir, Store};
 use deskrawl_updater::semver::Version;
 use deskrawl_updater::{Network, ReleaseKey, TlsRoots, Updater, UpdaterConfig, Url};
@@ -421,6 +422,10 @@ impl GameBackend for FakeBackend {
         Some(fixture_game_dir())
     }
 
+    fn steam_app_id(&self) -> Option<u32> {
+        Some(STEAM_APP_ID)
+    }
+
     fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
     }
@@ -550,6 +555,8 @@ pub struct FakeDesktop {
     pub capture: Mutex<Option<HotkeyCapture>>,
     /// 每次 settings 变化时记录老板键。
     pub hotkeys: Mutex<Vec<Option<String>>>,
+    pub steam_login_opened: AtomicU32,
+    pub steam_login_closed: AtomicU32,
 }
 
 impl Desktop for FakeDesktop {
@@ -580,6 +587,15 @@ impl Desktop for FakeDesktop {
             .take()
             .unwrap_or(HotkeyCapture::TimedOut)
     }
+
+    fn open_steam_login(&self) -> Result<(), String> {
+        self.steam_login_opened.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn close_steam_login(&self) {
+        self.steam_login_closed.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 // ---- 服务 ----
@@ -596,6 +612,25 @@ pub fn unreachable_updater(update_dir: &Path) -> Updater {
             resolve: Vec::new(),
         },
     })
+}
+
+/// 测试替身报告的 Steam AppID。
+pub const STEAM_APP_ID: u32 = 480;
+
+/// 把 Steam 主机解析到本机不可连接端口的客户端参数：测试中即使发出请求也不会离开本机。
+pub fn unreachable_steam() -> SteamConfig {
+    SteamConfig {
+        base: Url::parse("https://steamcommunity.com:1/").unwrap(),
+        user_agent: "deskrawl_auto/0.0.0-test".to_owned(),
+        roots: SteamRoots::Only(Vec::new()),
+        resolve: vec![(
+            "steamcommunity.com".to_owned(),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        )],
+        min_interval: Duration::from_millis(1),
+        backoff: Duration::from_secs(60),
+        language: "schinese".to_owned(),
+    }
 }
 
 pub struct Harness {
@@ -615,6 +650,10 @@ impl Harness {
     }
 
     pub fn start_with(dir: TempDir, offline: bool) -> Self {
+        Self::start_full(dir, offline, unreachable_steam())
+    }
+
+    pub fn start_full(dir: TempDir, offline: bool, steam: SteamConfig) -> Self {
         let data = DataDir::resolve_from(Some(&dir.path().join("data")), None).unwrap();
         let store = Store::open(data).unwrap();
         let bound = Server::bind(ServerConfig {
@@ -636,6 +675,7 @@ impl Harness {
             offline,
             updater: unreachable_updater(&dir.path().join("data").join("runtime").join("update")),
             executable: Some(dir.path().join("install").join("deskrawl_auto.exe")),
+            steam,
         })
         .unwrap();
         let port = bound.local_port();
