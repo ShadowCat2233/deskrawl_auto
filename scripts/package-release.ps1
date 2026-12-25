@@ -32,6 +32,17 @@ $MitCopyrightOverrides = @{
 }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# 原生命令（cargo metadata 等）以 UTF-8 输出；Windows PowerShell 5 默认按控制台代码页解码，
+# 富依赖图中的中文描述会被错误解码，导致 ConvertFrom-Json 失败。脚本期间统一按 UTF-8 解码，
+# 结束时恢复；没有控制台句柄时设置会失败，忽略即可（此时输出也不会被截获）。
+$previousOutputEncoding = $null
+try {
+    $previousOutputEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = $Utf8
+} catch {
+    $previousOutputEncoding = $null
+}
+
 $MitText = @'
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -426,5 +437,8 @@ try {
     Write-Host '  deskrawl-adapt release-sign --key <私钥> --in dist/SHA256SUMS --out dist/SHA256SUMS.sig'
     Write-Host '  deskrawl-adapt release-verify --public-key <发布公钥> --in dist/SHA256SUMS --sig dist/SHA256SUMS.sig'
 } finally {
+    if ($null -ne $previousOutputEncoding) {
+        try { [Console]::OutputEncoding = $previousOutputEncoding } catch { }
+    }
     Pop-Location
 }
