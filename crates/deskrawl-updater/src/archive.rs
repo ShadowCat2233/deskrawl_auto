@@ -13,10 +13,12 @@ use zip::{CompressionMethod, ZipArchive};
 
 use crate::error::{UpdateError, io_error};
 
-/// 发布包中允许出现的文件（`app-spec.md` 第 6 节）。
-pub const BUNDLE_FILES: [&str; 8] = [
+/// 发布包中允许出现的文件（`app-spec.md` 第 6 节、`executor-spec.md` 第 8 节）。
+pub const BUNDLE_FILES: [&str; 10] = [
     "deskrawl_auto.exe",
     "deskrawl-adapt.exe",
+    "deskrawl_executor.dll",
+    "deskrawl_executor.dll.sha256",
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "README.md",
@@ -213,6 +215,14 @@ mod tests {
         assert!(matches!(
             classify(&format!("{b}/deskrawl_auto.exe"), b),
             Ok(Entry::File("deskrawl_auto.exe"))
+        ));
+        assert!(matches!(
+            classify(&format!("{b}/deskrawl_executor.dll"), b),
+            Ok(Entry::File("deskrawl_executor.dll"))
+        ));
+        assert!(matches!(
+            classify(&format!("{b}/deskrawl_executor.dll.sha256"), b),
+            Ok(Entry::File("deskrawl_executor.dll.sha256"))
         ));
         for bad in [
             format!("{b}/../deskrawl_auto.exe"),

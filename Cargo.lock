@@ -608,6 +608,7 @@ dependencies = [
  "clap",
  "deskrawl-adapt",
  "deskrawl-core",
+ "deskrawl-exec-proto",
  "deskrawl-game",
  "deskrawl-http",
  "deskrawl-managed",

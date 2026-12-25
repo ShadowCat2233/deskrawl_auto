@@ -11,6 +11,7 @@ use deskrawl_adapt::{
     VerifyOptions, check_runtime, verify,
 };
 use deskrawl_core::{EnumCatalog, ItemCatalog, Preview, RuleSet, Snapshot, label_preview, preview};
+use deskrawl_exec_proto::ActionsFile;
 use deskrawl_http::ShutdownHandle;
 use deskrawl_steam::{SteamClient, SteamConfig};
 use deskrawl_store::{
@@ -23,6 +24,7 @@ use tokio::sync::{Notify, broadcast};
 
 use crate::backend::{Desktop, GameBackend};
 use crate::error::AppError;
+use crate::executor::{Executor, Win32Executor};
 use crate::revision::{DocStatus, check_revision, current_revision};
 use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
@@ -125,6 +127,8 @@ struct ActivePackage {
     source: String,
     runtime_verified: bool,
     layouts: LayoutsData,
+    /// 适配包自带的 `actions.json`（缺失时外部包模式严格拒绝启用执行器，不回退本机发现）。
+    actions: Option<ActionsFile>,
 }
 
 impl ActivePackage {
@@ -135,6 +139,7 @@ impl ActivePackage {
             "signer": self.signer,
             "source": self.source,
             "runtime_verified": self.runtime_verified,
+            "has_actions": self.actions.is_some(),
         })
     }
 }
@@ -204,6 +209,8 @@ pub struct AppParts {
     pub executable: Option<PathBuf>,
     /// Steam 社区客户端参数（`docs/steam-spec.md`）。
     pub steam: SteamConfig,
+    /// 进程内执行器宿主端；`None` 时使用默认的 [`Win32Executor`]。
+    pub executor: Option<Arc<dyn Executor>>,
 }
 
 /// 应用状态，由 `Arc` 共享；内部状态只在短时间内加锁，从不跨越 `.await` 持有。
@@ -223,6 +230,14 @@ pub struct App {
     update_wake: Notify,
     /// 本数据目录中是否已有成功的 `apply`（首次扫描回执后缓存）。
     applied: Mutex<Option<bool>>,
+    /// 本数据目录中是否已有成功的执行器 `apply`（与 M7 `applied` 隔离，首次只允许存入，D-023）。
+    bulk_applied: Mutex<Option<bool>>,
+    /// 进程内执行器宿主端。
+    executor: Arc<dyn Executor>,
+    /// 本会话用户是否已确认“没有在拖拽物品”（D-023）。
+    drag_confirmed: AtomicBool,
+    /// 串行化托管驱动 tick，避免在 `perform` 期间长时间持有 `self.managed` 锁。
+    managed_tick_lock: Mutex<()>,
     /// 托管状态机（加锁顺序在内部状态之前，见 `managed` 模块）。
     managed: Mutex<managed::ManagedSlot>,
     /// 托管摘要，供 `state_json` 读取。
@@ -392,6 +407,12 @@ impl App {
             monitor_wake: Notify::new(),
             update_wake: Notify::new(),
             applied: Mutex::new(None),
+            bulk_applied: Mutex::new(None),
+            executor: parts
+                .executor
+                .unwrap_or_else(|| Arc::new(Win32Executor::new())),
+            drag_confirmed: AtomicBool::new(false),
+            managed_tick_lock: Mutex::new(()),
             managed: Mutex::new(managed),
             managed_summary: Mutex::new(managed_summary),
             managed_wake: Notify::new(),
@@ -757,6 +778,7 @@ impl App {
     /// 断开连接。有操作进行中时返回 `busy`。
     pub fn disconnect(&self) -> Result<(), AppError> {
         self.require_idle()?;
+        self.drag_confirmed.store(false, Ordering::SeqCst);
         self.backend.disconnect();
         {
             let mut inner = self.inner();
@@ -841,6 +863,7 @@ impl App {
         if inner.session != session {
             return;
         }
+        self.drag_confirmed.store(false, Ordering::SeqCst);
         inner.session += 1;
         inner.game = GameState::Failed {
             message: error.to_string(),
@@ -1282,6 +1305,7 @@ impl App {
             source: text,
             runtime_verified: false,
             layouts: package.data.layouts,
+            actions: package.data.actions,
         };
         if self.connected_session().is_some() {
             let backend = Arc::clone(&self.backend);

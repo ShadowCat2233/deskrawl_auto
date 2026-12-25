@@ -300,6 +300,10 @@ pub struct FakeBackend {
     pub state_error: Mutex<Option<String>>,
     /// 模拟用户在游戏中处理掉的背包格子（批量操作后不再出现在快照中）。
     pub removed: Mutex<Vec<u64>>,
+    /// 覆盖 `game_dir()` 返回的游戏目录（用于执行器测试）。
+    pub game_dir_override: Mutex<Option<PathBuf>>,
+    /// 本机模式发现的 `actions.json`。
+    pub local_actions: Mutex<Option<Result<deskrawl_exec_proto::ActionsFile, String>>>,
 }
 
 impl FakeBackend {
@@ -419,7 +423,19 @@ impl GameBackend for FakeBackend {
     }
 
     fn game_dir(&self) -> Option<PathBuf> {
-        Some(fixture_game_dir())
+        self.game_dir_override
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| Some(fixture_game_dir()))
+    }
+
+    fn local_actions(&self) -> Result<deskrawl_exec_proto::ActionsFile, String> {
+        self.local_actions
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Err("测试替身未配置 local_actions".to_owned()))
     }
 
     fn steam_app_id(&self) -> Option<u32> {
@@ -654,6 +670,15 @@ impl Harness {
     }
 
     pub fn start_full(dir: TempDir, offline: bool, steam: SteamConfig) -> Self {
+        Self::start_with_executor(dir, offline, steam, None)
+    }
+
+    pub fn start_with_executor(
+        dir: TempDir,
+        offline: bool,
+        steam: SteamConfig,
+        executor: Option<Arc<dyn deskrawl_app::Executor>>,
+    ) -> Self {
         let data = DataDir::resolve_from(Some(&dir.path().join("data")), None).unwrap();
         let store = Store::open(data).unwrap();
         let bound = Server::bind(ServerConfig {
@@ -676,6 +701,7 @@ impl Harness {
             updater: unreachable_updater(&dir.path().join("data").join("runtime").join("update")),
             executable: Some(dir.path().join("install").join("deskrawl_auto.exe")),
             steam,
+            executor,
         })
         .unwrap();
         let port = bound.local_port();

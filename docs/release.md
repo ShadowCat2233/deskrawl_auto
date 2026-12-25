@@ -19,9 +19,9 @@
    ```
 
    脚本依次：
-   1. 运行全部质量门槛：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo build --release --workspace --locked`、`cargo deny check licenses bans sources`、`node --test "crates/deskrawl-http/web-tests/*.test.mjs"`；
-   2. `cargo build --release --locked` 构建 `deskrawl_auto.exe` 与 `deskrawl-adapt.exe`。构建目录是 `cargo metadata` 给出的 `target_directory` 下的 `package-release`，每次先删除再从头构建：cargo 按修改时间判断产物是否过期，构建目录与其他检出（例如 `git worktree`）共用时，可能把别的检出构建的可执行文件当作最新；
-   3. 组装 `dist/deskrawl_auto-<版本>-windows-x64/`：两个可执行文件、`LICENSE-MIT`、`LICENSE-APACHE`、`README.md`、`README.en.md`（若有）、`CHANGELOG.md` 与生成的 `THIRD_PARTY_LICENSES.md`；
+   1. 运行全部质量门槛：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo build --release --workspace --locked`、`cargo deny check`、`node --test "crates/deskrawl-http/web-tests/*.test.mjs"`；
+   2. `cargo build --release --locked` 构建 `deskrawl_auto.exe`、`deskrawl-adapt.exe` 与 `deskrawl_executor.dll`。构建目录是 `cargo metadata` 给出的 `target_directory` 下的 `package-release`，每次先删除再从头构建：cargo 按修改时间判断产物是否过期，构建目录与其他检出（例如 `git worktree`）共用时，可能把别的检出构建的可执行文件当作最新；
+   3. 组装 `dist/deskrawl_auto-<版本>-windows-x64/`：三个构建产物（两个可执行文件与 `deskrawl_executor.dll`）、`deskrawl_executor.dll.sha256`（程序运行时加载执行器前核对其 SHA-256）、`LICENSE-MIT`、`LICENSE-APACHE`、`README.md`、`README.en.md`（若有）、`CHANGELOG.md` 与生成的 `THIRD_PARTY_LICENSES.md`；
    4. 打成 `dist/deskrawl_auto-<版本>-windows-x64.zip`；
    5. 写出 `dist/SHA256SUMS`，每行 `<SHA-256 小写十六进制><两个空格><文件名>`，UTF-8、LF 换行，覆盖 zip。
 
@@ -33,7 +33,7 @@
 
 由脚本根据 `cargo metadata --filter-platform x86_64-pc-windows-msvc` 生成，不得手写：
 
-- 范围是两个可执行文件在 Windows 目标上的全部普通依赖与构建依赖（含过程宏，不含开发依赖与工作区自身的 crate）。
+- 范围是两个可执行文件与 `deskrawl_executor.dll` 在 Windows 目标上的全部普通依赖与构建依赖（含过程宏，不含开发依赖与工作区自身的 crate）。
 - 每个依赖列出名称、版本、许可证表达式与仓库地址。
 - 许可证全文取自本地 cargo 缓存中各 crate 随附的 `LICENSE*`、`LICENCE*`、`COPYING*`、`UNLICENSE*`、`NOTICE*` 文件、`LICENSES/` 目录与 `license-file` 字段；内容相同的文本只列一次，并注明适用的依赖。
 - crate 没有随附任何许可证文件时：MIT 依赖使用 MIT 标准文本，版权人取 `Cargo.toml` 的 `authors`，没有 `authors` 时以“<crate> contributors（仓库地址）”注明，并在“适用于”一行标出；其他许可证直接报错，不生成发布包。维护者发布前应对照上游仓库核对这些条目，必要时补充正确的版权行。

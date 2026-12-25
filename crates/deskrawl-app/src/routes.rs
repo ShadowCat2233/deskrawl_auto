@@ -11,7 +11,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use deskrawl_adapt::{PackageSource, TrustedKey};
 use deskrawl_http::json_value_response;
-use deskrawl_managed::Command;
+use deskrawl_managed::{BulkAction, BulkMode, Command};
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -71,6 +71,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/managed/pause", post(managed_pause))
         .route("/managed/stop", post(managed_stop))
         .route("/managed/reset", post(managed_reset))
+        .route("/managed/drag-confirm", post(managed_drag_confirm))
+        .route("/managed/executor", post(managed_executor))
         .route("/steam/state", get(steam_state))
         .route("/steam/login", post(steam_login))
         .route("/steam/logout", post(steam_logout))
@@ -622,7 +624,11 @@ async fn managed_get(State(app): AppState) -> ApiResult {
 async fn managed_post(State(app): AppState, body: Bytes) -> ApiResult {
     let map = object(&body)?;
     let settings = require_object(&map, "settings")?.clone();
-    ok(&app.managed_set_settings(settings).await?)
+    let confirm_risk = match map.get("confirm_risk") {
+        None | Some(Value::Null) => false,
+        Some(_) => boolean(&map, "confirm_risk")?,
+    };
+    ok(&app.managed_set_settings(settings, confirm_risk).await?)
 }
 
 async fn managed_run(State(app): AppState, body: Bytes) -> ApiResult {
@@ -647,6 +653,50 @@ async fn managed_stop(State(app): AppState, body: Bytes) -> ApiResult {
 async fn managed_reset(State(app): AppState, body: Bytes) -> ApiResult {
     object(&body)?;
     ok(&app.managed_command(Command::Reset).await?)
+}
+
+async fn managed_drag_confirm(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let confirmed = boolean(&map, "confirmed")?;
+    ok(&app.set_drag_confirmed(confirmed).await?)
+}
+
+async fn managed_executor(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let action = match map.get("action").and_then(Value::as_str) {
+        Some("deposit") => BulkAction::Deposit,
+        Some("salvage") => BulkAction::Salvage,
+        Some("sell") => BulkAction::Sell,
+        _ => {
+            return Err(AppError::InvalidRequest(
+                "action 应为 deposit、salvage 或 sell".to_owned(),
+            ));
+        }
+    };
+    let rarity = match map.get("rarity") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => {
+            return Err(AppError::InvalidRequest(
+                "rarity 应为非空字符串或 null".to_owned(),
+            ));
+        }
+    };
+    let mode = match map.get("mode").and_then(Value::as_str) {
+        Some("dry_run") => BulkMode::DryRun,
+        Some("test") => BulkMode::Test,
+        Some("apply") => {
+            return Err(AppError::InvalidRequest(
+                "此接口仅允许 dry_run 或 test 模式".to_owned(),
+            ));
+        }
+        _ => {
+            return Err(AppError::InvalidRequest(
+                "mode 应为 dry_run 或 test".to_owned(),
+            ));
+        }
+    };
+    ok(&app.run_executor_action(action, rarity, mode).await?)
 }
 
 async fn window_activate(State(app): AppState) -> ApiResult {

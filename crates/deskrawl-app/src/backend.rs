@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use deskrawl_adapt::{RuntimeField, RuntimeType};
 use deskrawl_core::{ContainerKind, EnumCatalog, ItemCatalog, Snapshot};
+use deskrawl_exec_proto::ActionsFile;
 use deskrawl_game::{
-    ByteWrite, GameConnection, GameError, GameInstall, GameStatus, LockSlot, SaveState,
-    steam_build_id,
+    ByteWrite, GameConnection, GameError, GameInstall, GameModel, GameStatus, LockSlot, SaveState,
+    discover_executor_entries, steam_build_id,
 };
 
 use crate::error::AppError;
@@ -75,13 +76,21 @@ pub trait GameBackend: Send + Sync {
             .as_deref()
             .and_then(deskrawl_game::steam_app_id)
     }
+
+    /// 本机模式（未加载外部适配包）时从游戏文件在内存中发现执行器入口与 `reads.save_busy`（D-004）。
+    fn local_actions(&self) -> Result<ActionsFile, String> {
+        Err("当前后端不支持本机发现执行器规则".to_owned())
+    }
 }
+
+type LocalActionsCache = ((PathBuf, u64, i64), Result<ActionsFile, String>);
 
 /// 基于 `deskrawl-game` 连接的实现：常驻句柄只读，锁定写入经 game 的窄接口临时打开写句柄。
 pub struct GameReader {
     game_dir: Option<PathBuf>,
     catalog_cache: PathBuf,
     connection: Mutex<Option<GameConnection>>,
+    local_actions: Mutex<Option<LocalActionsCache>>,
 }
 
 impl GameReader {
@@ -91,6 +100,7 @@ impl GameReader {
             game_dir,
             catalog_cache,
             connection: Mutex::new(None),
+            local_actions: Mutex::new(None),
         }
     }
 
@@ -159,6 +169,10 @@ impl GameBackend for GameReader {
 
     fn disconnect(&self) {
         *self.connection() = None;
+        *self
+            .local_actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn game_state(&self) -> Result<GameStatus, AppError> {
@@ -198,6 +212,59 @@ impl GameBackend for GameReader {
     fn save_directories(&self) -> Result<Vec<PathBuf>, AppError> {
         self.with_connection(GameConnection::save_directories)
     }
+
+    fn local_actions(&self) -> Result<ActionsFile, String> {
+        let install = GameInstall::locate(self.game_dir.as_deref()).map_err(|e| e.to_string())?;
+        let key = assembly_key(&install.root)?;
+        {
+            let guard = self
+                .local_actions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((cached_key, result)) = guard.as_ref()
+                && cached_key == &key
+            {
+                return result.clone();
+            }
+        }
+        let result = GameModel::load(&install)
+            .map_err(|e| format!("无法加载游戏文件识别执行器入口：{e}"))
+            .and_then(|model| {
+                discover_executor_entries(&model).map_err(|e| format!("识别执行器入口失败：{e}"))
+            })
+            .and_then(|entries| {
+                entries
+                    .to_actions_file()
+                    .map_err(|e| format!("生成的执行器规则无效：{e}"))
+            });
+        *self
+            .local_actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((key, result.clone()));
+        result
+    }
+}
+
+/// 读取 `GameAssembly.dll` 的路径、字节数与修改时间（Unix 秒）。
+pub(crate) fn assembly_fingerprint(game_dir: &Path) -> Result<(u64, i64), String> {
+    let path = game_dir.join("GameAssembly.dll");
+    let meta =
+        std::fs::metadata(&path).map_err(|e| format!("无法读取 GameAssembly.dll 元数据：{e}"))?;
+    let modified = meta
+        .modified()
+        .map_err(|e| format!("无法读取 GameAssembly.dll 修改时间：{e}"))?;
+    let mtime_unix = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs())
+            .map_err(|_| "GameAssembly.dll 修改时间超出范围".to_owned())?,
+        Err(e) => -i64::try_from(e.duration().as_secs())
+            .map_err(|_| "GameAssembly.dll 修改时间超出范围".to_owned())?,
+    };
+    Ok((meta.len(), mtime_unix))
+}
+
+fn assembly_key(game_dir: &Path) -> Result<(PathBuf, u64, i64), String> {
+    let (size, mtime) = assembly_fingerprint(game_dir)?;
+    Ok((game_dir.to_path_buf(), size, mtime))
 }
 
 /// 把连接时推导并已与进程核对的布局整理为第 7 步的运行时记录。

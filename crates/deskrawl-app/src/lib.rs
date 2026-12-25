@@ -32,6 +32,7 @@
 //!     }),
 //!     executable: std::env::current_exe().ok(),
 //!     steam: deskrawl_steam::SteamConfig::official("0.1.0")?,
+//!     executor: None,
 //! })?;
 //! let _server = bound.with_api(routes::router(app));
 //! # Ok(())
@@ -41,6 +42,7 @@
 mod app;
 mod backend;
 mod error;
+pub mod executor;
 pub mod hotkey;
 pub mod query;
 pub mod revision;
@@ -48,6 +50,7 @@ pub mod routes;
 pub mod rules_ops;
 pub mod settings;
 mod sse;
+pub mod sys;
 
 pub use app::{
     AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, App, AppParts, BatchOutcome, BatchReceipt, CookieSource,
@@ -60,6 +63,11 @@ pub use backend::{
     ConnectInfo, Desktop, GameBackend, GameReader, open_in_explorer, runtime_types_of,
 };
 pub use error::AppError;
+pub use executor::{
+    CLAIM_TIMEOUT, CloseReport, DONE_TIMEOUT, EXEC_RECEIPT_SCHEMA, EXECUTOR_DLL, EXECUTOR_SHA256,
+    ExecBackupInfo, ExecCheck, ExecError, ExecGameInfo, ExecReceipt, ExecSession, Executor,
+    SendOutcome, Win32Executor, verify_dll_sha256,
+};
 pub use revision::DocStatus;
 pub use settings::{HotkeySettings, MarketSettings, Settings, UpdateSettings, WindowSettings};
 

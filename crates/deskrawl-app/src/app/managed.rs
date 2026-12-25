@@ -1,21 +1,37 @@
-//! 托管模式的应用层（`docs/managed-spec.md`）：`managed` 文档、驱动任务、真实后端与接口数据。
+//! 托管模式的应用层（`docs/managed-spec.md`、`docs/executor-spec.md` 第 8 节）：
+//! `managed` 文档、驱动任务、真实后端、执行器编排与接口数据。
 //!
-//! 加锁顺序：托管状态机 → 应用内部状态。`state_json` 只读托管摘要（单独的锁），从不在持有内部
-//! 状态时取托管状态机的锁。
+//! 加锁顺序：托管驱动锁（`managed_tick_lock`）→ 托管状态机（`managed`）→ 应用内部状态（`inner`）。
+//! `managed_tick()` 在调用慢速后端（尤其是 `perform()`）时不持有 `managed` 锁，避免阻塞暂停/停止接口。
+//! `state_json` 只读托管摘要（单独的锁），从不在持有内部状态时取托管状态机的锁。
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use deskrawl_core::EnumKind;
+use deskrawl_exec_proto::{
+    ActionsFile, ArmPayload, Command as ExecCommand, Outcome as ProtoOutcome, Rarity,
+    Request as ExecRequest, adapter_digest,
+};
 use deskrawl_managed::{
-    BulkAction, Command, CommandError, LockRequest, LockResult, MANAGED_SCHEMA,
-    MAX_LOCKS_PER_ROUND, Machine, ManagedBackend, ManagedDocument, ManagedError, ManagedSettings,
-    Now, Observation, Report, button_label, make_plan, readiness, restore_state,
+    BulkAction, BulkMode, BulkOutcome, BulkRequest, BulkResult, Command, CommandError,
+    ExecutorStatus, LockRecord, LockRequest, LockResult, MANAGED_SCHEMA, MAX_LOCKS_PER_ROUND,
+    Machine, ManagedBackend, ManagedDocument, ManagedError, ManagedSettings, Now, Observation,
+    Report, Status, UnavailableReason, button_label, inventory_signature, make_plan, readiness,
+    restore_state, slot_locked,
 };
 use deskrawl_store::{DocumentKind, Loaded, Store, StoreError};
 use serde_json::{Value, json};
 
 use super::{App, GameState, blocking, effective_language, lock, receipt_entry};
+use crate::backend::assembly_fingerprint;
 use crate::error::AppError;
+use crate::executor::{
+    CLAIM_TIMEOUT, DONE_TIMEOUT, EXEC_RECEIPT_SCHEMA, ExecBackupInfo, ExecCheck, ExecGameInfo,
+    ExecReceipt, SendOutcome,
+};
 use crate::revision::DocStatus;
 
 /// 状态改变后下一次推进的间隔（连续完成多个转换）。
@@ -26,6 +42,10 @@ const TICK_POLL: Duration = Duration::from_secs(2);
 const IDLE_WAIT: Duration = Duration::from_secs(3600);
 /// `GET /api/v1/managed` 返回的最近轮次回执数。
 const RECENT_RECEIPTS: usize = 10;
+/// `Arm` 命令的等待超时。
+const ARM_TIMEOUT: Duration = Duration::from_secs(5);
+/// `Probe` 命令的等待超时。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 托管状态机与 `managed` 文档的状态。
 pub(super) struct ManagedSlot {
@@ -153,6 +173,37 @@ impl ManagedBackend for LiveBackend<'_> {
             rarity,
         )
     }
+
+    fn executor_status(&mut self) -> ExecutorStatus {
+        self.app.executor_status()
+    }
+
+    fn perform(&mut self, request: &BulkRequest) -> Result<BulkResult, ManagedError> {
+        self.app.execute_bulk(request)
+    }
+
+    fn drag_confirmed(&self) -> bool {
+        self.app.drag_confirmed.load(Ordering::SeqCst)
+    }
+
+    fn writes_allow_online(&self) -> bool {
+        self.app.inner().settings.writes.allow_online
+    }
+
+    fn bulk_applied_before(&self) -> bool {
+        self.app.bulk_applied_before().unwrap_or(false)
+    }
+}
+
+/// 已就绪的执行器运行前提。
+struct ReadyExecutor {
+    pid: u32,
+    game_build: Option<String>,
+    adapter_id: String,
+    actions: ActionsFile,
+    assembly_size: u64,
+    assembly_mtime: i64,
+    dll_path: PathBuf,
 }
 
 impl App {
@@ -178,13 +229,38 @@ impl App {
     }
 
     /// 推进一次；未运行时返回 `None`，否则返回状态是否改变。
+    ///
+    /// 在克隆的状态机副本上无锁执行 `tick`（`perform()` 最多耗时 12 秒以上），完成后再短锁合并，
+    /// 保证暂停/停止/查询接口不会被长时间阻塞。
     fn managed_tick(self: &Arc<Self>) -> Option<bool> {
-        let mut slot = lock(&self.managed);
-        if !slot.machine.state.status.is_active() {
-            return None;
-        }
-        let report = slot.machine.tick(&mut LiveBackend { app: self });
+        let _tick_guard = lock(&self.managed_tick_lock);
+        let (mut machine_copy, before_status) = {
+            let slot = lock(&self.managed);
+            if !slot.machine.state.status.is_active() {
+                return None;
+            }
+            (slot.machine.clone(), slot.machine.state.status)
+        };
+        let report = machine_copy.tick(&mut LiveBackend { app: self });
         let changed = report.changed;
+        let mut slot = lock(&self.managed);
+        if slot.machine.state.status == before_status {
+            // 期间没有收到用户命令，直接采用新状态。
+            slot.machine = machine_copy;
+        } else {
+            // 期间用户发出了暂停/停止/重置：保留用户命令后的状态，但把本次执行产生的
+            // round.bulk / verification / not_started 等记录合并进去，避免丢失回执与执行事实。
+            let current = &mut slot.machine.state;
+            if current.status != Status::Idle
+                && let (Some(dst), Some(src)) =
+                    (current.round.as_mut(), machine_copy.state.round.as_ref())
+                && dst.id == src.id
+            {
+                dst.bulk = src.bulk.clone();
+                dst.verification = src.verification.clone();
+                current.not_started = machine_copy.state.not_started;
+            }
+        }
         if let Err(error) = self.apply_managed_report(&mut slot, report, false) {
             self.log(
                 "managed",
@@ -256,6 +332,9 @@ impl App {
     pub async fn managed_command(self: &Arc<Self>, command: Command) -> Result<Value, AppError> {
         let app = Arc::clone(self);
         blocking(move || {
+            if matches!(command, Command::Stop { .. } | Command::Reset) {
+                app.drag_confirmed.store(false, Ordering::SeqCst);
+            }
             let mut slot = lock(&app.managed);
             let report = slot
                 .machine
@@ -268,22 +347,59 @@ impl App {
         self.managed_json().await
     }
 
-    /// 修改托管设置（运行中拒绝）并保存。
-    pub async fn managed_set_settings(self: &Arc<Self>, value: Value) -> Result<Value, AppError> {
+    /// 设置本次托管会话“没有在拖拽物品”的确认标志（D-023）。
+    pub async fn set_drag_confirmed(self: &Arc<Self>, confirmed: bool) -> Result<Value, AppError> {
+        self.drag_confirmed.store(confirmed, Ordering::SeqCst);
+        self.log(
+            "managed",
+            "drag_confirm",
+            if confirmed {
+                "用户已确认本次会话没有在拖拽物品"
+            } else {
+                "用户已撤销拖拽确认"
+            }
+            .to_owned(),
+            json!({ "confirmed": confirmed }),
+        );
+        self.managed_json().await
+    }
+
+    /// 修改托管设置（运行中拒绝）并保存。将 `auto_execute` 从 `false` 改为 `true` 时，
+    /// 强制要求 `confirm_risk == true`。
+    pub async fn managed_set_settings(
+        self: &Arc<Self>,
+        value: Value,
+        confirm_risk: bool,
+    ) -> Result<Value, AppError> {
         let settings = ManagedSettings::from_value(&value)
             .map_err(|errors| AppError::InvalidRequest(errors.join("；")))?;
         let app = Arc::clone(self);
         blocking(move || {
             let mut slot = lock(&app.managed);
+            let enabling_auto = !slot.machine.settings.auto_execute && settings.auto_execute;
+            if enabling_auto && !confirm_risk {
+                return Err(AppError::InvalidRequest(
+                    "开启自动执行需要确认风险（confirm_risk: true）".to_owned(),
+                ));
+            }
             slot.machine
                 .set_settings(settings.clone())
                 .map_err(command_error)?;
+            if enabling_auto {
+                app.log(
+                    "managed",
+                    "auto_execute_enabled",
+                    "用户确认风险（D-022）并开启了自动执行批量动作".to_owned(),
+                    json!({ "confirm_risk": true }),
+                );
+            }
             app.log(
                 "managed",
                 "settings_changed",
                 format!(
-                    "托管设置：{}，等待超时 {} 分钟，最多 {} 轮，运行时间上限 {} 分钟",
+                    "托管设置：{}，自动执行={}，等待超时 {} 分钟，最多 {} 轮，运行时间上限 {} 分钟",
                     settings.action.label(),
+                    settings.auto_execute,
                     settings.await_timeout_minutes,
                     settings.max_cycles,
                     settings.time_budget_minutes
@@ -296,7 +412,7 @@ impl App {
         self.managed_json().await
     }
 
-    /// `GET /api/v1/managed` 的内容：设置、状态、只读预览与最近的轮次回执。
+    /// `GET /api/v1/managed` 的内容：设置、状态、执行器状态、只读预览与最近的轮次回执。
     pub async fn managed_json(self: &Arc<Self>) -> Result<Value, AppError> {
         let app = Arc::clone(self);
         blocking(move || app.managed_view()).await
@@ -313,6 +429,9 @@ impl App {
             )
         };
         let preview = self.managed_preview(&settings);
+        let executor_status = self.executor_status();
+        let drag_confirmed = self.drag_confirmed.load(Ordering::SeqCst);
+        let bulk_applied_before = self.bulk_applied_before().unwrap_or(false);
         let receipts: Vec<Value> = self
             .store
             .list_managed_receipts(RECENT_RECEIPTS, None)?
@@ -324,6 +443,9 @@ impl App {
             "settings": settings,
             "state": state,
             "step": step,
+            "executor_status": executor_status,
+            "drag_confirmed": drag_confirmed,
+            "bulk_applied_before": bulk_applied_before,
             "preview": preview,
             "receipts": receipts,
             "limits": {
@@ -336,6 +458,45 @@ impl App {
                 "time_budget_minutes": deskrawl_managed::MAX_TIME_BUDGET_MINUTES,
             },
         }))
+    }
+
+    /// 供 API 单独触发一次 `dry_run` 或 `test` 模式的执行器调用（M8c-6 入口）。
+    pub async fn run_executor_action(
+        self: &Arc<Self>,
+        action: BulkAction,
+        rarity: Option<String>,
+        mode: BulkMode,
+    ) -> Result<Value, AppError> {
+        if mode == BulkMode::Apply {
+            return Err(AppError::InvalidRequest(
+                "此接口仅允许 dry_run 或 test 模式；apply 请通过托管模式运行".to_owned(),
+            ));
+        }
+        let app = Arc::clone(self);
+        blocking(move || {
+            let obs = app
+                .managed_observe()
+                .map_err(|e| AppError::Game(e.to_string()))?;
+            let sig = deskrawl_managed::inventory(&obs)
+                .map(inventory_signature)
+                .unwrap_or_default();
+            let request = BulkRequest {
+                round_id: "manual".to_owned(),
+                action,
+                rarity,
+                mode,
+                expected_signature: sig,
+            };
+            let result = app
+                .execute_bulk(&request)
+                .map_err(|e| AppError::Game(e.to_string()))?;
+            let receipt = app.store.read_receipt(&result.receipt)?;
+            Ok(json!({
+                "result": result,
+                "receipt": receipt,
+            }))
+        })
+        .await
     }
 
     /// 只读预览：读取一次游戏状态与背包，按当前设置生成计划，不写入任何东西。
@@ -373,6 +534,747 @@ impl App {
             "plan": plan.as_ref().ok(),
             "plan_error": plan.err(),
         })
+    }
+
+    /// 本数据目录中是否已有成功的执行器 `apply`（与 M7 `applied_before()` 严格隔离，D-023）。
+    pub(super) fn bulk_applied_before(&self) -> Result<bool, AppError> {
+        let mut cached = lock(&self.bulk_applied);
+        if let Some(done) = *cached {
+            return Ok(done);
+        }
+        let mut before: Option<String> = None;
+        let done = 'scan: loop {
+            let page = self
+                .store
+                .list_receipts(deskrawl_store::MAX_RECEIPT_LIMIT, before.as_deref())?;
+            let Some(last) = page.last() else {
+                break false;
+            };
+            for file in &page {
+                let Ok(value) = &file.content else { continue };
+                if value["kind"] == "executor"
+                    && value["mode"] == "apply"
+                    && value["outcome"] == "ok"
+                {
+                    break 'scan true;
+                }
+            }
+            before = Some(last.id.clone());
+        };
+        *cached = Some(done);
+        Ok(done)
+    }
+
+    /// 解析执行器使用的 `(adapter_id, ActionsFile)`：
+    /// - 已加载外部适配包时严格以该包的 `actions.json` 为准，缺失或缺少 `reads` 时拒绝启用，不回退；
+    /// - 本机模式（未加载外部适配包）时在内存中调用 `deskrawl_game::discover_executor_entries`（D-004）。
+    fn resolve_executor_actions(&self) -> Result<(String, ActionsFile), String> {
+        let pkg = {
+            let inner = self.inner();
+            inner
+                .adapt
+                .package
+                .as_ref()
+                .map(|p| (p.id.clone(), p.actions.clone()))
+        };
+        let (adapter_id, actions) = match pkg {
+            Some((id, Some(actions))) => (id, actions),
+            Some((id, None)) => {
+                return Err(format!(
+                    "已加载的适配包 {id} 缺少 actions.json（不回退本机生成）"
+                ));
+            }
+            None => {
+                let actions = self.backend.local_actions()?;
+                ("local".to_owned(), actions)
+            }
+        };
+        actions
+            .validate()
+            .map_err(|e| format!("执行器规则 actions.json 校验失败：{e}"))?;
+        if actions.reads.is_none() {
+            return Err("执行器规则缺少 reads.save_busy，拒绝启用（D-024）".to_owned());
+        }
+        Ok((adapter_id, actions))
+    }
+
+    /// 检查执行器是否满足全部启用前条件。
+    fn check_executor_ready(&self) -> Result<ReadyExecutor, String> {
+        let (pid, game_build) = {
+            let inner = self.inner();
+            match &inner.game {
+                GameState::Connected { pid, game_build } => (*pid, game_build.clone()),
+                _ => return Err("尚未连接游戏".to_owned()),
+            }
+        };
+        let executable = self
+            .executable
+            .as_deref()
+            .ok_or_else(|| "无法确定程序路径，不能校验执行器组件".to_owned())?;
+        let (dll_path, _digest) = self
+            .executor
+            .verify_dll(executable)
+            .map_err(|e| e.to_string())?;
+        let (adapter_id, actions) = self.resolve_executor_actions()?;
+        let game_dir = self
+            .backend
+            .game_dir()
+            .ok_or_else(|| "找不到游戏安装目录".to_owned())?;
+        let (assembly_size, assembly_mtime) = assembly_fingerprint(&game_dir)?;
+        let save = self
+            .backend
+            .save_state()
+            .map_err(|e| format!("无法读取存档状态：{e}"))?;
+        if !save.playing {
+            return Err("游戏不在游玩状态".to_owned());
+        }
+        if save.saving {
+            return Err("存档系统正在保存".to_owned());
+        }
+        let status = self
+            .backend
+            .game_state()
+            .map_err(|e| format!("无法读取游戏状态：{e}"))?;
+        if status.game_state.as_deref() != Some("Playing") {
+            return Err(format!(
+                "游戏不在游玩状态（{}）",
+                status.game_state.as_deref().unwrap_or("未知")
+            ));
+        }
+        if status.area.as_deref() != Some("Town") {
+            return Err(format!(
+                "不在城镇（当前区域 {}）",
+                status.area.as_deref().unwrap_or("未知")
+            ));
+        }
+        if status.run_active == Some(true) {
+            return Err("正在一局中，不能执行批量动作".to_owned());
+        }
+        self.executor
+            .window_available(pid)
+            .map_err(|e| e.to_string())?;
+        Ok(ReadyExecutor {
+            pid,
+            game_build,
+            adapter_id,
+            actions,
+            assembly_size,
+            assembly_mtime,
+            dll_path,
+        })
+    }
+
+    /// 实现 `ManagedBackend::executor_status`。
+    pub(super) fn executor_status(&self) -> ExecutorStatus {
+        match self.check_executor_ready() {
+            Ok(_) => ExecutorStatus::Available,
+            Err(reason) => ExecutorStatus::Unavailable(UnavailableReason::Other(reason)),
+        }
+    }
+
+    /// 完整执行一次批量请求（`docs/executor-spec.md` 第 8 节 1–6 步）。
+    pub(super) fn execute_bulk(&self, request: &BulkRequest) -> Result<BulkResult, ManagedError> {
+        let started_at = now().text;
+        let receipt_id = self
+            .store
+            .new_receipt_id()
+            .map_err(|e| ManagedError::Read(e.to_string()))?;
+        let allow_online = self.inner().settings.writes.allow_online;
+        let drag_confirmed = self.drag_confirmed.load(Ordering::SeqCst);
+        let auto_execute = lock(&self.managed).machine.settings.auto_execute;
+        let round_locked: Vec<LockRecord> = lock(&self.managed)
+            .machine
+            .state
+            .round
+            .as_ref()
+            .filter(|r| r.id == request.round_id)
+            .map_or_else(Vec::new, |r| r.locked.clone());
+
+        let mut receipt = ExecReceipt {
+            schema: EXEC_RECEIPT_SCHEMA,
+            id: receipt_id.clone(),
+            kind: "executor",
+            source: "executor",
+            round_id: (request.round_id != "manual").then(|| request.round_id.clone()),
+            mode: request.mode,
+            action: request.action,
+            rarity: request.rarity.clone(),
+            game: ExecGameInfo {
+                pid: None,
+                game_build: None,
+                adapter_id: "unknown".to_owned(),
+                character_mode: None,
+                online: None,
+            },
+            allow_online,
+            drag_confirmed,
+            signature_checked_by: "host",
+            backup: None,
+            before_signature: None,
+            after_signature: None,
+            preconditions: Vec::new(),
+            outcome: BulkOutcome::Refused,
+            returned: None,
+            exception: None,
+            detail: None,
+            component_version: None,
+            main_thread_ok: None,
+            elapsed_us: None,
+            unload_ok: None,
+            module_gone: None,
+            check_game: false,
+            started_at: started_at.clone(),
+            finished_at: started_at,
+        };
+
+        let check = |name: &'static str, ok: bool, detail: Option<String>| ExecCheck {
+            check: name,
+            ok,
+            detail,
+        };
+
+        // ---- 1. 前置检查 ----
+        let ready = match self.check_executor_ready() {
+            Ok(r) => {
+                receipt.game.pid = Some(r.pid);
+                receipt.game.game_build = r.game_build.clone();
+                receipt.game.adapter_id = r.adapter_id.clone();
+                receipt
+                    .preconditions
+                    .push(check("executor_ready", true, None));
+                r
+            }
+            Err(reason) => {
+                receipt
+                    .preconditions
+                    .push(check("executor_ready", false, Some(reason.clone())));
+                return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+            }
+        };
+
+        let save = match self.backend.save_state() {
+            Ok(s) => {
+                receipt.game.character_mode = Some(s.character_mode);
+                receipt.game.online = Some(s.online);
+                s
+            }
+            Err(e) => {
+                let reason = format!("无法读取存档状态：{e}");
+                receipt
+                    .preconditions
+                    .push(check("save_state", false, Some(reason.clone())));
+                return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+            }
+        };
+
+        if save.online && !allow_online {
+            let reason = AppError::OnlineCharacter.to_string();
+            receipt
+                .preconditions
+                .push(check("allow_online", false, Some(reason.clone())));
+            return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+        }
+        receipt
+            .preconditions
+            .push(check("allow_online", true, None));
+
+        if request.mode == BulkMode::Apply && !auto_execute {
+            let reason = "设置中未打开自动执行".to_owned();
+            receipt
+                .preconditions
+                .push(check("auto_execute", false, Some(reason.clone())));
+            return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+        }
+
+        if request.mode == BulkMode::Apply
+            && request.action != BulkAction::Deposit
+            && !self.bulk_applied_before().unwrap_or(false)
+        {
+            let reason = "本数据目录首次自动执行成功前只允许全部存入，分解与出售拒绝执行（D-023）"
+                .to_owned();
+            receipt.preconditions.push(check(
+                "first_apply_deposit_only",
+                false,
+                Some(reason.clone()),
+            ));
+            return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+        }
+
+        if request.mode != BulkMode::DryRun && !drag_confirmed {
+            let reason = "本次会话尚未确认“没有在拖拽物品”（D-023）".to_owned();
+            receipt
+                .preconditions
+                .push(check("drag_confirmed", false, Some(reason.clone())));
+            return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+        }
+        receipt.preconditions.push(check(
+            "drag_confirmed",
+            drag_confirmed || request.mode == BulkMode::DryRun,
+            None,
+        ));
+
+        if self.executor.mouse_left_down() {
+            let reason = "检测到鼠标左键正在按下，可能正在拖拽物品，已拒绝执行".to_owned();
+            receipt
+                .preconditions
+                .push(check("mouse_left_up", false, Some(reason.clone())));
+            return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+        }
+        receipt
+            .preconditions
+            .push(check("mouse_left_up", true, None));
+
+        let snapshot_before = match self.backend.snapshot() {
+            Ok(s) => s,
+            Err(e) => {
+                let reason = format!("无法读取执行前背包：{e}");
+                receipt
+                    .preconditions
+                    .push(check("inventory_before", false, Some(reason.clone())));
+                return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+            }
+        };
+        let Some(inv_before) = snapshot_before
+            .containers
+            .iter()
+            .find(|c| c.kind == deskrawl_core::ContainerKind::Inventory && c.available)
+        else {
+            let reason = "执行前背包不可读".to_owned();
+            receipt
+                .preconditions
+                .push(check("inventory_before", false, Some(reason.clone())));
+            return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+        };
+        let before_sig = inventory_signature(inv_before);
+        receipt.before_signature = Some(before_sig.clone());
+
+        if request.mode == BulkMode::Apply && before_sig != request.expected_signature {
+            let reason = format!(
+                "执行前背包摘要不符（期望 {}，实际 {before_sig}）",
+                request.expected_signature
+            );
+            receipt
+                .preconditions
+                .push(check("signature_before", false, Some(reason.clone())));
+            return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+        }
+
+        // 宿主侧再次核对本轮保留物品仍在原格且保持锁定（inventory_signature 不含锁定位）。
+        if request.mode == BulkMode::Apply && !round_locked.is_empty() {
+            let find = |index: u32| inv_before.slots.iter().find(|s| s.index == index);
+            let unlocked = round_locked
+                .iter()
+                .filter(|r| {
+                    !find(r.item.index).is_some_and(|s| r.item.same_as(s) && slot_locked(s))
+                })
+                .count();
+            if unlocked > 0 {
+                let reason = format!("宿主复核发现 {unlocked} 件保留物品不在原格或已解锁");
+                receipt
+                    .preconditions
+                    .push(check("locked_items", false, Some(reason.clone())));
+                return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+            }
+            receipt
+                .preconditions
+                .push(check("locked_items", true, None));
+        }
+
+        // test 模式仅允许存入，且背包恰有一件未锁定物品（executor-spec 第 8 节）。
+        if request.mode == BulkMode::Test {
+            if request.action != BulkAction::Deposit {
+                let reason = "test 模式只允许全部存入".to_owned();
+                receipt
+                    .preconditions
+                    .push(check("test_mode", false, Some(reason.clone())));
+                return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+            }
+            let unlocked_items = inv_before
+                .slots
+                .iter()
+                .filter(|s| s.item.is_some() && !slot_locked(s))
+                .count();
+            if unlocked_items != 1 {
+                let reason =
+                    format!("test 模式要求背包恰有 1 件未锁定物品（实际 {unlocked_items} 件）");
+                receipt
+                    .preconditions
+                    .push(check("test_mode", false, Some(reason.clone())));
+                return Ok(self.finish_exec_receipt(receipt, BulkOutcome::Refused, Some(reason)));
+            }
+            receipt.preconditions.push(check("test_mode", true, None));
+        }
+
+        let exec_command = match request.action {
+            BulkAction::Deposit => ExecCommand::DepositAll,
+            BulkAction::Sell => ExecCommand::SellAll,
+            BulkAction::Salvage => {
+                let Some(name) = request.rarity.as_deref() else {
+                    let reason = "分解动作缺少品质名称".to_owned();
+                    receipt
+                        .preconditions
+                        .push(check("rarity", false, Some(reason.clone())));
+                    return Ok(self.finish_exec_receipt(
+                        receipt,
+                        BulkOutcome::Refused,
+                        Some(reason),
+                    ));
+                };
+                let value = self
+                    .inner()
+                    .enum_catalog
+                    .as_ref()
+                    .and_then(|c| c.value_of(EnumKind::Rarity, name));
+                let Some(rarity) = value
+                    .and_then(|v| u32::try_from(v).ok())
+                    .and_then(Rarity::from_value)
+                else {
+                    let reason = format!("未知的分解品质：{name}");
+                    receipt
+                        .preconditions
+                        .push(check("rarity", false, Some(reason.clone())));
+                    return Ok(self.finish_exec_receipt(
+                        receipt,
+                        BulkOutcome::Refused,
+                        Some(reason),
+                    ));
+                };
+                ExecCommand::SalvageAll { rarity }
+            }
+        };
+
+        // ---- 2. 每次 apply / test 前单独备份存档目录 ----
+        if matches!(request.mode, BulkMode::Apply | BulkMode::Test) {
+            let backup = self.backend.save_directories().and_then(|dirs| {
+                let context = json!({
+                    "executor_receipt": receipt.id,
+                    "round_id": receipt.round_id,
+                    "mode": request.mode,
+                    "action": request.action,
+                    "game_build": receipt.game.game_build,
+                    "character_mode": save.character_mode,
+                });
+                self.store
+                    .backup_game_saves(&dirs, &context)
+                    .map_err(AppError::from)
+            });
+            match backup {
+                Ok(b) => {
+                    receipt.backup = Some(ExecBackupInfo {
+                        id: b.id,
+                        path: b.path.display().to_string(),
+                        files: b.files,
+                        bytes: b.bytes,
+                    });
+                    receipt.preconditions.push(check("backup", true, None));
+                }
+                Err(e) => {
+                    let reason = format!("游戏存档备份失败，已取消执行：{e}");
+                    receipt
+                        .preconditions
+                        .push(check("backup", false, Some(reason.clone())));
+                    return Ok(self.finish_exec_receipt(
+                        receipt,
+                        BulkOutcome::Refused,
+                        Some(reason),
+                    ));
+                }
+            }
+        }
+
+        // ---- 3. 安装钩子并发送 Probe / Arm / 命令 ----
+        let mut session = match self.executor.open_session(ready.pid, &ready.dll_path) {
+            Ok(s) => s,
+            Err(e) => {
+                let reason = format!("无法启动执行器会话：{e}");
+                return Ok(self.finish_exec_receipt(
+                    receipt,
+                    BulkOutcome::NotStarted,
+                    Some(reason),
+                ));
+            }
+        };
+
+        let digest = adapter_digest(&ready.adapter_id);
+        let outcome_result: (BulkOutcome, Option<String>) = (|| {
+            if request.mode == BulkMode::DryRun {
+                let probe_req = ExecRequest {
+                    command: ExecCommand::Probe,
+                    adapter_digest: digest,
+                    expected_signature: 0,
+                    deadline_ms: self
+                        .executor
+                        .monotonic_ms()
+                        .saturating_add(PROBE_TIMEOUT.as_millis() as u64),
+                };
+                return match session.send(&probe_req, CLAIM_TIMEOUT, PROBE_TIMEOUT) {
+                    Ok(SendOutcome::Responded(resp)) => {
+                        receipt.component_version = Some(format!(
+                            "{}.{}.{}",
+                            resp.component_version.major,
+                            resp.component_version.minor,
+                            resp.component_version.patch
+                        ));
+                        receipt.main_thread_ok = Some(resp.main_thread_ok);
+                        receipt.elapsed_us = Some(resp.elapsed_us);
+                        receipt.exception = resp.exception.clone();
+                        match resp.outcome {
+                            ProtoOutcome::Ok => (
+                                BulkOutcome::NoOp,
+                                Some("预演成功：Probe 与前置检查通过，未调用游戏方法".to_owned()),
+                            ),
+                            ProtoOutcome::Refused(r) => {
+                                (BulkOutcome::Refused, Some(format!("Probe 被拒绝：{r:?}")))
+                            }
+                            other => (BulkOutcome::Failed, Some(format!("Probe 失败：{other:?}"))),
+                        }
+                    }
+                    Ok(SendOutcome::NotClaimed) => {
+                        (BulkOutcome::NotStarted, Some("Probe 未被领取".to_owned()))
+                    }
+                    Ok(SendOutcome::TimedOut) => {
+                        (BulkOutcome::Unknown, Some("Probe 超时".to_owned()))
+                    }
+                    Err(e) => (BulkOutcome::Failed, Some(format!("Probe 出错：{e}"))),
+                };
+            }
+
+            let arm_payload = match ArmPayload::from_actions(
+                &ready.adapter_id,
+                ready.assembly_size,
+                ready.assembly_mtime,
+                &ready.actions,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        BulkOutcome::Refused,
+                        Some(format!("构造 Arm 载荷失败：{e}")),
+                    );
+                }
+            };
+            let arm_req = ExecRequest {
+                command: ExecCommand::Arm(arm_payload),
+                adapter_digest: digest,
+                expected_signature: 0,
+                deadline_ms: self
+                    .executor
+                    .monotonic_ms()
+                    .saturating_add(ARM_TIMEOUT.as_millis() as u64),
+            };
+            match session.send(&arm_req, CLAIM_TIMEOUT, ARM_TIMEOUT) {
+                Ok(SendOutcome::Responded(resp)) => {
+                    receipt.component_version = Some(format!(
+                        "{}.{}.{}",
+                        resp.component_version.major,
+                        resp.component_version.minor,
+                        resp.component_version.patch
+                    ));
+                    receipt.main_thread_ok = Some(resp.main_thread_ok);
+                    if resp.outcome != ProtoOutcome::Ok {
+                        receipt.exception = resp.exception.clone();
+                        return (
+                            BulkOutcome::Refused,
+                            Some(
+                                resp.exception
+                                    .unwrap_or_else(|| format!("Arm 被拒绝：{:?}", resp.outcome)),
+                            ),
+                        );
+                    }
+                }
+                Ok(SendOutcome::NotClaimed) => {
+                    return (
+                        BulkOutcome::NotStarted,
+                        Some("Arm 请求在 2 秒内未被游戏主线程领取".to_owned()),
+                    );
+                }
+                Ok(SendOutcome::TimedOut) => {
+                    return (
+                        BulkOutcome::Failed,
+                        Some("Arm 请求超时（尚未发送批量命令）".to_owned()),
+                    );
+                }
+                Err(e) => {
+                    return (BulkOutcome::Failed, Some(format!("Arm 失败：{e}")));
+                }
+            }
+
+            // 投递前一刻再次只读核对背包摘要与锁定标志，然后向共享内存写 expected_signature = 0（D-024）。
+            if let Ok(snap_now) = self.backend.snapshot()
+                && let Some(inv_now) = snap_now
+                    .containers
+                    .iter()
+                    .find(|c| c.kind == deskrawl_core::ContainerKind::Inventory && c.available)
+            {
+                let sig_now = inventory_signature(inv_now);
+                if sig_now != before_sig {
+                    return (
+                        BulkOutcome::Refused,
+                        Some("Arm 后背包发生变化，已取消投递批量命令".to_owned()),
+                    );
+                }
+                if request.mode == BulkMode::Apply && !round_locked.is_empty() {
+                    let find = |index: u32| inv_now.slots.iter().find(|s| s.index == index);
+                    let unlocked = round_locked
+                        .iter()
+                        .filter(|r| {
+                            !find(r.item.index).is_some_and(|s| r.item.same_as(s) && slot_locked(s))
+                        })
+                        .count();
+                    if unlocked > 0 {
+                        return (
+                            BulkOutcome::Refused,
+                            Some(format!("Arm 后发现 {unlocked} 件保留物品已解锁或不在原格")),
+                        );
+                    }
+                }
+            } else {
+                return (
+                    BulkOutcome::Refused,
+                    Some("投递前无法再次读取背包，已取消执行".to_owned()),
+                );
+            }
+
+            let cmd_req = ExecRequest {
+                command: exec_command,
+                adapter_digest: digest,
+                // D-024：背包一致性已由宿主前后只读核对，此处必须写 0。
+                expected_signature: 0,
+                deadline_ms: self
+                    .executor
+                    .monotonic_ms()
+                    .saturating_add(DONE_TIMEOUT.as_millis() as u64),
+            };
+            match session.send(&cmd_req, CLAIM_TIMEOUT, DONE_TIMEOUT) {
+                Ok(SendOutcome::Responded(resp)) => {
+                    receipt.elapsed_us = Some(resp.elapsed_us);
+                    receipt.main_thread_ok = Some(resp.main_thread_ok);
+                    receipt.exception = resp.exception.clone();
+                    match resp.outcome {
+                        ProtoOutcome::Ok => {
+                            receipt.returned = Some((resp.returned_a, resp.returned_b));
+                            (BulkOutcome::Ok, None)
+                        }
+                        ProtoOutcome::NoOp => {
+                            receipt.returned = Some((resp.returned_a, resp.returned_b));
+                            (BulkOutcome::NoOp, Some("没有可处理的物品".to_owned()))
+                        }
+                        ProtoOutcome::NotStarted => {
+                            (BulkOutcome::NotStarted, Some("组件未开始执行".to_owned()))
+                        }
+                        ProtoOutcome::Refused(r) => {
+                            (BulkOutcome::Refused, Some(format!("执行器拒绝执行：{r:?}")))
+                        }
+                        ProtoOutcome::Failed(f) => (
+                            BulkOutcome::Failed,
+                            resp.exception
+                                .clone()
+                                .or_else(|| Some(format!("执行器失败：{f:?}"))),
+                        ),
+                        ProtoOutcome::Unknown => (
+                            BulkOutcome::Unknown,
+                            Some("组件返回结果未知，请在游戏中检查背包与仓库".to_owned()),
+                        ),
+                    }
+                }
+                Ok(SendOutcome::NotClaimed) => (
+                    BulkOutcome::NotStarted,
+                    Some("批量命令在 2 秒内未被领取，已撤销（未执行）".to_owned()),
+                ),
+                Ok(SendOutcome::TimedOut) => (
+                    BulkOutcome::Unknown,
+                    Some("批量命令已被领取但 10 秒内未完成：结果未知，请在游戏中检查".to_owned()),
+                ),
+                Err(e) => (
+                    BulkOutcome::Unknown,
+                    Some(format!("等待执行响应出错：{e}；请在游戏中检查")),
+                ),
+            }
+        })();
+
+        // ---- 4. 读回背包计算 after_signature ----
+        if let Ok(snap_after) = self.backend.snapshot() {
+            if let Some(inv_after) = snap_after
+                .containers
+                .iter()
+                .find(|c| c.kind == deskrawl_core::ContainerKind::Inventory && c.available)
+            {
+                receipt.after_signature = Some(inventory_signature(inv_after));
+            }
+            let at = snap_after.captured_at.clone();
+            self.inner().snapshot = Some(snap_after);
+            self.publish_snapshot(&at);
+        }
+
+        // ---- 5. 无论结果如何，始终 Unload 并移除钩子 ----
+        let close = session.close();
+        receipt.unload_ok = Some(close.unload_ok);
+        receipt.module_gone = close.module_gone;
+        let mut detail = outcome_result.1;
+        if let Some(close_detail) = close.detail {
+            detail = Some(match detail {
+                Some(d) => format!("{d}；卸载提示：{close_detail}"),
+                None => format!("卸载提示：{close_detail}"),
+            });
+        }
+
+        Ok(self.finish_exec_receipt(receipt, outcome_result.0, detail))
+    }
+
+    fn finish_exec_receipt(
+        &self,
+        mut receipt: ExecReceipt,
+        outcome: BulkOutcome,
+        detail: Option<String>,
+    ) -> BulkResult {
+        receipt.outcome = outcome;
+        receipt.detail = detail;
+        receipt.check_game = outcome == BulkOutcome::Unknown;
+        receipt.finished_at = now().text;
+        if receipt.mode == BulkMode::Apply && outcome == BulkOutcome::Ok {
+            *lock(&self.bulk_applied) = Some(true);
+        }
+        if let Err(error) = self.store.write_receipt(&receipt.id, &receipt.to_value()) {
+            self.log(
+                "executor",
+                "receipt_failed",
+                format!("执行回执 {} 保存失败：{error}", receipt.id),
+                json!({ "receipt": receipt.id }),
+            );
+        }
+        self.log(
+            "executor",
+            "bulk",
+            format!(
+                "执行器 {}（{:?}）：{}（回执 {}）",
+                receipt.action.label(),
+                receipt.mode,
+                outcome.name(),
+                receipt.id
+            ),
+            json!({
+                "receipt": receipt.id,
+                "mode": receipt.mode,
+                "action": receipt.action,
+                "outcome": outcome,
+                "unload_ok": receipt.unload_ok,
+                "module_gone": receipt.module_gone,
+                "check_game": receipt.check_game,
+            }),
+        );
+        self.emit(
+            "receipt",
+            json!({ "id": receipt.id, "kind": "executor", "outcome": outcome }).to_string(),
+        );
+        BulkResult {
+            outcome,
+            returned: receipt.returned,
+            before_signature: receipt.before_signature,
+            after_signature: receipt.after_signature,
+            exception: receipt.exception,
+            detail: receipt.detail,
+            receipt: receipt.id,
+        }
     }
 
     /// 读取一次观察，并把快照与写入前置状态同步到应用状态。

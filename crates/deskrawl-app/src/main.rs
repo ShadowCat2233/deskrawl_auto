@@ -6,8 +6,9 @@ mod icon;
 mod instance;
 mod shell;
 mod steam_login;
-mod sys;
 mod window;
+
+use deskrawl_app::sys;
 
 use std::env;
 use std::ffi::OsString;
@@ -140,6 +141,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         updater,
         executable: executable.clone(),
         steam: SteamConfig::official(env!("CARGO_PKG_VERSION"))?,
+        executor: Some(Arc::new(deskrawl_app::Win32Executor::new())),
     })?;
     let server = server.with_api(routes::router(Arc::clone(&app)));
     let runtime = tokio::runtime::Builder::new_multi_thread()

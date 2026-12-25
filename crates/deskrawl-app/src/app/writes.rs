@@ -662,8 +662,13 @@ impl App {
                 let ok = value["items"]
                     .as_array()
                     .is_some_and(|items| items.iter().any(|i| i["outcome"] == "ok"));
-                // Steam 出售与撤单的回执另行统计（`docs/steam-spec.md` 5.2）。
-                if value["mode"] == "apply" && value["source"] != "steam" && ok {
+                // Steam 出售/撤单与执行器批量回执另行统计，不计入 M7 锁定 `applied_before`。
+                if value["mode"] == "apply"
+                    && value["source"] != "steam"
+                    && value["source"] != "executor"
+                    && value["kind"] != "executor"
+                    && ok
+                {
                     break 'scan true;
                 }
             }
