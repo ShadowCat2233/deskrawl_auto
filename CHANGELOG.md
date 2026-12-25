@@ -88,6 +88,7 @@ All notable changes to this project are documented here. The format follows [Kee
   - 窗口模式：独立的 Steam 登录窗口（官方登录页、独立 WebView2 数据目录、导航白名单、禁止新窗口），登录后自动读取两个会话 Cookie 并关闭。
   - 前端：新的“Steam”页（账号状态、库存筛选、行情、出售预览与二次确认、“最低价减 1”、挂单与撤单、市场设置）；背包详情新增“在 Steam 中查看行情”；回执页显示出售与撤单回执。
 - M8c-1 `deskrawl-exec-proto`（新 crate，`docs/executor-spec.md` 第 3 节）：进程内执行器的 4096 字节共享内存布局编解码（解码对任意输入不 panic）、命令与带原因的响应、宿主与组件的纯函数状态转换（序号只增不回绕、撤销与重复投递不执行）、背包摘要、`actions.json` 模型与校验、`Arm` 载荷。
+- M8c-3 执行器入口识别（`docs/executor-spec.md` 第 5 节）：`deskrawl-game` 新增库模块 `executor_entries`（由 `write_probe entries` 的结构规则迁移而来，规则不变；每条规则必须恰好一个候选，否则报带规则名的错误；代码摘要取磁盘上 GameAssembly.dll 方法入口的固定窗口，窗口内有基址重定位时拒绝）；`deskrawl-adapt generate` 同时输出 `data/actions.json`，识别失败时不输出并在输出中说明原因，退出码仍为 0；`pack`/`verify`/`inspect`/`diff` 把它作为可选 data 文件，`verify` 对其执行完整的 `actions.json` 校验。
 
 ### Changed
 
