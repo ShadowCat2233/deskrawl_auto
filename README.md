@@ -41,7 +41,7 @@
 | M6 | 桌面窗口与原创前端，发布 v0.1（只读） |
 | M7 | 锁定与解锁（搬移推迟） |
 | M8 | 托管自动化 |
-| M9 | Steam 行情、自动更新与发布流程 |
+| M9 | Steam 行情、自动更新与发布流程（行情部分预研后暂缓，见 [`docs/steam-spike.md`](docs/steam-spike.md)） |
 
 完整说明见 [`docs/roadmap.md`](docs/roadmap.md)，架构见 [`docs/architecture.md`](docs/architecture.md)，本机 API 见 [`docs/api.md`](docs/api.md)，隐私说明见 [`docs/privacy.md`](docs/privacy.md)。
 
@@ -113,7 +113,7 @@ Rules, settings, backups and logs stay in the local data folder (default `%LOCAL
 
 ### Roadmap
 
-M1 repository skeleton and local HTTP service → M2 data directory and atomic storage → M3 read-only game access → M4 adaptation package tooling → M5 rule engine and catalog → M6 desktop window and original frontend, v0.1 (read-only) → M7 lock and unlock (moving deferred) → M8 managed automation → M9 Steam market data, updater and release process.
+M1 repository skeleton and local HTTP service → M2 data directory and atomic storage → M3 read-only game access → M4 adaptation package tooling → M5 rule engine and catalog → M6 desktop window and original frontend, v0.1 (read-only) → M7 lock and unlock (moving deferred) → M8 managed automation → M9 Steam market data, updater and release process (market data is on hold after the spike, see [`docs/steam-spike.md`](docs/steam-spike.md)).
 
 See [`docs/roadmap.md`](docs/roadmap.md) for details (the specification documents are written in Chinese).
 

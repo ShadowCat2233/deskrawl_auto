@@ -70,6 +70,9 @@ All notable changes to this project are documented here. The format follows [Kee
   - `deskrawl-app`：`GET /api/v1/update`、`POST /api/v1/update/check`、`POST /api/v1/update/install`（需 `{saved:true}`）与 `POST /api/v1/window/hotkey-capture`；新错误码 `no_update`；SSE `update` 事件；state 新增 `update` 与 `shell`（托盘与老板键的状态）；设置 `update.repository`（默认空）、`update.auto_check`（默认关闭）、`window.close_to_tray`（默认关闭）、`hotkeys.toggle_window`（默认不注册）。
   - 窗口模式：托盘图标与菜单（显示/隐藏窗口、连接游戏、断开、刷新快照、退出），关闭窗口时可隐藏到托盘，老板键切换窗口显示（被占用时在状态中报告，不影响启动）。`--no-window` 模式不创建托盘、不注册热键。
   - 前端：设置页的更新卡片（状态、检查、确认后安装并重新启动）、窗口与托盘选项（关闭到托盘、老板键录制与清除、托盘与热键状态）与更新设置；日志新增“更新”“托盘与热键”分类。
+- M9b Steam 公开行情预研（`docs/steam-spike.md`）：规范指定的物品定义映射接口需要密钥，社区市场接口在本机持续限流，因此只交付预研结论与游戏侧的编号读取，行情功能待维护者决定路线（P-008）：
+  - `deskrawl-game`：`steam_app_id` 从应用清单读取 AppID（`installdir` 与目录名一致、`appid` 与文件名一致，否则不猜测）；物品目录新增 `steam_item_defs`（`SteamItemDefId`、`BlackMistSteamItemDefId`、`SteamRetired`，缓存 schema 升为 3）；序列化布局新增“不透明数组”（元素形状无法推导、元素数为 0 时可越过）；`steam_probe` 探针（文件路线与内存路线逐项核对）。
+  - `deskrawl-core`：`SteamItemDefs` 与 `ItemCatalog::steam_item_def`（黑雾物品只取黑雾编号，不回退）。
 
 ### Changed
 

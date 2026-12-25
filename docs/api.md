@@ -151,8 +151,8 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | GET/POST | `/api/v1/adapt/trust` | M4 | 信任库；`{action: add\|remove, key?}` |
 | GET/POST | `/api/v1/managed` | M8 | 托管页面数据与设置 |
 | POST | `/api/v1/managed/run`、`/pause`、`/stop`、`/reset` | M8 | 托管控制 |
-| POST | `/api/v1/market/quotes` | M9 | `{items}` → 公开行情 |
-| GET/POST | `/api/v1/market/settings` | M9 | `{currency_id}` |
+| POST | `/api/v1/market/quotes` | M9b | `{items}` → 公开行情；预研后暂缓，未实现（`steam-spike.md`、P-008） |
+| GET/POST | `/api/v1/market/settings` | M9b | `{currency_id}`；同上，未实现 |
 | GET | `/api/v1/auction/state` | M9 | 上架与出售状态 |
 | POST | `/api/v1/auction/preview`、`/start`、`/cancel` | M9 | 预览 / 202 |
 | POST | `/api/v1/steam/login`、`/logout` | M9 | 只能在独立窗口内登录；不接受账号密码参数 |
