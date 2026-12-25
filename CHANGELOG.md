@@ -88,6 +88,7 @@ All notable changes to this project are documented here. The format follows [Kee
   - 窗口模式：独立的 Steam 登录窗口（官方登录页、独立 WebView2 数据目录、导航白名单、禁止新窗口），登录后自动读取两个会话 Cookie 并关闭。
   - 前端：新的“Steam”页（账号状态、库存筛选、行情、出售预览与二次确认、“最低价减 1”、挂单与撤单、市场设置）；背包详情新增“在 Steam 中查看行情”；回执页显示出售与撤单回执。
 - M8c-1 `deskrawl-exec-proto`（新 crate，`docs/executor-spec.md` 第 3 节）：进程内执行器的 4096 字节共享内存布局编解码（解码对任意输入不 panic）、命令与带原因的响应、宿主与组件的纯函数状态转换（序号只增不回绕、撤销与重复投递不执行）、背包摘要、`actions.json` 模型与校验、`Arm` 载荷。
+- M8c-5 `deskrawl-managed` 自动执行（`docs/executor-spec.md` 第 6 节、`docs/managed-spec.md` 第 4 节）：设置 `auto_execute`（默认关闭，旧文档按关闭读入）；`ManagedBackend` 新增带默认实现的 `executor_status`、`perform`、`drag_confirmed`、`writes_allow_online`、`bulk_applied_before`；提交点之后条件全部满足时进入新状态 `ExecutingBulk`，否则留在 `AwaitingUser` 并写明原因；首次成功前只允许全部存入；`not_started` 暂停（连续 3 次停止），`failed`、`refused`、`unknown` 与调用出错停止，`unknown` 的回执要求用户检查游戏；核验对照执行器返回的件数，不一致只记警告；轮次回执记录每次执行与执行回执编号；模拟后端按批量方法的逐件规则建模，并对每一步 × 每类失败穷举注入。
 - M8c-3 执行器入口识别（`docs/executor-spec.md` 第 5 节）：`deskrawl-game` 新增库模块 `executor_entries`（由 `write_probe entries` 的结构规则迁移而来，规则不变；每条规则必须恰好一个候选，否则报带规则名的错误；代码摘要取磁盘上 GameAssembly.dll 方法入口的固定窗口，窗口内有基址重定位时拒绝）；`deskrawl-adapt generate` 同时输出 `data/actions.json`，识别失败时不输出并在输出中说明原因，退出码仍为 0；`pack`/`verify`/`inspect`/`diff` 把它作为可选 data 文件，`verify` 对其执行完整的 `actions.json` 校验。
 
 ### Changed
