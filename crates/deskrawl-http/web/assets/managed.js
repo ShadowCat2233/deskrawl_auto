@@ -7,6 +7,7 @@ export const MANAGED_STATUS_TEXT = {
   planning: "生成计划",
   executing: "锁定中",
   awaiting_user: "等待你操作",
+  executing_bulk: "自动执行中",
   verifying: "核验中",
   paused: "已暂停",
   rolling_back: "回滚中",
@@ -21,6 +22,10 @@ export const STOP_TEXT = {
   rollback_incomplete: "回滚未完成",
   critical: "严重错误：托管锁定的物品丢失",
   failed: "无法继续",
+  executor_not_started: "执行器连续未开始执行",
+  executor_failed: "自动执行失败",
+  executor_refused: "执行器拒绝执行",
+  executor_unknown: "执行结果未知，请在游戏中检查背包与仓库",
 };
 
 export const ROUND_OUTCOME_TEXT = {
@@ -43,7 +48,52 @@ export const AWAIT_TIMEOUT_MAX = 60;
 export const MAX_CYCLES = 10000;
 export const MAX_TIME_BUDGET = 10080;
 
-const ACTIVE = new Set(["checking", "observing", "planning", "executing", "awaiting_user", "verifying", "rolling_back"]);
+const ACTIVE = new Set([
+  "checking",
+  "observing",
+  "planning",
+  "executing",
+  "awaiting_user",
+  "executing_bulk",
+  "verifying",
+  "rolling_back",
+]);
+
+export const MANUAL_REASON_TEXT = {
+  auto_execute_off: "未开启自动执行（默认人工按按钮）",
+  online_not_allowed: "当前是在线角色：设置中未允许对在线角色写入",
+  first_apply_deposit_only: "本数据目录首次自动执行成功前只允许全部存入，分解与出售保持人工步骤（D-023）",
+  drag_not_confirmed: "本次会话尚未确认“没有在拖拽物品”",
+};
+
+export function executorStatusText(status) {
+  if (!status) {
+    return "未知";
+  }
+  if (status.status === "available") {
+    return "可用";
+  }
+  const reason = status.reason;
+  if (!reason) {
+    return "不可用";
+  }
+  if (reason.kind === "not_implemented") {
+    return "不可用：后端未实现执行器";
+  }
+  return `不可用：${reason.detail ?? reason.kind}`;
+}
+
+export function manualReasonText(manual) {
+  if (!manual) {
+    return null;
+  }
+  if (manual.kind === "executor_unavailable") {
+    const r = manual.reason;
+    const detail = r?.kind === "not_implemented" ? "后端未实现执行器" : (r?.detail ?? r?.kind ?? "未知原因");
+    return `执行器不可用：${detail}`;
+  }
+  return MANUAL_REASON_TEXT[manual.kind] ?? manual.kind;
+}
 
 export function managedStatusText(status) {
   return MANAGED_STATUS_TEXT[status] ?? status ?? "未知";
@@ -85,6 +135,7 @@ export function settingsFromInputs(inputs) {
   const settings = {
     action,
     salvage_rarity: action === "salvage" ? inputs.rarity || null : null,
+    auto_execute: Boolean(inputs.auto_execute),
     await_timeout_minutes: integer(inputs.timeout, "等待超时（分钟）", AWAIT_TIMEOUT_MIN, AWAIT_TIMEOUT_MAX),
     max_cycles: integer(inputs.cycles, "最多轮数", 0, MAX_CYCLES),
     time_budget_minutes: integer(inputs.budget, "运行时间上限（分钟）", 0, MAX_TIME_BUDGET),
@@ -145,7 +196,8 @@ export function roundReceiptTitle(receipt) {
   const outcome = round.outcome ? ROUND_OUTCOME_TEXT[round.outcome] ?? round.outcome : managedStatusText(receipt?.status);
   const locked = round.locked?.length ?? 0;
   const critical = receipt?.critical ? " · 严重" : "";
-  return `第 ${round.number ?? "?"} 轮 · ${outcome} · 锁定 ${locked} 件${critical}`;
+  const checkGame = receipt?.check_game ? " · 请检查游戏" : "";
+  return `第 ${round.number ?? "?"} 轮 · ${outcome} · 锁定 ${locked} 件${critical}${checkGame}`;
 }
 
 // 状态区的说明行：原因、停止结果、轮数。

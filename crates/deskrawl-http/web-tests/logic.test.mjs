@@ -377,6 +377,14 @@ describe("写操作", () => {
     assert.equal(batchOutcomeText("cancelled"), "已取消");
     assert.equal(persistenceText("persisted"), "游戏已开始保存");
     assert.equal(itemOutcomeText("future"), "future");
+    assert.equal(
+      receiptTitle({ kind: "executor", source: "executor", action: "deposit", mode: "apply", outcome: "ok" }),
+      "执行器 · 全部存入（应用）· 成功",
+    );
+    assert.equal(
+      receiptTitle({ kind: "executor", source: "executor", action: "salvage", mode: "test", outcome: "unknown" }),
+      "执行器 · 全部分解（测试）· 结果未知（请检查游戏）",
+    );
   });
 
   it("新错误码有固定文案", () => {

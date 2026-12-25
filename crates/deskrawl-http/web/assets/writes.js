@@ -43,8 +43,62 @@ export async function submit(api, path, body) {
   throw new Error("等待回执超时，请稍后在“回执”页查看。");
 }
 
-// 回执详情（逐项列出结果与前置检查）。
+// 回执详情（逐项列出结果与前置检查；支持 M7/Steam 回执与 M8c 执行器回执）。
 export function receiptView(receipt, { compact = false } = {}) {
+  if (receipt?.kind === "executor" || receipt?.source === "executor") {
+    const facts = [];
+    if (!compact) {
+      facts.push(`时间 ${formatTime(receipt.started_at)}`);
+      facts.push(`背包校验：${receipt.signature_checked_by === "host" ? "宿主前后只读核对" : receipt.signature_checked_by ?? "未知"}`);
+      facts.push(`在线允许：${receipt.allow_online ? "是" : "否"}`);
+      facts.push(`拖拽确认：${receipt.drag_confirmed ? "是" : "否"}`);
+      if (receipt.returned) {
+        facts.push(`返回值：(${receipt.returned[0]}, ${receipt.returned[1]})`);
+      }
+      if (receipt.component_version) {
+        facts.push(`组件版本：${receipt.component_version}`);
+      }
+      if (receipt.elapsed_us !== null && receipt.elapsed_us !== undefined) {
+        facts.push(`耗时：${receipt.elapsed_us} µs`);
+      }
+      if (receipt.unload_ok !== null && receipt.unload_ok !== undefined) {
+        facts.push(`Unload：${receipt.unload_ok ? "成功" : "失败"}`);
+      }
+      if (receipt.module_gone !== null && receipt.module_gone !== undefined) {
+        facts.push(`模块卸载：${receipt.module_gone ? "已消失" : "仍存在"}`);
+      }
+      if (receipt.backup) {
+        facts.push(`已备份存档 ${receipt.backup.files} 个文件（${receipt.backup.id}）`);
+      }
+    }
+    const checks = el("ol", { class: "receipt-items" });
+    for (const c of receipt.preconditions ?? []) {
+      checks.append(
+        el("li", {
+          data: { outcome: c.ok ? "ok" : "refused" },
+          text: `${c.check}：${c.ok ? "通过" : `未通过${c.detail ? `（${c.detail}）` : ""}`}`,
+        }),
+      );
+    }
+    return el(
+      "div",
+      { class: "receipt" },
+      el("p", { class: "receipt-title", data: { outcome: receipt.outcome }, text: receiptTitle(receipt) }),
+      receipt.check_game
+        ? el("p", { class: "banner banner-error", text: "结果未知：请立即在游戏中检查背包与仓库。" })
+        : null,
+      facts.length ? el("p", { class: "muted small", text: facts.join(" · ") }) : null,
+      receipt.before_signature || receipt.after_signature
+        ? el("p", {
+            class: "muted small",
+            text: `背包摘要：执行前 ${receipt.before_signature ?? "—"} → 执行后 ${receipt.after_signature ?? "—"}`,
+          })
+        : null,
+      receipt.detail ? el("p", { class: "banner banner-warn", text: receipt.detail }) : null,
+      receipt.exception ? el("p", { class: "banner banner-warn", text: `异常：${receipt.exception}` }) : null,
+      checks,
+    );
+  }
   const items = el("ol", { class: "receipt-items" });
   for (const item of receipt.items ?? []) {
     const failed = (item.preconditions ?? []).filter((c) => !c.ok && c.detail !== item.error);

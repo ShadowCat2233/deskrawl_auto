@@ -7,7 +7,10 @@ const PAGE = 50;
 const CATEGORIES = [
   { value: "", label: "全部分类" },
   { value: "rules", label: "规则" },
+  { value: "writes", label: "写入" },
   { value: "managed", label: "托管" },
+  { value: "executor", label: "执行器" },
+  { value: "steam", label: "Steam" },
   { value: "adapt", label: "适配" },
   { value: "settings", label: "设置" },
   { value: "update", label: "更新" },

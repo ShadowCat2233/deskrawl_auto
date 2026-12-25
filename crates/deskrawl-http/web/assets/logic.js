@@ -579,9 +579,25 @@ export function formatMinor(amount) {
 }
 
 const STEAM_ACTION_TEXT = { sell: "Steam 上架出售", cancel_listing: "Steam 撤销挂单" };
+const EXEC_ACTION_TEXT = { deposit: "全部存入", sell: "全部出售", salvage: "全部分解" };
+const EXEC_MODE_TEXT = { dry_run: "预演", test: "测试", apply: "应用" };
+const EXEC_OUTCOME_TEXT = {
+  ok: "成功",
+  no_op: "无变化",
+  not_started: "未开始执行",
+  failed: "失败",
+  unknown: "结果未知（请检查游戏）",
+  refused: "已拒绝",
+};
 
-// 回执标题，例如“应用锁定 1 项 · 成功”“Steam 上架出售 1 项 · 成功”。
+// 回执标题，例如“应用锁定 1 项 · 成功”“Steam 上架出售 1 项 · 成功”“执行器 · 全部存入（应用）· 成功”。
 export function receiptTitle(receipt) {
+  if (receipt?.kind === "executor" || receipt?.source === "executor") {
+    const action = EXEC_ACTION_TEXT[receipt.action] ?? receipt.action ?? "";
+    const mode = EXEC_MODE_TEXT[receipt.mode] ?? receipt.mode ?? "";
+    const outcome = EXEC_OUTCOME_TEXT[receipt.outcome] ?? receipt.outcome ?? "未知";
+    return `执行器 · ${action}（${mode}）· ${outcome}`;
+  }
   if (receipt?.source === "steam") {
     const action = STEAM_ACTION_TEXT[receipt.action] ?? `Steam ${receipt.action ?? ""}`;
     return `${action} ${receipt.items?.length ?? 0} 项 · ${batchOutcomeText(receipt.outcome)}`;

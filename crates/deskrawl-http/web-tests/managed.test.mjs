@@ -6,10 +6,12 @@ import { describe, it } from "node:test";
 
 import {
   awaitRemainingMinutes,
+  executorStatusText,
   isActive,
   itemText,
   managedActions,
   managedStatusText,
+  manualReasonText,
   previewLines,
   roundReceiptTitle,
   settingsFromInputs,
@@ -59,15 +61,27 @@ describe("managedActions", () => {
 
 describe("settingsFromInputs", () => {
   it("builds settings and clears the rarity unless salvaging", () => {
-    const { settings, errors } = settingsFromInputs({ action: "sell", rarity: "TierA", timeout: "10", cycles: "0", budget: "30" });
+    const { settings, errors } = settingsFromInputs({
+      action: "sell",
+      rarity: "TierA",
+      auto_execute: true,
+      timeout: "10",
+      cycles: "0",
+      budget: "30",
+    });
     assert.deepEqual(errors, []);
     assert.deepEqual(settings, {
       action: "sell",
       salvage_rarity: null,
+      auto_execute: true,
       await_timeout_minutes: 10,
       max_cycles: 0,
       time_budget_minutes: 30,
     });
+    assert.equal(
+      settingsFromInputs({ action: "deposit", timeout: "10", cycles: "0", budget: "0" }).settings.auto_execute,
+      false,
+    );
   });
 
   it("requires a rarity for salvage and checks ranges", () => {
@@ -138,6 +152,27 @@ describe("texts", () => {
       "第 1 轮 · 已暂停 · 锁定 0 件 · 严重",
     );
     assert.equal(roundReceiptTitle({ id: "managed-x", corrupt: "坏了" }), "回执损坏：managed-x");
+    assert.equal(
+      roundReceiptTitle({ status: "stopped", check_game: true, round: { number: 4, outcome: "stopped", locked: [] } }),
+      "第 4 轮 · 已停止 · 锁定 0 件 · 请检查游戏",
+    );
+    assert.equal(managedStatusText("executing_bulk"), "自动执行中");
+    assert.equal(isActive("executing_bulk"), true);
+    assert.equal(managedActions({ status: "executing_bulk" }).canPause, true);
+    assert.equal(executorStatusText({ status: "available" }), "可用");
+    assert.equal(
+      executorStatusText({ status: "unavailable", reason: { kind: "other", detail: "缺少 actions.json" } }),
+      "不可用：缺少 actions.json",
+    );
+    assert.match(manualReasonText({ kind: "drag_not_confirmed" }), /拖拽/);
+    assert.match(
+      manualReasonText({ kind: "executor_unavailable", reason: { kind: "not_implemented" } }),
+      /未实现/,
+    );
+    assert.deepEqual(stateLines({ stop: "executor_unknown", reason: null, cycles: 0, rounds: 1 }), [
+      "结果：执行结果未知，请在游戏中检查背包与仓库",
+      "本次已完成 0 轮，累计 1 轮",
+    ]);
     assert.deepEqual(stateLines({ stop: "cycle_limit", reason: null, cycles: 2, rounds: 5 }), [
       "结果：达到轮数上限",
       "本次已完成 2 轮，累计 5 轮",

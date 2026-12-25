@@ -10,9 +10,11 @@ import {
   MAX_CYCLES,
   MAX_TIME_BUDGET,
   awaitRemainingMinutes,
+  executorStatusText,
   itemText,
   managedActions,
   managedStatusText,
+  manualReasonText,
   previewLines,
   roundReceiptTitle,
   settingsFromInputs,
@@ -35,7 +37,7 @@ export function createManaged(ctx, root) {
       "p",
       { class: "banner" },
       el("span", {
-        text: "托管模式只读取游戏并锁定规则要保留的物品，然后提示你在游戏中按一次批量按钮；它不会模拟按键或点击，也不会替你按按钮。按完后托管会核验每件托管锁定的物品都还在。",
+        text: "托管模式只读取游戏并锁定规则要保留的物品。默认由你在游戏中亲自按批量按钮；仅当你确认风险并开启“自动执行”后，才会由进程内执行器在游戏主线程调用按钮对应方法。每次应用前都会自动备份游戏存档并生成回执。",
       }),
     ),
     el("div", { class: "settings-layout" }, el("div", {}, statusCard, previewCard), el("div", {}, settingsCard, roundsCard)),
@@ -80,6 +82,37 @@ export function createManaged(ctx, root) {
       },
       { kind: "danger-ghost", disabled: !actions.canRollback },
     );
+    const manualText = manualReasonText(state.manual);
+    const execText = executorStatusText(view.executor_status);
+    const execAvailable = view.executor_status?.status === "available";
+    const dragConfirmed = Boolean(view.drag_confirmed);
+    const checkGame = view.receipts?.some((r) => r?.check_game) || state.stop === "executor_unknown";
+    const dragButton = button(
+      dragConfirmed ? "撤销拖拽确认" : "确认未在拖拽物品",
+      (e) => command(e.currentTarget, "drag-confirm", { confirmed: !dragConfirmed }),
+      { kind: dragConfirmed ? "ghost" : "primary" },
+    );
+    const probeButton = button(
+      "预演执行器（Probe）",
+      async (e) => {
+        const res = await ctx.run(e.currentTarget, () =>
+          api.post("/managed/executor", {
+            action: view.settings.action,
+            rarity: view.settings.salvage_rarity ?? null,
+            mode: "dry_run",
+          }),
+        );
+        if (res) {
+          const detail = res.result?.detail ?? res.result?.outcome ?? "完成";
+          await confirmDialog({
+            title: "执行器预演结果",
+            body: [`结果：${res.result?.outcome ?? "未知"}`, detail, `回执：${res.result?.receipt ?? "无"}`],
+            confirmText: "知道了",
+          });
+        }
+      },
+      { kind: "ghost", disabled: !ctx.connected() },
+    );
     replace(
       statusCard,
       el("h2", { text: "托管状态" }),
@@ -88,8 +121,25 @@ export function createManaged(ctx, root) {
         {},
         el("span", { class: "status-pill", data: { status: state.status }, text: managedStatusText(state.status) }),
       ),
+      checkGame
+        ? el("p", {
+            class: "banner banner-error small",
+            text: "注意：上次自动执行结果未知，请立即在游戏中检查背包与仓库，确认后再重置。",
+          })
+        : null,
       view.step ? el("p", { class: "managed-step", text: view.step }) : null,
       remaining !== null ? el("p", { class: "muted small", text: `${remaining} 分钟内没有变化将自动暂停` }) : null,
+      manualText ? el("p", { class: "muted small", text: `本次未自动执行原因：${manualText}` }) : null,
+      el(
+        "p",
+        { class: execAvailable ? "small" : "muted small", text: `执行器状态：${execText}` },
+      ),
+      view.bulk_applied_before
+        ? null
+        : el("p", {
+            class: "muted small",
+            text: "本数据目录首次自动执行成功前只允许“全部存入”，分解与出售保持人工步骤（D-023）。",
+          }),
       ...stateLines(state).map((text) => el("p", { class: "muted small", text })),
       el(
         "div",
@@ -103,6 +153,16 @@ export function createManaged(ctx, root) {
         rollback,
         button("重置", (e) => command(e.currentTarget, "reset"), { kind: "ghost", disabled: !actions.canReset }),
       ),
+      el(
+        "div",
+        { class: "button-row" },
+        dragButton,
+        probeButton,
+      ),
+      el("p", {
+        class: "muted small",
+        text: dragConfirmed ? "本次会话已确认“没有在拖拽物品”。停止或断开游戏后需要重新确认。" : "开启自动执行前，每次托管会话需确认一次“没有在拖拽物品”（D-023）。",
+      }),
       ctx.connected() ? null : el("p", { class: "muted small", text: "连接游戏后才能开始托管。" }),
     );
   }
@@ -127,6 +187,8 @@ export function createManaged(ctx, root) {
     });
     const cycles = el("input", { type: "number", min: 0, max: MAX_CYCLES, step: 1, value: settings.max_cycles });
     const budget = el("input", { type: "number", min: 0, max: MAX_TIME_BUDGET, step: 1, value: settings.time_budget_minutes });
+    const autoExec = el("input", { type: "checkbox" });
+    autoExec.checked = Boolean(settings.auto_execute);
     const errors = el("div", { attrs: { "aria-live": "polite" } });
     function syncRarity() {
       // `.field` 的 display 会覆盖 hidden 属性。
@@ -142,13 +204,36 @@ export function createManaged(ctx, root) {
             const result = settingsFromInputs({
               action: action.value,
               rarity: rarity.value,
+              auto_execute: autoExec.checked,
               timeout: timeout.value,
               cycles: cycles.value,
               budget: budget.value,
             });
             replace(errors, ...result.errors.map((text) => el("p", { class: "banner banner-warn small", text })));
             if (result.errors.length) return;
-            const saved = await ctx.run(e.submitter, () => api.post("/managed", { settings: result.settings }));
+            const enablingAuto = !settings.auto_execute && result.settings.auto_execute;
+            let confirmRisk = false;
+            if (enablingAuto) {
+              const ok = await confirmDialog({
+                title: "开启自动执行风险确认（D-022）",
+                body: [
+                  "开启后，托管会在游戏主线程加载进程内组件并调用游戏批量按钮对应的方法（不做界面模拟输入）。",
+                  "进程内调用可能违反游戏服务条款并存在账号或存档风险；你确认已了解上述风险并自行承担。",
+                  "发布版默认关闭自动执行；每次实际执行前均会备份存档目录并写出执行回执，首次成功前仅允许“全部存入”。",
+                ],
+                confirmText: "我了解风险并开启",
+                danger: true,
+              });
+              if (!ok) {
+                autoExec.checked = false;
+                return;
+              }
+              confirmRisk = true;
+            }
+            const body = confirmRisk
+              ? { settings: result.settings, confirm_risk: true }
+              : { settings: result.settings };
+            const saved = await ctx.run(e.submitter, () => api.post("/managed", body));
             if (saved) {
               view = saved;
               render();
@@ -156,8 +241,9 @@ export function createManaged(ctx, root) {
           },
         },
       },
-      field("批量操作", action, "托管提示你在游戏中按的按钮"),
+      field("批量操作", action, "托管提示或自动执行的批量按钮"),
       rarityField,
+      field("自动执行批量动作（进程内执行器）", autoExec, "默认关闭。开启需二次风险确认（D-022）；在线角色同时受“允许对在线角色写入”控制"),
       field("等待超时（分钟）", timeout, "提示按按钮后，超过这段时间背包没有变化就暂停"),
       field("最多轮数", cycles, "0 表示不限"),
       field("运行时间上限（分钟）", budget, "0 表示不限"),
@@ -165,7 +251,7 @@ export function createManaged(ctx, root) {
       el("button", { type: "submit", class: "btn btn-primary", text: "保存设置", disabled: !editable }),
       editable ? null : el("p", { class: "muted small", text: "托管运行中不能修改设置，请先暂停。" }),
     );
-    for (const control of [action, rarity, timeout, cycles, budget]) {
+    for (const control of [action, rarity, autoExec, timeout, cycles, budget]) {
       control.disabled = !editable;
     }
     replace(
