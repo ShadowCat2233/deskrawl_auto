@@ -9,8 +9,9 @@ import { createAdapt } from "./view-adapt.js";
 import { createLogs } from "./view-logs.js";
 import { createReceipts } from "./view-receipts.js";
 import { createSettings } from "./view-settings.js";
+import { createManaged } from "./view-managed.js";
 
-const TABS = ["inventory", "rules", "adapt", "receipts", "logs", "settings"];
+const TABS = ["inventory", "rules", "managed", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
@@ -302,6 +303,8 @@ function handleEvent(name, data) {
     }
   } else if (name === "receipt") {
     notify("receipts");
+  } else if (name === "managed") {
+    notify("managed");
   } else if (name === "update") {
     store.update = data;
     notify("update");
@@ -326,6 +329,7 @@ async function start() {
   setupTabs();
   views.inventory = createInventory(ctx, document.getElementById("panel-inventory"));
   views.rules = createRules(ctx, document.getElementById("panel-rules"));
+  views.managed = createManaged(ctx, document.getElementById("panel-managed"));
   views.adapt = createAdapt(ctx, document.getElementById("panel-adapt"));
   views.receipts = createReceipts(ctx, document.getElementById("panel-receipts"));
   views.logs = createLogs(ctx, document.getElementById("panel-logs"));

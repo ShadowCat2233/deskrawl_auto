@@ -1119,6 +1119,15 @@ details.card > summary {
   gap: 1rem;
 }
 
+.managed-step {
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.preview-list li[data-critical="true"] {
+  color: var(--danger, #b42318);
+}
+
 .update-notes .notes {
   max-height: 14rem;
   overflow: auto;

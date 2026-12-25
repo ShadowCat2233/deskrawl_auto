@@ -471,6 +471,8 @@ fn scripts_avoid_html_injection_and_eval() {
         "view-logs.js",
         "view-settings.js",
         "view-receipts.js",
+        "view-managed.js",
+        "managed.js",
         "writes.js",
     ] {
         let response = server.send("GET", &format!("/assets/{name}"), &[]);
