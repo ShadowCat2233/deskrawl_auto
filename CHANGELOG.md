@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M12a / M12b 只读预研（结论入库，尚未实现生产功能）**：
+  - `docs/m12a-spike.md`：在线掉落预览的严格门禁（战斗区 `Combat` + `Playing` + `Online` + GM/WM 计划同对象且有效 + `ActiveMap` 一致 + 复制前后一致性重读，城镇残留直接忽略）、`RunPlan`/`RunWave`/`WaveLoot`/`PlanItem`/`PlanModifier`/`PlanEnemy` 未混淆字段模型、单件转换结算链（`baseItemId` 解析失败跳过、`rarity` 大小写敏感解析失败回退 `Common`、词条 `stat`/`type` 失败回退数值 0 枚举值并给警示、`qty` 为固定数量而非掉落件数）、`ItemCatalog` 与 `{baseItemId}.png` 图标缓存复用（路径先经 `is_valid_icon_asset` 校验）、复用 `CompiledRuleSet::active` + `evaluate` + `combine` 的纯显示规则高亮、2 秒定时刷新与不留本地存档约束。本地角色多轮实测确认 `Local` 模式战斗区不产生服务器 `RunPlan`；在线非空 `RunPlan` 实机字段列为首采补验项并内置核对统计。
+  - `docs/m12b-spike.md`：角色等级与 `CurrentXP`（`ObscuredInt`/`ObscuredLong`）解码与 `cit`/`gek` 等价升级经验公式重算、计划怪 `PlannedXP` 直接入账与非计划怪 float32 连乘公式（`XPGain` 汇总外部只读限制）、前置完成键集合的签名/调用关系识别与难度键格式、地图原生资产名免 `Object.GetName` 的 SSO 只读提取与自洽定位（81/81 实机命中）、入场材料字典 vs 格子求和口径与 `WorldDifficultyMask` 过滤、可选游戏处置日志结构与 1000 条上限/纯文本限制、全容器基线 + `uid` 首见集合的累计掉落去重建模与 `<数据目录>\runtime\map_efficiency.json` 校准存储口径。
+  - 新增纯只读示例 `crates/deskrawl-game/examples/m12_probe.rs`：只以 `0x1010`（`PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION`）打开进程并核对游戏路径，不写内存、不调用游戏函数、不模拟输入、不修改存档、不联网。
+
 - **M11b-3 剩余步骤（分区配置、预演/批量执行、备份回执与“仓库”页）**：
   - settings 文档（schema 1）新增 `storage.zones`（六类物品 → 目标页，默认全为第 0 页），支持乐观并发 `expected_revision` 与区块重置 `storage`。
   - 新接口：`GET /api/v1/storage`、`PUT /api/v1/storage/zones`、`POST /api/v1/storage/transfer/preview`（调用 `plan_transfer`，含 `plan_hash`）、`POST /api/v1/storage/transfer/execute`（确认与哈希门禁 → 首次单步限制 `first_transfer_single` → 完整存档目录备份（失败即 `cancelled`）→ 单任务内逐条复用单步 `MoveSlot` 与读回核对 → 任一步异常立即停止 → 写 `storage_transfer` 回执与 `receipt` 事件；满页剩余返回 `paused` 并提示暂停等待）与 `GET /api/v1/storage/receipts`；错误码新增 `first_transfer_single`（400）。`GameBackend` 新增只读 `storage_state()`。
