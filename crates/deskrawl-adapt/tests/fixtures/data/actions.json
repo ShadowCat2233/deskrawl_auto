@@ -25,7 +25,7 @@
     {
       "key": "storage_deposit_all",
       "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Locker" },
-      "method": { "token": 100663555, "static": false, "params": [], "returns": "Fixture.Counts" },
+      "method": { "token": 100663555, "static": false, "params": [], "returns": "System.ValueTuple<System.Int32,System.Int32>" },
       "rva": 28672,
       "code_sha256_16": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
       "receiver": {

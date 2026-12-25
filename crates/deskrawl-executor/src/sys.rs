@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
 };
@@ -62,14 +62,23 @@ static QUIET_PANICS: Once = Once::new();
 /// 高精度时钟的起点。
 static CLOCK_START: OnceLock<Instant> = OnceLock::new();
 
-/// DLL 入口。加载器锁下不做任何工作，只关闭线程通知（组件不需要线程挂接回调）。
+/// DLL 入口。加载器锁下尽量不做工作：附加时关闭线程通知，动态卸载时安全释放共享内存映射。
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
-pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> BOOL {
+pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         // SAFETY: module 是加载器传入的本模块句柄；DisableThreadLibraryCalls 在 DllMain 中调用是
         // 文档允许的，不获取其他锁。失败只意味着仍会收到线程通知，按设计忽略。
         unsafe { DisableThreadLibraryCalls(module as HMODULE) };
+    } else if reason == DLL_PROCESS_DETACH && reserved.is_null() {
+        // 仅在动态卸载（reserved 为空）时尝试释放共享内存视图与句柄；使用 try_lock 避免在
+        // 加载器锁下阻塞，进程退出（reserved 非空）时由操作系统回收。
+        let dropped = match SESSION.try_lock() {
+            Ok(mut guard) => guard.take(),
+            Err(TryLockError::Poisoned(p)) => p.into_inner().take(),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        drop(dropped);
     }
     1
 }
@@ -274,9 +283,19 @@ impl SharedView {
         );
     }
 
+    /// 分段读取共享内存，避开 `OFF_STATE` 改用原子 Acquire 加载，消除与宿主撤销 CAS 的数据竞争。
     fn copy_out(&self, local: &mut ShmBuf) {
-        // SAFETY: 视图至少 SHM_SIZE 字节；领取成功后宿主不再写入，复制期间没有并发写。
-        unsafe { ptr::copy_nonoverlapping(self.view.cast_const(), local.as_mut_ptr(), SHM_SIZE) };
+        // SAFETY: 两段范围都在视图内且与状态字段不重叠；状态字段单独通过 AtomicU32::load(Acquire) 读取。
+        unsafe {
+            ptr::copy_nonoverlapping(self.view.cast_const(), local.as_mut_ptr(), OFF_STATE);
+            ptr::copy_nonoverlapping(
+                self.view.add(OFF_STATE + 4).cast_const(),
+                local.as_mut_ptr().add(OFF_STATE + 4),
+                SHM_SIZE - OFF_STATE - 4,
+            );
+        }
+        let state = self.state().load(Ordering::Acquire);
+        local[OFF_STATE..OFF_STATE + 4].copy_from_slice(&state.to_le_bytes());
     }
 
     /// 写回除状态以外的全部字节，最后以 Release 顺序发布状态，宿主看到“完成”时响应一定已完整。
@@ -760,10 +779,13 @@ impl Il2cppRuntime for ProcessRuntime {
             return None;
         }
         // SAFETY: f 是运行时返回的有效字段信息指针。
-        let (flags, fclass, valuetype) = unsafe {
-            let fc = from_type(field_type(f));
-            (field_flags(f), fc, is_valuetype(class_ptr) != 0)
-        };
+        let (flags, ty, valuetype) =
+            unsafe { (field_flags(f), field_type(f), is_valuetype(class_ptr) != 0) };
+        if ty.is_null() {
+            return None;
+        }
+        // SAFETY: 已确认 ty 非空，是运行时返回的有效类型指针。
+        let fclass = unsafe { from_type(ty) };
         if flags & FIELD_ATTRIBUTE_STATIC == 0 {
             return None;
         }
@@ -827,11 +849,16 @@ impl Il2cppRuntime for ProcessRuntime {
         if !exc.is_null() {
             return InvokeResult::ManagedException(format_exception(format, exc));
         }
+        let get_class = ex.il2cpp_object_get_class;
+        let is_valuetype = ex.il2cpp_class_is_valuetype;
         let value = match ret {
             ReturnKind::Void => Value::Void,
             _ if result.is_null() => Value::Void,
             ReturnKind::Int32 => {
-                // SAFETY: 返回值是装箱的 Int32（签名已核对），拆箱得到指向 4 字节整数的指针。
+                if !is_boxed_valuetype(get_class, is_valuetype, result) {
+                    return InvokeResult::ManagedException("返回值不是值类型，拒绝拆箱".to_owned());
+                }
+                // SAFETY: 返回值是装箱的值类型（签名与运行时类均已核对），拆箱得到指向 4 字节整数的指针。
                 let p = unsafe { unbox(result) };
                 if p.is_null() {
                     Value::Void
@@ -841,7 +868,10 @@ impl Il2cppRuntime for ProcessRuntime {
                 }
             }
             ReturnKind::Int32Pair => {
-                // SAFETY: 返回值是装箱的 ValueTuple<Int32, Int32>，两个字段顺序排列共 8 字节。
+                if !is_boxed_valuetype(get_class, is_valuetype, result) {
+                    return InvokeResult::ManagedException("返回值不是值类型，拒绝拆箱".to_owned());
+                }
+                // SAFETY: 返回值是装箱的 ValueTuple<Int32, Int32>（签名与运行时类均已核对），两个字段顺序排列共 8 字节。
                 let p = unsafe { unbox(result) };
                 if p.is_null() {
                     Value::Void
@@ -965,6 +995,23 @@ impl Il2cppRuntime for ProcessRuntime {
         // 批量动作因此以 SignatureMismatch 拒绝，而不是在不核对背包的情况下执行。
         None
     }
+}
+
+fn is_boxed_valuetype(
+    get_class: Option<unsafe extern "C" fn(Ptr) -> Ptr>,
+    is_valuetype: Option<unsafe extern "C" fn(CPtr) -> u8>,
+    object: Ptr,
+) -> bool {
+    let (Some(get_class), Some(is_valuetype)) = (get_class, is_valuetype) else {
+        return false;
+    };
+    // SAFETY: object 是 il2cpp_runtime_invoke 返回的非空托管对象；类指针只交回运行时查询。
+    let class = unsafe { get_class(object) };
+    if class.is_null() {
+        return false;
+    }
+    // SAFETY: class 是运行时返回的非空类指针。
+    unsafe { is_valuetype(class.cast_const()) != 0 }
 }
 
 fn format_exception(

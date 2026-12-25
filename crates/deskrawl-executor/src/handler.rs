@@ -77,6 +77,22 @@ pub enum HandleReport {
     RespondFailed(ProtoError),
 }
 
+/// RAII 守卫：离开作用域时无条件清除 `in_progress`，避免异常或早退路径卡死重入保护。
+struct InProgressGuard<'a>(&'a mut ExecutorState);
+
+impl<'a> InProgressGuard<'a> {
+    fn enter(state: &'a mut ExecutorState) -> Self {
+        state.in_progress = true;
+        Self(state)
+    }
+}
+
+impl Drop for InProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_progress = false;
+    }
+}
+
 /// 处理共享内存中的一个请求：领取 → 校验截止时间与序号 → 执行 → 写响应。
 ///
 /// 执行部分用 `catch_unwind` 包住：任何 panic 都转成 `Failed/Internal` 响应并清除启用状态，
@@ -121,24 +137,24 @@ pub fn handle_request(
         Err(e) => return HandleReport::Skipped(SkipReason::Invalid(e)),
     };
     state.last_seq = claimed.seq;
-    state.in_progress = true;
+    let guard = InProgressGuard::enter(state);
 
     let unload = matches!(claimed.request.command, Command::Unload);
     let executed = catch_unwind(AssertUnwindSafe(|| {
-        execute(&claimed, &mut *rt, platform, &mut *state)
+        execute(&claimed, &mut *rt, platform, &mut *guard.0)
     }));
     let response = match executed {
         Ok(r) => r,
         Err(payload) => {
             // 执行到一半的状态不可信：清除启用状态，之后必须重新 Arm。
-            state.armed = None;
-            panic_response(&payload, state.threads)
+            guard.0.armed = None;
+            panic_response(&payload, guard.0.threads)
         }
     };
-    state.in_progress = false;
     if unload {
-        state.clear();
+        guard.0.clear();
     }
+    drop(guard);
 
     match component_respond(buf, &response) {
         Ok(seq) => HandleReport::Responded {
@@ -192,17 +208,24 @@ fn check_threads(
             ok: false,
         };
     };
-    let record = *state
-        .threads
-        .get_or_insert(ThreadRecord { callback, window });
-    let same = callback == window && record.callback == callback && record.window == window;
+    let same = match state.threads {
+        Some(record) => {
+            callback == window && record.callback == callback && record.window == window
+        }
+        None => callback == window,
+    };
     // 两个运行时查询都执行，便于诊断；只有全部为真才算主线程。
     let vm = rt.is_vm_thread();
     let attached = rt.thread_attached();
+    let ok = same && vm && attached;
+    // 仅在匹配成功后缓存线程对，避免首次偶发不匹配（如窗口尚未就绪）永久锁死会话。
+    if ok && state.threads.is_none() {
+        state.threads = Some(ThreadRecord { callback, window });
+    }
     ThreadCheck {
         callback,
         window,
-        ok: same && vm && attached,
+        ok,
     }
 }
 

@@ -302,9 +302,11 @@ fn type_names_are_compared_verbatim_in_il_format() {
 
     let mut w = World::new();
     runtime(&mut w);
+    w.rt.method_mut(VAULT_CLASS, DEPOSIT_TOKEN).return_type =
+        "System.ValueTuple<System.Int32, System.Int32>".to_owned();
     arm_refused_with(
         &mut w,
-        with_names("System.ValueTuple<System.Int32, System.Int32>", IL_NESTED),
+        with_names(IL_PAIR, IL_NESTED),
         ArmCheckError::ReturnType(ActionKey::StorageDepositAll),
     );
 

@@ -165,6 +165,13 @@ fn return_types_are_checked() {
     assert_field(&err, SELL, "method.returns");
     let err = reject(|v| entry(v, DEPOSIT)["method"]["returns"] = json!(""));
     assert_field(&err, DEPOSIT, "method.returns");
+    let err = reject(|v| entry(v, DEPOSIT)["method"]["returns"] = json!("Fixture.Pair"));
+    assert_field(&err, DEPOSIT, "method.returns");
+    let err = reject(|v| {
+        entry(v, DEPOSIT)["method"]["returns"] =
+            json!("System.ValueTuple<System.Int32, System.Int32>")
+    });
+    assert_field(&err, DEPOSIT, "method.returns");
 }
 
 #[test]

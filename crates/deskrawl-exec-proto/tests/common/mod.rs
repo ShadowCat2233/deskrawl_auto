@@ -41,7 +41,7 @@ pub fn actions_json() -> String {
     {
       "key": "storage_deposit_all",
       "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Vault" },
-      "method": { "token": 100663299, "static": false, "params": [], "returns": "Fixture.Pair" },
+      "method": { "token": 100663299, "static": false, "params": [], "returns": "System.ValueTuple<System.Int32,System.Int32>" },
       "rva": 12288,
       "code_sha256_16": "0123456789abcdef0123456789abcdef",
       "receiver": {

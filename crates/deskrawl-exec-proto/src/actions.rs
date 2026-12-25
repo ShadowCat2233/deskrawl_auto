@@ -24,6 +24,9 @@ pub const TYPE_INT32: &str = "System.Int32";
 /// 出售方法的返回类型全名（空类型）。
 pub const TYPE_VOID: &str = "System.Void";
 
+/// 存入方法的返回类型全名（两个 32 位整数的值元组，按 IL2CPP 写法逗号后无空格）。
+pub const TYPE_INT32_PAIR: &str = "System.ValueTuple<System.Int32,System.Int32>";
+
 /// 存档系统“忙”标志的字段类型全名。
 pub const TYPE_BOOLEAN: &str = "System.Boolean";
 
@@ -407,6 +410,14 @@ fn validate_entry(i: usize, entry: &ExecutorEntry, key: ActionKey) -> Result<(),
                     entry,
                     "method.returns",
                     "出售方法必须返回 System.Void",
+                ));
+            }
+            if key == ActionKey::StorageDepositAll && m.returns != TYPE_INT32_PAIR {
+                return Err(field_err(
+                    i,
+                    entry,
+                    "method.returns",
+                    "存入方法必须返回 System.ValueTuple<System.Int32,System.Int32>",
                 ));
             }
             if entry.receiver.is_none() {

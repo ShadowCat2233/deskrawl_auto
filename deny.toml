@@ -6,6 +6,11 @@ all-features = true
 targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
+ignore = [
+    # tao 0.34.8 的 Linux/BSD X11 空指针解引用漏洞（0.37.2 修复）。
+    # 本项目仅构建 Windows x64，不编译 X11 后端，不受影响。
+    { id = "RUSTSEC-2026-0717", reason = "Windows-only: tao X11 vulnerability does not affect x86_64-pc-windows-msvc" },
+]
 
 [licenses]
 allow = [

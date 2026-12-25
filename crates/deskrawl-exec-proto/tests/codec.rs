@@ -418,8 +418,8 @@ fn oversized_arm_payload_is_rejected_on_encode() {
     for e in &mut payload.entries {
         e.class.namespace = long.clone();
         e.class.name = long.clone();
-        if e.key == "storage_deposit_all" {
-            e.method.returns = long.clone();
+        if e.key == "salvage_all_by_rarity" {
+            e.method.params = vec![long.clone()];
         }
         if let Some(r) = &mut e.receiver {
             r.class.namespace = long.clone();

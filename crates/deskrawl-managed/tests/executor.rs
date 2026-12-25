@@ -1038,3 +1038,58 @@ fn every_read_fault_at_every_step_with_auto_execute() {
     }
     assert!(paused > 20, "暂停的组合太少：{paused}");
 }
+
+#[test]
+fn execute_bulk_stops_critical_if_locked_item_was_unlocked_before_perform() {
+    let mut game = SimGame::standard();
+    let mut m = machine(BulkAction::Salvage, 1);
+    run(&mut m, &game);
+    drive_until(&mut m, &mut game, at(Status::ExecutingBulk));
+    // 模拟在进入 ExecutingBulk 后、调用 perform 前，保留装备的锁定标志被意外解开。
+    // inventory_signature 不包含 locked 位，因此必须靠 execute_bulk 逐项核对锁定位才能拦住。
+    let locked_index = m.state.round.as_ref().unwrap().locked[0].item.index;
+    game.inventory.get_mut(&locked_index).unwrap().locked = false;
+    let receipts = drive(&mut m, &mut game);
+    assert_eq!(m.state.status, Status::Stopped);
+    assert_eq!(m.state.stop, Some(StopOutcome::Critical));
+    assert!(
+        game.performs.is_empty(),
+        "保留物品被解锁时绝不能调用 perform"
+    );
+    assert_eq!(last_round(&receipts).outcome, Some(RoundOutcome::Critical));
+}
+
+#[test]
+fn restart_after_noop_bulk_verifies_without_calling_perform_again() {
+    let mut game = SimGame::standard();
+    let mut m = machine(BulkAction::Deposit, 1);
+    run(&mut m, &game);
+    drive_until(&mut m, &mut game, at(Status::ExecutingBulk));
+    // 构造一次 NoOp 结果（背包摘要不变）并停留在 ExecutingBulk 前的保存点上。
+    let round = m.state.round.as_mut().unwrap();
+    let sig = round.commit.as_ref().unwrap().signature.clone();
+    round.bulk.push(deskrawl_managed::BulkAttempt {
+        at: "t0".to_owned(),
+        action: BulkAction::Deposit,
+        rarity: None,
+        mode: BulkMode::Apply,
+        outcome: Some(BulkOutcome::NoOp),
+        returned: Some((0, 0)),
+        before_signature: Some(sig.clone()),
+        after_signature: Some(sig),
+        exception: None,
+        detail: Some("无变化".to_owned()),
+        receipt: Some("exec-noop-1".to_owned()),
+    });
+    let restored = restore_state(m.state.clone(), "later");
+    assert_eq!(restored.status, Status::Paused);
+    let mut m = Machine::new(m.settings.clone(), restored);
+    run(&mut m, &game);
+    let receipts = drive(&mut m, &mut game);
+    assert_eq!(m.state.stop, Some(StopOutcome::CycleLimit));
+    assert!(
+        game.performs.is_empty(),
+        "已有 NoOp 记录时重启恢复不得二次调用 perform"
+    );
+    assert_eq!(last_round(&receipts).outcome, Some(RoundOutcome::Completed));
+}

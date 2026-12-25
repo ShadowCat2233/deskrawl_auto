@@ -663,6 +663,15 @@ impl Machine {
         }
         let round = self.state.round.as_ref().filter(|r| r.outcome.is_none());
         match round {
+            // 若已有 Ok/NoOp 执行记录（例如 NoOp 后在 Verifying 前重启），直接核验，避免二次调用 perform。
+            Some(r)
+                if r.commit.is_some()
+                    && r.bulk.iter().any(|a| {
+                        matches!(a.outcome, Some(BulkOutcome::Ok | BulkOutcome::NoOp))
+                    }) =>
+            {
+                self.set(Status::Verifying, now, report);
+            }
             // 已过提交点：重新判断是否自动执行（暂停期间设置或执行器状态可能变化）。
             Some(r) if r.commit.is_some() => self.route_commit(obs, backend, now, report),
             Some(_) => self.set(Status::Planning, now, report),
@@ -1093,13 +1102,39 @@ impl Machine {
             }
         };
         let signature = inventory_signature(inventory);
-        let Some((round_id, commit, rarity)) = self.state.round.as_ref().and_then(|r| {
-            let rarity = r.plan.as_ref().and_then(|p| p.rarity.clone());
-            r.commit.clone().map(|c| (r.id.clone(), c, rarity))
-        }) else {
+        let Some((round_id, commit, rarity, already_done, unlocked_count)) =
+            self.state.round.as_ref().and_then(|r| {
+                let rarity = r.plan.as_ref().and_then(|p| p.rarity.clone());
+                let already_done = r
+                    .bulk
+                    .iter()
+                    .any(|a| matches!(a.outcome, Some(BulkOutcome::Ok | BulkOutcome::NoOp)));
+                let find = |index: u32| inventory.slots.iter().find(|s| s.index == index);
+                // 执行前逐项核对保留物品仍在原格且保持锁定（inventory_signature 不含锁定位）。
+                let unlocked_count = r
+                    .locked
+                    .iter()
+                    .filter(|rec| {
+                        !find(rec.item.index).is_some_and(|s| rec.item.same_as(s) && slot_locked(s))
+                    })
+                    .count();
+                r.commit
+                    .clone()
+                    .map(|c| (r.id.clone(), c, rarity, already_done, unlocked_count))
+            })
+        else {
             self.set(Status::Observing, now, report);
             return;
         };
+        // 若本轮已有 Ok/NoOp 执行记录（如 NoOp 后重启），绝不二次调用 perform，直接进入核验。
+        if already_done {
+            report.note(
+                "verify",
+                "本轮已有已完成的批量执行记录：不再重复执行，直接核验".to_owned(),
+            );
+            self.set(Status::Verifying, now, report);
+            return;
+        }
         // 背包已不是提交时的样子（用户自己按了按钮，或重启前的执行已生效）：不再执行，直接核验，
         // 这样同一轮绝不会执行两次。
         if signature != commit.signature {
@@ -1108,6 +1143,19 @@ impl Machine {
                 "执行前背包已变化：不再自动执行，直接核验".to_owned(),
             );
             self.set(Status::Verifying, now, report);
+            return;
+        }
+        // 任何本轮保留物品在执行前被解锁或移走，必须立即停止，防止随后的分解/出售销毁保留物品。
+        if unlocked_count > 0 {
+            self.stop(
+                StopOutcome::Critical,
+                RoundOutcome::Critical,
+                format!(
+                    "严重错误：执行前发现 {unlocked_count} 件托管锁定的保留物品已不在原位或已解锁，已中止批量执行"
+                ),
+                now,
+                report,
+            );
             return;
         }
         // 提交后条件可能变化（执行器被卸载、在线状态变化等）：不满足就退回人工步骤。

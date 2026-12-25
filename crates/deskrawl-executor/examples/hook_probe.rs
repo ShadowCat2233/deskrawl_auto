@@ -865,10 +865,20 @@ mod sys {
             self.state_atomic().load(Ordering::Acquire)
         }
 
+        /// 分段读取共享内存，避开 `OFF_STATE` 改用原子 Acquire 加载，消除数据竞争。
         pub fn snapshot(&self) -> ShmBuf {
             let mut out = [0u8; SHM_SIZE];
-            // SAFETY: 视图至少 SHM_SIZE 字节；只在组件不写的状态下取快照用于解码或开始请求。
-            unsafe { ptr::copy_nonoverlapping(self.view.cast_const(), out.as_mut_ptr(), SHM_SIZE) };
+            // SAFETY: 两段范围都在视图内且与状态字段不重叠；状态字段单独通过原子 Acquire 读取。
+            unsafe {
+                ptr::copy_nonoverlapping(self.view.cast_const(), out.as_mut_ptr(), OFF_STATE);
+                ptr::copy_nonoverlapping(
+                    self.view.add(OFF_STATE + 4).cast_const(),
+                    out.as_mut_ptr().add(OFF_STATE + 4),
+                    SHM_SIZE - OFF_STATE - 4,
+                );
+            }
+            let state = self.state_atomic().load(Ordering::Acquire);
+            out[OFF_STATE..OFF_STATE + 4].copy_from_slice(&state.to_le_bytes());
             out
         }
 

@@ -390,3 +390,16 @@ fn arm_error_text_contains_no_values() {
         assert!(!text.contains(&value), "{text} 含有 {value}");
     }
 }
+
+#[test]
+fn thread_mismatch_is_not_cached_before_first_match() {
+    let mut w = World::new();
+    w.platform.window_tid.set(Some(MAIN_TID + 5));
+    let (_, first) = w.run(Command::Probe);
+    assert_eq!(first.outcome, refused(RefusedReason::ThreadMismatch));
+    // 窗口线程恢复正常后，应重新核对并通过，不能被首次不匹配永久缓存锁死。
+    w.platform.window_tid.set(Some(MAIN_TID));
+    let (_, second) = w.run(Command::Probe);
+    assert_eq!(second.outcome, Outcome::Ok);
+    assert!(second.main_thread_ok);
+}
