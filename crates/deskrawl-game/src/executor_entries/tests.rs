@@ -84,7 +84,14 @@ fn record(
         is_static,
         params: params.iter().map(|p| (*p).to_owned()).collect(),
         returns: returns.to_owned(),
+        runtime_params: params.iter().map(|p| runtime_form(p)).collect(),
+        runtime_returns: runtime_form(returns),
     }
+}
+
+/// 夹具里的类型名都不含反引号与嵌套泛型定义，显示写法到运行时写法只差分隔符。
+fn runtime_form(display: &str) -> String {
+    display.replace(", ", ",").replace('+', ".")
 }
 
 fn scrap_method() -> MethodRecord {
@@ -421,7 +428,12 @@ fn discovers_all_three_entries() {
     let deposit = &found.deposit.entry;
     assert_eq!(deposit.key, "storage_deposit_all");
     assert_eq!(deposit.method.token, 0x0600_0301, "不能选中“全部取出”");
-    assert_eq!(deposit.method.returns, DEPOSIT_RETURN);
+    // 规则按显示写法匹配，写入 actions.json 的是 il2cpp_type_get_name 写法。
+    assert_eq!(
+        deposit.method.returns,
+        "System.ValueTuple<System.Int32,System.Int32>"
+    );
+    assert_ne!(deposit.method.returns, DEPOSIT_RETURN);
     assert_eq!(deposit.receiver.as_ref().unwrap().static_field, "Instance");
     assert_eq!(deposit.code_sha256_16, code_digest_hex(&window(3)).unwrap());
 }
@@ -441,6 +453,79 @@ fn diagnostics_match_probe_output() {
     );
     assert!(found.sell.reads_save_system);
     assert!(!found.salvage.reads_save_system && !found.deposit.reads_save_system);
+}
+
+fn fixture_read() -> SaveBusyRead {
+    save_busy_read(
+        Some(GAME_IMAGE.to_owned()),
+        "Fixture",
+        "Archivist",
+        false,
+        "Instance",
+        0x31,
+    )
+    .unwrap()
+}
+
+#[test]
+fn save_busy_read_is_built_from_structural_facts() {
+    let read = fixture_read();
+    assert_eq!(read.class.image, GAME_IMAGE);
+    assert_eq!(read.class.namespace, "Fixture");
+    assert_eq!(read.class.name, "Archivist");
+    assert_eq!(read.static_field, "Instance");
+    assert_eq!(read.field_offset, 0x31);
+    // 全局命名空间合法。
+    let global = save_busy_read(
+        Some(GAME_IMAGE.to_owned()),
+        "",
+        "Archivist",
+        false,
+        "Instance",
+        0x31,
+    )
+    .unwrap();
+    assert_eq!(global.class.namespace, "");
+}
+
+#[test]
+fn save_busy_read_rejects_unresolvable_facts() {
+    let image = || Some(GAME_IMAGE.to_owned());
+    let cases = [
+        save_busy_read(image(), "Fixture", "Archivist", true, "Instance", 0x31),
+        save_busy_read(None, "Fixture", "Archivist", false, "Instance", 0x31),
+        save_busy_read(image(), "Fixture", "Archivist", false, "Instance", 0),
+        save_busy_read(
+            image(),
+            "Fixture",
+            "Archivist",
+            false,
+            "Instance",
+            u64::from(MAX_FIELD_OFFSET),
+        ),
+        save_busy_read(image(), "Fixture", "Archivist", false, "Instance", 1 << 40),
+        save_busy_read(image(), "Fixture", "", false, "Instance", 0x31),
+        save_busy_read(image(), "Fixture", "Archivist", false, "", 0x31),
+    ];
+    for (i, case) in cases.into_iter().enumerate() {
+        let reason = case.expect_err(&format!("第 {i} 个应被拒绝"));
+        assert!(!reason.is_empty());
+    }
+}
+
+#[test]
+fn actions_file_carries_reads_when_found() {
+    let (catalog, fake) = world();
+    let mut found = run(&catalog, &fake).unwrap();
+    assert!(found.reads.is_none() && found.reads_skipped.is_none());
+    assert!(found.to_actions_file().unwrap().reads.is_none());
+    found.reads = Some(Reads {
+        save_busy: fixture_read(),
+    });
+    let file = found.to_actions_file().unwrap();
+    assert_eq!(file.reads, found.reads);
+    let parsed = ActionsFile::parse(file.to_json_pretty().unwrap().as_bytes()).unwrap();
+    assert_eq!(parsed.reads.unwrap().save_busy, fixture_read());
 }
 
 #[test]

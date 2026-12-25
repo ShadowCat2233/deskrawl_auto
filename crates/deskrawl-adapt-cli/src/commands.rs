@@ -158,10 +158,21 @@ fn generate(game: &Path, out: &Path, id: Option<String>, revision: u64) -> Resul
     );
     // 识别失败不是生成失败：只读与锁定所需的 data 已写出，因此说明原因后仍以 0 退出。
     match (&generated.data.actions, &generated.actions_skipped) {
-        (Some(actions), _) => println!(
-            "  actions.json：已生成并通过校验（{} 个执行器入口）",
-            actions.executor.len()
-        ),
+        (Some(actions), _) => {
+            println!(
+                "  actions.json：已生成并通过校验（{} 个执行器入口）",
+                actions.executor.len()
+            );
+            // 不打印读取规则的具体值（类型名、偏移），只说明有没有。
+            match (&actions.reads, &generated.reads_skipped) {
+                (Some(_), _) => println!("    reads.save_busy：已生成"),
+                (None, Some(reason)) => {
+                    println!("    reads：未生成，存档系统“忙”标志识别失败：{reason}");
+                    println!("    缺少 reads 时执行器会拒绝 Arm，批量动作不可用。");
+                }
+                (None, None) => println!("    reads：未生成"),
+            }
+        }
         (None, Some(reason)) => {
             println!("  actions.json：未生成，执行器入口识别失败：{reason}");
             println!("    只读与锁定功能不受影响；游戏更新后可重新生成。");

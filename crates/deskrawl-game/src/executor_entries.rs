@@ -19,14 +19,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use deskrawl_exec_proto::{
     ACTIONS_SCHEMA, ActionKey, ActionsError, ActionsFile, CODE_DIGEST_LEN, ClassRef, ExecutorEntry,
-    MethodSig, ReceiverRef, TYPE_INT32, TYPE_VOID, code_digest_hex,
+    MAX_FIELD_OFFSET, MethodSig, Reads, ReceiverRef, SaveBusyRead, TYPE_INT32, TYPE_VOID,
+    code_digest_hex,
 };
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
+use crate::auxiliary::identify_save_system;
 use crate::code::method_addresses;
 use crate::error::GameError;
+use crate::identify::{LogicalTypes, identify};
 use crate::model::GameModel;
 use crate::pe::{RuntimeFunction, function_containing};
+use crate::write::identify_save_fields;
 
 /// 建立方法目录的镜像：调用目标可能落在这些镜像的方法上（与 `write_probe` 的索引范围相同）。
 pub const IMAGES: [&str; 5] = [
@@ -185,10 +189,14 @@ pub struct ExecutorEntries {
     pub deposit_callers: Vec<String>,
     /// 三个入口共同调用的静态格子检查的签名（诊断）。
     pub common_slot_checks: Vec<String>,
+    /// 组件自己读取的规则（`actions.json` 的 `reads`）；识别失败时为 `None`。
+    pub reads: Option<Reads>,
+    /// `reads` 没有生成的原因；生成了时为 `None`。
+    pub reads_skipped: Option<String>,
 }
 
 impl ExecutorEntries {
-    /// 转换为 `actions.json`，并按 `executor-spec.md` 第 3.5 节完整校验。
+    /// 转换为 `actions.json`，并按 `executor-spec.md` 第 3.5 节与第 7 节完整校验。
     pub fn to_actions_file(&self) -> Result<ActionsFile, ActionsError> {
         let file = ActionsFile {
             schema: ACTIONS_SCHEMA,
@@ -197,6 +205,7 @@ impl ExecutorEntries {
                 self.sell.entry.clone(),
                 self.deposit.entry.clone(),
             ],
+            reads: self.reads.clone(),
         };
         file.validate()?;
         Ok(file)
@@ -211,11 +220,92 @@ impl TryFrom<&ExecutorEntries> for ActionsFile {
     }
 }
 
-/// 从已加载的游戏文件识别三个入口。任一规则的候选不是恰好一个就返回错误。
+/// 从已加载的游戏文件识别三个入口与 `reads`。任一入口规则的候选不是恰好一个就返回错误；
+/// `reads` 识别失败只记录原因（`actions.json` 仍合法，但执行器会在 `Arm` 时拒绝）。
 pub fn discover_executor_entries(model: &GameModel) -> Result<ExecutorEntries, EntriesError> {
+    let logical = identify(model)?;
+    discover_executor_entries_with(model, &logical)
+}
+
+/// 同 [`discover_executor_entries`]，复用调用方已有的逻辑类型识别结果。
+pub fn discover_executor_entries_with(
+    model: &GameModel,
+    logical: &LogicalTypes,
+) -> Result<ExecutorEntries, EntriesError> {
     let catalog = Catalog::build(model)?;
     let view = ModelView::new(model, &catalog)?;
-    discover(&catalog, &view)
+    let mut entries = discover(&catalog, &view)?;
+    match discover_save_busy_read(model, logical) {
+        Ok(read) => {
+            entries.reads = Some(Reads { save_busy: read });
+        }
+        Err(reason) => entries.reads_skipped = Some(reason),
+    }
+    // reads 本身也要能通过校验；不合格时宁可不写 reads，也不写出无法加载的 actions.json。
+    if let Err(e) = entries.to_actions_file() {
+        entries.reads = None;
+        entries.reads_skipped = Some(format!("reads 不符合 actions.json 规则：{e}"));
+        entries.to_actions_file()?;
+    }
+    Ok(entries)
+}
+
+/// 存档系统“忙”标志的读取规则：存档系统按 `auxiliary` 的结构规则唯一识别，“忙”字段与锁定写入
+/// 的前置检查用同一条结构规则（`write::pick_busy`）。失败时返回人类可读的原因。
+pub fn discover_save_busy_read(
+    model: &GameModel,
+    logical: &LogicalTypes,
+) -> Result<SaveBusyRead, String> {
+    let save = identify_save_system(model, logical).map_err(|e| e.to_string())?;
+    let fields = identify_save_fields(model, logical, &save).map_err(|e| e.to_string())?;
+    let md = model.metadata();
+    let image = md
+        .image_name_of(save.index)
+        .map_err(|e| e.to_string())?
+        .map(str::to_owned);
+    save_busy_read(
+        image,
+        &save.namespace,
+        &save.name,
+        md.declaring_type_of(save.index).is_some(),
+        &save.static_field.name,
+        fields.busy.offset,
+    )
+}
+
+/// 由识别结果组装读取规则，并做组件能否在进程内解析的检查。
+pub(crate) fn save_busy_read(
+    image: Option<String>,
+    namespace: &str,
+    name: &str,
+    nested: bool,
+    static_field: &str,
+    busy_offset: u64,
+) -> Result<SaveBusyRead, String> {
+    // 组件按“镜像、命名空间、类型名”调用 il2cpp_class_from_name，嵌套类型解析不到。
+    if nested {
+        return Err("存档系统是嵌套类型，进程内无法按命名空间与类型名解析".to_owned());
+    }
+    let image = image.ok_or("存档系统不属于任何程序集镜像")?;
+    let field_offset = u32::try_from(busy_offset)
+        .ok()
+        .filter(|o| *o != 0 && *o < MAX_FIELD_OFFSET)
+        .ok_or("“忙”标志的偏移超出对象内偏移的合理范围")?;
+    let read = SaveBusyRead {
+        class: ClassRef {
+            image,
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        },
+        static_field: static_field.to_owned(),
+        field_offset,
+    };
+    Reads {
+        save_busy: read.clone(),
+    }
+    .validate()
+    .map_err(|e| e.to_string())?;
+    Ok(read)
 }
 
 // ---- 规则层：只依赖方法目录与 [`GameView`]，测试用虚构数据驱动 ----
@@ -235,10 +325,14 @@ pub(crate) struct MethodRecord {
     pub(crate) token: u32,
     /// 是否静态。
     pub(crate) is_static: bool,
-    /// 参数类型全名。
+    /// 参数类型全名（显示写法，识别规则按它匹配）。
     pub(crate) params: Vec<String>,
-    /// 返回类型全名。
+    /// 返回类型全名（显示写法）。
     pub(crate) returns: String,
+    /// 参数类型全名（`il2cpp_type_get_name` 写法，写入 `actions.json`）。
+    pub(crate) runtime_params: Vec<String>,
+    /// 返回类型全名（`il2cpp_type_get_name` 写法，写入 `actions.json`）。
+    pub(crate) runtime_returns: String,
 }
 
 impl MethodRecord {
@@ -436,6 +530,8 @@ pub(crate) fn discover(
         )?,
         deposit_callers,
         common_slot_checks,
+        reads: None,
+        reads_skipped: None,
     };
     // 不合格的识别结果不能写成 actions.json，这里就拒绝，调用方拿到的总是可用结果。
     entries.to_actions_file()?;
@@ -564,11 +660,12 @@ fn build_entry(
         entry: ExecutorEntry {
             key: rule.as_str().to_owned(),
             class,
+            // 组件用 il2cpp_type_get_name 逐字比较，这里必须写运行时写法而不是显示写法。
             method: MethodSig {
                 token: method.token,
                 is_static: method.is_static,
-                params: method.params.clone(),
-                returns: method.returns.clone(),
+                params: method.runtime_params.clone(),
+                returns: method.runtime_returns.clone(),
             },
             rva: code.rva,
             code_sha256_16: digest,
@@ -682,14 +779,21 @@ fn method_record(model: &GameModel, global: u32, image: &str) -> Result<MethodRe
         .ok_or_else(|| GameError::InvalidMetadata {
             reason: format!("方法 {global} 没有声明类型"),
         })?;
-    let params = md
-        .method_parameters(method)
+    let parameters = md.method_parameters(method);
+    let params = parameters
         .iter()
         .map(|p| model.type_name_by_index(p.type_index))
         .collect::<Result<Vec<_>, _>>()?;
-    let returns = match method.return_type {
-        Some(t) => model.type_name_by_index(t)?,
-        None => TYPE_VOID.to_owned(),
+    let runtime_params = parameters
+        .iter()
+        .map(|p| model.runtime_type_name_by_index(p.type_index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (returns, runtime_returns) = match method.return_type {
+        Some(t) => (
+            model.type_name_by_index(t)?,
+            model.runtime_type_name_by_index(t)?,
+        ),
+        None => (TYPE_VOID.to_owned(), TYPE_VOID.to_owned()),
     };
     Ok(MethodRecord {
         image: image.to_owned(),
@@ -700,6 +804,8 @@ fn method_record(model: &GameModel, global: u32, image: &str) -> Result<MethodRe
         is_static: method.is_static(),
         params,
         returns,
+        runtime_params,
+        runtime_returns,
     })
 }
 

@@ -76,6 +76,9 @@ pub struct GeneratedPackage {
     pub data: AdaptationData,
     /// 尝试识别执行器入口但没有生成 `actions.json` 时的原因；生成了或没有尝试识别时为 `None`。
     pub actions_skipped: Option<String>,
+    /// 生成了 `actions.json` 但其中没有 `reads` 时的原因（`docs/executor-spec.md` 第 7 节）；
+    /// 没有 `reads` 的 `actions.json` 会在 `Arm` 时被执行器拒绝。
+    pub reads_skipped: Option<String>,
 }
 
 /// 默认包 ID：`deskrawl-<build 或 local>-<metadata SHA-256 前 12 位>`。
@@ -102,19 +105,26 @@ pub fn generate(
     let mut data = AdaptationData::from_game(&layouts).map_err(|reason| AdaptError::Pack {
         reason: format!("生成的布局不符合第 8 节：{reason}"),
     })?;
-    let actions = entries
-        .map_err(|e| e.to_string())
-        .and_then(|found| found.to_actions_file().map_err(|e| e.to_string()));
+    // reads 识别失败不影响入口：actions.json 照常输出，只是不带 reads，原因单独报告。
+    let mut reads_skipped = None;
+    let actions = entries.map_err(|e| e.to_string()).and_then(|found| {
+        reads_skipped = found.reads_skipped.clone();
+        found.to_actions_file().map_err(|e| e.to_string())
+    });
     let skipped = match actions {
         Ok(file) => {
             data.actions = Some(file);
             None
         }
-        Err(reason) => Some(reason),
+        Err(reason) => {
+            reads_skipped = None;
+            Some(reason)
+        }
     };
     let build = deskrawl_game::steam_build_id(game_dir).unwrap_or_default();
     let mut package = build_package(data, layouts.game_files, build, options)?;
     package.actions_skipped = skipped;
+    package.reads_skipped = reads_skipped;
     Ok(package)
 }
 
@@ -187,6 +197,7 @@ pub fn build_package(
         manifest,
         data,
         actions_skipped: None,
+        reads_skipped: None,
     })
 }
 

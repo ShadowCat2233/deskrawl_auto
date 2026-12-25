@@ -1,13 +1,15 @@
-//! `Arm` 的进程内核对（`docs/executor-spike.md` 第 4.3 节第 2–5 步）。
+//! `Arm` 的进程内核对（`docs/executor-spike.md` 第 4.3 节第 2–5 步，`docs/executor-spec.md` 第 7 节）。
 //!
 //! 错误文本只写检查项与逻辑名，不含地址、token 或摘要的值：它会进入响应的异常文本，
 //! 再由宿主写入回执，而回执不得含地址与偏移。
 
 use std::fmt;
 
-use deskrawl_exec_proto::{ActionKey, ArmPayload, CODE_DIGEST_LEN, ExecutorEntry, code_digest_hex};
+use deskrawl_exec_proto::{
+    ActionKey, ArmPayload, CODE_DIGEST_LEN, ExecutorEntry, Reads, code_digest_hex,
+};
 
-use crate::runtime::{Il2cppRuntime, Platform};
+use crate::runtime::{Il2cppRuntime, Platform, SaveBusyRule};
 use crate::state::{ArmedSet, ResolvedEntry, ResolvedReceiver};
 
 /// 核对失败的具体检查项；带逻辑名的变体指出是哪个条目。
@@ -49,15 +51,34 @@ pub enum ArmCheckError {
     ReceiverFieldMissing(ActionKey),
     /// 接收对象的静态字段类型不是声明类型自身。
     ReceiverFieldType(ActionKey),
+    /// 载荷没有 `reads`：组件无法自己确认存档系统不忙。
+    ReadsMissing,
+    /// 存档系统类型找不到。
+    SaveBusyClassNotFound,
+    /// 存档系统的单例静态字段不存在。
+    SaveBusyFieldMissing,
+    /// 存档系统的单例静态字段类型不是声明类型自身。
+    SaveBusyFieldType,
+    /// 偏移处没有存档系统自身声明的布尔实例字段。
+    SaveBusyFlagMissing,
+    /// 单例非空，但“忙”标志读不出合法的布尔值。
+    SaveBusyUnreadable,
 }
 
 impl ArmCheckError {
     /// 出错的条目；与单个条目无关的检查为 `None`。
     pub fn key(self) -> Option<ActionKey> {
         match self {
-            Self::AssemblyMissing | Self::AssemblySize | Self::AssemblyMtime | Self::UnknownKey => {
-                None
-            }
+            Self::AssemblyMissing
+            | Self::AssemblySize
+            | Self::AssemblyMtime
+            | Self::UnknownKey
+            | Self::ReadsMissing
+            | Self::SaveBusyClassNotFound
+            | Self::SaveBusyFieldMissing
+            | Self::SaveBusyFieldType
+            | Self::SaveBusyFlagMissing
+            | Self::SaveBusyUnreadable => None,
             Self::ClassNotFound(k)
             | Self::MethodNotFound(k)
             | Self::TokenMismatch(k)
@@ -95,6 +116,12 @@ impl ArmCheckError {
             Self::ReceiverClassNotFound(_) => "接收对象类型找不到",
             Self::ReceiverFieldMissing(_) => "接收对象静态字段不存在",
             Self::ReceiverFieldType(_) => "接收对象静态字段类型不是声明类型自身",
+            Self::ReadsMissing => "缺少保存忙读取规则",
+            Self::SaveBusyClassNotFound => "保存忙读取：存档系统类型找不到",
+            Self::SaveBusyFieldMissing => "保存忙读取：单例静态字段不存在",
+            Self::SaveBusyFieldType => "保存忙读取：单例静态字段类型不是声明类型自身",
+            Self::SaveBusyFlagMissing => "保存忙读取：偏移处没有布尔实例字段",
+            Self::SaveBusyUnreadable => "保存忙读取：单例非空但忙标志不可读",
         }
     }
 }
@@ -110,7 +137,7 @@ impl fmt::Display for ArmCheckError {
 
 impl std::error::Error for ArmCheckError {}
 
-/// 核对 `GameAssembly.dll` 指纹与三个条目，全部通过才返回可启用的集合。
+/// 核对 `GameAssembly.dll` 指纹、三个条目与读取规则，全部通过才返回可启用的集合。
 pub fn check_payload(
     payload: &ArmPayload,
     adapter_digest: [u8; 32],
@@ -128,11 +155,16 @@ pub fn check_payload(
         return Err(ArmCheckError::AssemblyMtime);
     }
     let resolved = check_entries(&payload.entries, module.base, rt)?;
+    // 分解与存入自己不检查“忙”标志（D-023/D-024），没有读取规则就不能启用。
+    let reads = payload.reads.clone().ok_or(ArmCheckError::ReadsMissing)?;
+    let save_busy = check_reads(&reads, rt)?;
     Ok(ArmedSet {
         adapter_digest,
         assembly: (payload.assembly_size, payload.assembly_mtime_unix),
         entries: payload.entries.clone(),
         resolved,
+        reads,
+        save_busy,
     })
 }
 
@@ -146,6 +178,39 @@ pub fn check_entries(
         .iter()
         .map(|entry| check_entry(entry, base, rt))
         .collect()
+}
+
+/// 核对存档系统“忙”标志的读取规则：类存在、单例静态字段存在且类型为自身、偏移处是该类自身
+/// 声明的布尔实例字段；单例此刻非空时还要能读出合法的布尔值。
+pub fn check_reads(
+    reads: &Reads,
+    rt: &mut dyn Il2cppRuntime,
+) -> Result<SaveBusyRule, ArmCheckError> {
+    let r = &reads.save_busy;
+    let class = rt
+        .resolve_class(&r.class.image, &r.class.namespace, &r.class.name)
+        .ok_or(ArmCheckError::SaveBusyClassNotFound)?;
+    let read = rt
+        .static_field_object(class, &r.static_field)
+        .ok_or(ArmCheckError::SaveBusyFieldMissing)?;
+    if !read.self_typed {
+        return Err(ArmCheckError::SaveBusyFieldType);
+    }
+    // 按偏移在运行时字段表里找字段并核对类型，而不是直接按偏移读内存：偏移错了只会找不到字段。
+    let field = rt
+        .instance_bool_field(class, r.field_offset)
+        .ok_or(ArmCheckError::SaveBusyFlagMissing)?;
+    // 单例为空（例如还没进入角色）时只核对结构，执行前每次再读；非空时现在就确认能读。
+    if let Some(object) = read.object
+        && rt.read_bool_field(object.handle, class, field).is_none()
+    {
+        return Err(ArmCheckError::SaveBusyUnreadable);
+    }
+    Ok(SaveBusyRule {
+        class,
+        static_field: r.static_field.clone(),
+        field,
+    })
 }
 
 fn check_entry(
@@ -176,6 +241,7 @@ fn check_entry(
     if method.param_count as usize != expected_count || method.param_types.len() != expected_count {
         return Err(ArmCheckError::ParamCount(key));
     }
+    // 类型名逐字比较：生成器按 il2cpp_type_get_name 的 IL 名称格式写入（gap-spec 第 8 节）。
     if method.param_types != entry.method.params {
         return Err(ArmCheckError::ParamTypes(key));
     }

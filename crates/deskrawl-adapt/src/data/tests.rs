@@ -45,6 +45,60 @@ fn actions_are_typed_validated_and_round_trip() {
     assert!(invalid.validate().unwrap_err().contains("executor"));
 }
 
+#[test]
+fn actions_reads_are_validated() {
+    let mut files = sample().to_files().unwrap();
+    files.insert(ACTIONS.to_owned(), fixture_actions());
+    let data = AdaptationData::parse(&files).unwrap();
+    let reads = data.actions.as_ref().unwrap().reads.clone().unwrap();
+    assert_eq!(reads.save_busy.class.name, "Archivist");
+    assert_eq!(reads.save_busy.static_field, "Instance");
+    assert_eq!(reads.save_busy.field_offset, 49);
+
+    let text = String::from_utf8(fixture_actions()).unwrap();
+    for (bad, field) in [
+        (
+            text.replacen("\"field_offset\": 49", "\"field_offset\": 0", 1),
+            "field_offset",
+        ),
+        (
+            text.replacen("\"field_offset\": 49", "\"field_offset\": 65536", 1),
+            "field_offset",
+        ),
+        (
+            text.replacen(
+                "\"static_field\": \"Instance\"",
+                "\"static_field\": \"\"",
+                1,
+            ),
+            "static_field",
+        ),
+        (
+            text.replacen(
+                "\"field_offset\": 49",
+                "\"field_offset\": 49, \"extra\": 1",
+                1,
+            ),
+            "actions.json",
+        ),
+    ] {
+        assert_ne!(bad, text, "替换必须生效：{field}");
+        let mut broken = files.clone();
+        broken.insert(ACTIONS.to_owned(), bad.into_bytes());
+        let err = AdaptationData::parse(&broken).unwrap_err();
+        assert!(err.contains(field), "{field}: {err}");
+    }
+
+    // 没有 reads 的 actions.json 仍是合法文件（执行器在 Arm 时拒绝）。
+    let mut without = data;
+    if let Some(a) = without.actions.as_mut() {
+        a.reads = None;
+    }
+    without.validate().unwrap();
+    let again = AdaptationData::parse(&without.to_files().unwrap()).unwrap();
+    assert!(again.actions.unwrap().reads.is_none());
+}
+
 fn field(name: &str, offset: i32, type_name: &str, is_static: bool) -> FieldLayout {
     FieldLayout {
         name: name.to_owned(),

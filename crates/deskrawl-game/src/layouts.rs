@@ -11,7 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{GameError, io_error};
-use crate::executor_entries::{EntriesError, ExecutorEntries, discover_executor_entries};
+use crate::executor_entries::{EntriesError, ExecutorEntries, discover_executor_entries_with};
 use crate::identify::{LogicalKey, LogicalTypes, identify};
 use crate::install::{GAME_ASSEMBLY, GLOBAL_METADATA, GameInstall};
 use crate::model::GameModel;
@@ -134,7 +134,7 @@ fn hash_stream(path: &Path) -> Result<String, GameError> {
 /// 从游戏目录生成布局。文件哈希、解析与识别都在同一时间窗口内完成：开始前与结束后两个文件的
 /// 大小与修改时间必须一致，否则报错，避免哈希与解析的内容不是同一版本。
 pub fn generate_layouts(game_dir: &Path) -> Result<Layouts, GameError> {
-    generate_with(game_dir, |_| ()).map(|(layouts, ())| layouts)
+    generate_with(game_dir, |_, _| ()).map(|(layouts, ())| layouts)
 }
 
 /// 同 [`generate_layouts`]，并在同一时间窗口内用同一份解析结果识别执行器入口
@@ -143,12 +143,12 @@ pub fn generate_layouts(game_dir: &Path) -> Result<Layouts, GameError> {
 pub fn generate_layouts_and_entries(
     game_dir: &Path,
 ) -> Result<(Layouts, Result<ExecutorEntries, EntriesError>), GameError> {
-    generate_with(game_dir, discover_executor_entries)
+    generate_with(game_dir, discover_executor_entries_with)
 }
 
 fn generate_with<T>(
     game_dir: &Path,
-    extra: impl FnOnce(&GameModel) -> T,
+    extra: impl FnOnce(&GameModel, &LogicalTypes) -> T,
 ) -> Result<(Layouts, T), GameError> {
     let install = GameInstall::from_dir(game_dir)?;
     let files: [(&str, &PathBuf); 2] = [
@@ -166,7 +166,7 @@ fn generate_with<T>(
     let model = GameModel::load(&install)?;
     let logical = identify(&model)?;
     let layouts = build_layouts(&model, &logical)?;
-    let extra = extra(&model);
+    let extra = extra(&model, &logical);
     for ((_, path), before) in files.iter().zip(stamps) {
         if stamp(path)? != before {
             return Err(GameError::FileChanged {

@@ -13,11 +13,19 @@ pub const ACTIONS_SCHEMA: u32 = 1;
 /// 字符串字段的最大字节数。
 pub const MAX_STRING_LEN: usize = 256;
 
+// 类型全名约定（`docs/gap-spec.md` 第 8 节）：`method.params` 与 `method.returns` 必须与组件在
+// 进程内用 `il2cpp_type_get_name` 得到的文本逐字相同，即 IL2CPP 的 IL 名称格式：
+// `命名空间.类型名`；嵌套类型以 `.` 接在外层类型之后；泛型类型名去掉反引号与元数，
+// 实参写成 `<实参1,实参2>`（逗号后没有空格）；数组 `T[]`、多维 `T[,]`、指针 `T*`、引用 `T&`。
+
 /// 分解方法的返回类型全名（32 位整数）。
 pub const TYPE_INT32: &str = "System.Int32";
 
 /// 出售方法的返回类型全名（空类型）。
 pub const TYPE_VOID: &str = "System.Void";
+
+/// 存档系统“忙”标志的字段类型全名。
+pub const TYPE_BOOLEAN: &str = "System.Boolean";
 
 /// 分解条目 `args` 的个数（分解面板四个按钮）。
 pub const SALVAGE_ARG_COUNT: usize = 4;
@@ -123,6 +131,76 @@ impl ExecutorEntry {
     }
 }
 
+/// 存档系统“忙”标志的读取规则（`docs/executor-spec.md` 第 7 节）。
+///
+/// `class` 的静态字段 `static_field` 是存档系统单例，`field_offset` 是该对象上“忙”布尔字段的
+/// 偏移（引用类型对象内偏移，含对象头，与 IL2CPP 运行时报告的字段偏移同一口径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveBusyRead {
+    /// 存档系统类型。
+    pub class: ClassRef,
+    /// 单例静态字段名。
+    pub static_field: String,
+    /// “忙”布尔字段在对象内的偏移。
+    pub field_offset: u32,
+}
+
+/// 组件在主线程自己读取的游戏状态规则（`actions.json` 顶层 `reads`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reads {
+    /// 存档系统“忙”标志。
+    pub save_busy: SaveBusyRead,
+}
+
+/// `field_offset` 的上限（不含）：对象内偏移不会大到这个程度，超出说明数据有误。
+pub const MAX_FIELD_OFFSET: u32 = 65_536;
+
+impl Reads {
+    /// 按第 7 节校验：字符串非空、长度、无 NUL，`field_offset` 非 0 且小于 65536。
+    pub fn validate(&self) -> Result<(), ActionsError> {
+        let r = &self.save_busy;
+        check_read_str("reads.save_busy.class.image", &r.class.image, true)?;
+        check_read_str("reads.save_busy.class.namespace", &r.class.namespace, false)?;
+        check_read_str("reads.save_busy.class.name", &r.class.name, true)?;
+        check_read_str("reads.save_busy.static_field", &r.static_field, true)?;
+        // 偏移 0 是对象头（类指针），不可能是布尔字段；过大的偏移说明数据被篡改或识别错误。
+        if r.field_offset == 0 || r.field_offset >= MAX_FIELD_OFFSET {
+            return Err(ActionsError::Reads {
+                field: "reads.save_busy.field_offset",
+                message: "必须非 0 且小于 65536".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn check_read_str(field: &'static str, value: &str, required: bool) -> Result<(), ActionsError> {
+    let message = str_problem(value, required);
+    match message {
+        Some(m) => Err(ActionsError::Reads {
+            field,
+            message: m.to_owned(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// 字符串通用约束的违反说明；合格时为 `None`。
+fn str_problem(value: &str, required: bool) -> Option<&'static str> {
+    if required && value.is_empty() {
+        Some("不能为空")
+    } else if value.len() > MAX_STRING_LEN {
+        Some("超过 256 字节")
+    } else if value.contains('\0') {
+        // 组件会把这些名称作为 C 字符串交给 IL2CPP 导出，NUL 会截断名称。
+        Some("不能含 NUL 字符")
+    } else {
+        None
+    }
+}
+
 /// `data/actions.json`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +209,9 @@ pub struct ActionsFile {
     pub schema: u32,
     /// 三个执行器条目。
     pub executor: Vec<ExecutorEntry>,
+    /// 组件自己读取的规则；缺失时文件仍合法，但执行器不可用（`Arm` 拒绝）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Reads>,
 }
 
 impl ActionsFile {
@@ -142,12 +223,16 @@ impl ActionsFile {
         Ok(file)
     }
 
-    /// 按第 3.5 节校验。
+    /// 按第 3.5 节与第 7 节校验。
     pub fn validate(&self) -> Result<(), ActionsError> {
         if self.schema != ACTIONS_SCHEMA {
             return Err(ActionsError::Schema(self.schema));
         }
-        validate_entries(&self.executor)
+        validate_entries(&self.executor)?;
+        match &self.reads {
+            Some(reads) => reads.validate(),
+            None => Ok(()),
+        }
     }
 
     /// 按逻辑名取条目。
@@ -206,16 +291,10 @@ fn check_str(
     value: &str,
     required: bool,
 ) -> Result<(), ActionsError> {
-    if required && value.is_empty() {
-        return Err(field_err(i, entry, field, "不能为空"));
+    match str_problem(value, required) {
+        Some(m) => Err(field_err(i, entry, field, m)),
+        None => Ok(()),
     }
-    if value.len() > MAX_STRING_LEN {
-        return Err(field_err(i, entry, field, "超过 256 字节"));
-    }
-    if value.contains('\0') {
-        return Err(field_err(i, entry, field, "不能含 NUL 字符"));
-    }
-    Ok(())
 }
 
 fn check_class(
@@ -373,6 +452,9 @@ pub struct ArmPayload {
     pub assembly_mtime_unix: i64,
     /// `actions.json` 的三个执行器条目。
     pub entries: Vec<ExecutorEntry>,
+    /// `actions.json` 的 `reads`；缺失时组件拒绝启用（无法自己确认存档系统不忙）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Reads>,
 }
 
 impl ArmPayload {
@@ -389,18 +471,22 @@ impl ArmPayload {
             assembly_size,
             assembly_mtime_unix,
             entries: actions.executor.clone(),
+            reads: actions.reads.clone(),
         };
         payload.validate()?;
         Ok(payload)
     }
 
-    /// 校验标识、大小与条目。
+    /// 校验标识、大小、条目与读取规则。
     pub fn validate(&self) -> Result<(), ProtoError> {
         validate_adapter_id(&self.adapter_id)?;
         if self.assembly_size == 0 {
             return Err(ProtoError::InvalidAssemblySize);
         }
         validate_entries(&self.entries)?;
+        if let Some(reads) = &self.reads {
+            reads.validate()?;
+        }
         Ok(())
     }
 

@@ -45,8 +45,8 @@ use windows_sys::core::BOOL;
 
 use crate::handler::{COMPONENT_VERSION, HandleReport, handle_request};
 use crate::runtime::{
-    Arg, ClassHandle, Il2cppRuntime, InvokeResult, ManagedObject, MethodHandle, MethodInfo,
-    ModuleInfo, ObjectHandle, Platform, ReturnKind, StaticFieldRead, Value,
+    Arg, ClassHandle, FieldHandle, Il2cppRuntime, InvokeResult, ManagedObject, MethodHandle,
+    MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind, StaticFieldRead, Value,
 };
 use crate::state::{ExecutorState, ReentryFlag};
 use crate::{GAME_ASSEMBLY_MODULE, HOOK_MESSAGE_NAME, shm_name};
@@ -487,6 +487,10 @@ il2cpp_exports! {
     il2cpp_field_get_type: fn(Ptr) -> CPtr;
     il2cpp_field_static_get_value: fn(Ptr, Ptr) -> ();
     il2cpp_field_get_value: fn(Ptr, Ptr, Ptr) -> ();
+    il2cpp_class_get_fields: fn(Ptr, *mut Ptr) -> Ptr;
+    il2cpp_field_get_offset: fn(Ptr) -> usize;
+    il2cpp_type_get_type: fn(CPtr) -> i32;
+    il2cpp_object_get_class: fn(Ptr) -> Ptr;
     il2cpp_runtime_invoke: fn(CPtr, Ptr, *mut Ptr, *mut Ptr) -> Ptr;
     il2cpp_object_unbox: fn(Ptr) -> Ptr;
     il2cpp_format_exception: fn(CPtr, *mut c_char, i32) -> ();
@@ -498,6 +502,8 @@ il2cpp_exports! {
 const METHOD_ATTRIBUTE_STATIC: u32 = 0x0010;
 /// ECMA-335 `FieldAttributes.Static`。
 const FIELD_ATTRIBUTE_STATIC: i32 = 0x0010;
+/// ECMA-335 `ELEMENT_TYPE_BOOLEAN`（`il2cpp_type_get_type` 的返回值）。
+const ELEMENT_TYPE_BOOLEAN: i32 = 0x02;
 /// Unity 引擎对象所在的映像、命名空间、类型与原生指针字段（Unity 公开 API 结构，不是游戏数据）。
 const UNITY_OBJECT: (&str, &str, &str) = ("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
 const UNITY_NATIVE_PTR_FIELD: &str = "m_CachedPtr";
@@ -870,10 +876,83 @@ impl Il2cppRuntime for ProcessRuntime {
         !unsafe { f() }.is_null()
     }
 
-    fn save_system_busy(&mut self) -> Option<bool> {
-        // 存档系统的“忙”字段在 game-spec 中按反汇编位移结构化识别，没有组件能经导出按名称解析的
-        // 稳定标识，Arm 载荷里也没有它的读取规则；不能可靠读取时返回 None，批量动作因此被拒绝。
-        None
+    fn instance_bool_field(&mut self, class: ClassHandle, offset: u32) -> Option<FieldHandle> {
+        let ex = self.exports()?;
+        let get_fields = ex.il2cpp_class_get_fields?;
+        let get_offset = ex.il2cpp_field_get_offset?;
+        let field_flags = ex.il2cpp_field_get_flags?;
+        let field_type = ex.il2cpp_field_get_type?;
+        let type_kind = ex.il2cpp_type_get_type?;
+        let mut found = Vec::new();
+        let mut iter: Ptr = ptr::null_mut();
+        // SAFETY: class 是 resolve_class 返回的类指针；迭代器状态由运行时维护，返回空指针表示结束；
+        // 每个字段信息指针只交回运行时的查询导出，不解引用。il2cpp_class_get_fields 只列出该类
+        // 自身声明的字段，与生成器按存档系统自身字段识别的口径一致。
+        unsafe {
+            loop {
+                let f = get_fields(class.0 as Ptr, &mut iter);
+                if f.is_null() {
+                    break;
+                }
+                if field_flags(f) & FIELD_ATTRIBUTE_STATIC != 0 {
+                    continue;
+                }
+                if get_offset(f) != offset as usize {
+                    continue;
+                }
+                let ty = field_type(f);
+                if !ty.is_null() && type_kind(ty) == ELEMENT_TYPE_BOOLEAN {
+                    found.push(f);
+                }
+            }
+        }
+        // 同一偏移上只能有一个布尔字段；多于一个说明运行时布局与预期不同，不能挑一个用。
+        match found.as_slice() {
+            [one] => Some(FieldHandle(*one as usize)),
+            _ => None,
+        }
+    }
+
+    fn read_bool_field(
+        &mut self,
+        object: ObjectHandle,
+        class: ClassHandle,
+        field: FieldHandle,
+    ) -> Option<bool> {
+        let ex = self.exports()?;
+        let get_class = ex.il2cpp_object_get_class?;
+        let is_subclass = ex.il2cpp_class_is_subclass_of?;
+        let get_value = ex.il2cpp_field_get_value?;
+        if object.0 == 0 {
+            return None;
+        }
+        let object_ptr = object.0 as Ptr;
+        let class_ptr = class.0 as Ptr;
+        // SAFETY: object 是本次回调内刚从静态字段读到的非空托管对象；class 是运行时类指针；
+        // 最后一个参数为 false（不检查接口）。只有对象确是该类或其子类的实例，字段才属于它。
+        let matches = unsafe {
+            let actual = get_class(object_ptr);
+            !actual.is_null() && (actual == class_ptr || is_subclass(actual, class_ptr, 0) != 0)
+        };
+        if !matches {
+            return None;
+        }
+        let mut byte: u8 = 0xFF;
+        // SAFETY: field 是 instance_bool_field 在 class 上找到的 System.Boolean 实例字段，
+        // object 是该类的实例；运行时把 1 字节的布尔值写入 byte。
+        unsafe {
+            get_value(
+                object_ptr,
+                field.0 as Ptr,
+                (&mut byte as *mut u8).cast::<c_void>(),
+            )
+        };
+        // 只接受 0 与 1：其他值说明读到的不是布尔字段（偏移或类型判断有误）。
+        match byte {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
     }
 
     fn game_state_allows(&mut self) -> Option<bool> {

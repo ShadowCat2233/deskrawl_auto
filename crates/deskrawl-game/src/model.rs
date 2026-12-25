@@ -15,6 +15,52 @@ use crate::registration::{Il2CppType, MetadataRegistration, read_type_at_va};
 pub const OBJECT_HEADER_SIZE: i32 = 16;
 const MAX_TYPE_NAME_DEPTH: u32 = 16;
 
+/// 类型全名的写法。两种写法只在嵌套类型、泛型与反引号元数上不同，基础类型都写成 `System.Int32` 等。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeNameFormat {
+    /// 本项目的显示写法（`layouts.json`、识别规则与诊断输出）：嵌套类型 `外层+内层`，
+    /// 泛型实参以 `, ` 分隔，泛型类型定义保留反引号元数（例如 ``List`1``）。
+    Display,
+    /// 进程内 `il2cpp_type_get_name` 的写法（IL2CPP 的 IL 名称格式，`docs/gap-spec.md` 第 8 节）：
+    /// 嵌套类型以 `.` 接在外层之后，每段名称去掉反引号与元数，泛型实参写成 `<A,B>`（逗号后无空格），
+    /// 泛型类型定义本身写出形参名 `<T>`。`actions.json` 的参数与返回类型必须用这种写法，
+    /// 组件逐字比较。
+    Il2cpp,
+}
+
+/// 按 [`TypeNameFormat::Il2cpp`] 写类名：`命名空间.外层.内层`，每段去掉反引号及其后的元数；
+/// `generic_params` 非空时接 `<T,U>`。
+pub fn il2cpp_class_name(namespace: &str, chain: &[&str], generic_params: &[&str]) -> String {
+    let mut out = String::new();
+    if !namespace.is_empty() {
+        out.push_str(namespace);
+        out.push('.');
+    }
+    let names: Vec<&str> = chain
+        .iter()
+        .map(|n| n.split_once('`').map_or(*n, |(head, _)| head))
+        .collect();
+    out.push_str(&names.join("."));
+    if !generic_params.is_empty() {
+        out.push('<');
+        out.push_str(&generic_params.join(","));
+        out.push('>');
+    }
+    out
+}
+
+/// 泛型实例的全名：`base` 是定义部分已按 `format` 写好的名称。
+pub fn generic_instance_name(base: &str, args: &[String], format: TypeNameFormat) -> String {
+    match format {
+        TypeNameFormat::Display => {
+            // 显示写法的定义名带 `` `N ``，实例名去掉它（与旧输出保持一致）。
+            let base = base.rfind('`').map_or(base, |tick| &base[..tick]);
+            format!("{base}<{}>", args.join(", "))
+        }
+        TypeNameFormat::Il2cpp => format!("{base}<{}>", args.join(",")),
+    }
+}
+
 /// 字段视图。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FieldInfo {
@@ -178,9 +224,64 @@ impl GameModel {
         })
     }
 
-    /// 类型表索引对应的类型全名。
+    /// 类型表索引对应的类型全名（本项目的显示写法，见 [`TypeNameFormat::Display`]）。
     pub fn type_name_by_index(&self, type_index: u32) -> Result<String, GameError> {
-        self.type_name(self.registration.type_at(type_index)?, 0)
+        self.type_name(
+            self.registration.type_at(type_index)?,
+            0,
+            TypeNameFormat::Display,
+        )
+    }
+
+    /// 类型表索引对应的类型全名，写法与进程内 `il2cpp_type_get_name` 相同
+    /// （[`TypeNameFormat::Il2cpp`]）；`actions.json` 的参数与返回类型用这种写法。
+    pub fn runtime_type_name_by_index(&self, type_index: u32) -> Result<String, GameError> {
+        self.type_name(
+            self.registration.type_at(type_index)?,
+            0,
+            TypeNameFormat::Il2cpp,
+        )
+    }
+
+    /// 类型定义的类名部分（不含泛型实参）。
+    fn class_name(
+        &self,
+        index: u32,
+        format: TypeNameFormat,
+        with_generic_params: bool,
+    ) -> Result<String, GameError> {
+        match format {
+            TypeNameFormat::Display => self.metadata.type_full_name(index),
+            TypeNameFormat::Il2cpp => {
+                let md = &self.metadata;
+                let mut chain = vec![md.type_name(index)?];
+                let mut current = index;
+                while let Some(outer) = md.declaring_type_of(current) {
+                    chain.push(md.type_name(outer)?);
+                    current = outer;
+                }
+                chain.reverse();
+                let namespace = md.string(md.type_definition(current)?.namespace_index)?;
+                // 运行时对泛型类型定义本身（不是实例）会在名称后写出形参名。
+                let mut params = Vec::new();
+                if with_generic_params
+                    && let Some(container) = md.type_definition(index)?.generic_container
+                {
+                    let c = md
+                        .generic_container(container)
+                        .ok_or_else(|| invalid("泛型容器索引越界"))?;
+                    if let Some(start) = c.generic_parameter_start {
+                        for i in start..start.saturating_add(c.type_argc) {
+                            let p = md
+                                .generic_parameter(i)
+                                .ok_or_else(|| invalid("泛型参数索引越界"))?;
+                            params.push(md.string(p.name_index)?);
+                        }
+                    }
+                }
+                Ok(il2cpp_class_name(namespace, &chain, &params))
+            }
+        }
     }
 
     /// 类型表索引对应的类型记录。
@@ -236,7 +337,12 @@ impl GameModel {
         }
     }
 
-    fn type_name(&self, ty: &Il2CppType, depth: u32) -> Result<String, GameError> {
+    fn type_name(
+        &self,
+        ty: &Il2CppType,
+        depth: u32,
+        format: TypeNameFormat,
+    ) -> Result<String, GameError> {
         if depth > MAX_TYPE_NAME_DEPTH {
             return Err(invalid("类型嵌套过深"));
         }
@@ -261,7 +367,7 @@ impl GameModel {
             element::TYPEDBYREF => "System.TypedReference".to_owned(),
             element::FNPTR => "System.IntPtr".to_owned(),
             element::CLASS | element::VALUETYPE => {
-                self.metadata.type_full_name(index_u32(ty.data)?)?
+                self.class_name(index_u32(ty.data)?, format, true)?
             }
             element::VAR | element::MVAR => {
                 let param = self
@@ -274,7 +380,7 @@ impl GameModel {
                 let inner = self
                     .element_type(ty)?
                     .ok_or_else(|| invalid("数组缺少元素类型"))?;
-                let inner = self.type_name(&inner, depth + 1)?;
+                let inner = self.type_name(&inner, depth + 1, format)?;
                 match ty.kind {
                     element::SZARRAY => format!("{inner}[]"),
                     element::PTR => format!("{inner}*"),
@@ -291,16 +397,18 @@ impl GameModel {
             }
             element::GENERICINST => {
                 let (base, args) = self.generic_instance(ty)?;
-                let base = self.type_name(&base, depth + 1)?;
-                let base = match base.rfind('`') {
-                    Some(tick) => base[..tick].to_owned(),
-                    None => base,
+                // 运行时写泛型实例时，定义部分只写类名（不带形参），再接实参。
+                let base = match (format, base.kind) {
+                    (TypeNameFormat::Il2cpp, element::CLASS | element::VALUETYPE) => {
+                        self.class_name(index_u32(base.data)?, format, false)?
+                    }
+                    _ => self.type_name(&base, depth + 1, format)?,
                 };
                 let args = args
                     .iter()
-                    .map(|a| self.type_name(a, depth + 1))
+                    .map(|a| self.type_name(a, depth + 1, format))
                     .collect::<Result<Vec<_>, _>>()?;
-                format!("{base}<{}>", args.join(", "))
+                generic_instance_name(&base, &args, format)
             }
             other => return Err(invalid(format!("无法命名类型种类 0x{other:02X}"))),
         };
@@ -340,7 +448,7 @@ impl GameModel {
             };
             out.push(FieldInfo {
                 name: md.string(field.name_index)?.to_owned(),
-                type_name: self.type_name(ty, 0)?,
+                type_name: self.type_name(ty, 0, TypeNameFormat::Display)?,
                 type_index: field.type_index,
                 token: field.token,
                 is_static,
@@ -705,6 +813,66 @@ mod tests {
             assert!(
                 matches!(&err, GameError::OffsetCheck { field, reason: r, .. } if field == "count" && r.contains(reason)),
                 "偏移 {bad} 应因{reason}失败，实际：{err}"
+            );
+        }
+    }
+
+    /// 类型全名约定的夹具（虚构名称）：同一个类型在两种写法下的文本。生成器写 `actions.json`
+    /// 用右列，组件经 `il2cpp_type_get_name` 读到的也是右列，两端逐字比较。
+    #[test]
+    fn type_name_conventions_fixture() {
+        let pair = vec!["System.Int32".to_owned(), "System.Int32".to_owned()];
+        assert_eq!(
+            generic_instance_name("System.ValueTuple`2", &pair, TypeNameFormat::Display),
+            "System.ValueTuple<System.Int32, System.Int32>"
+        );
+        assert_eq!(
+            generic_instance_name(
+                &il2cpp_class_name("System", &["ValueTuple`2"], &[]),
+                &pair,
+                TypeNameFormat::Il2cpp
+            ),
+            "System.ValueTuple<System.Int32,System.Int32>"
+        );
+        // 嵌套类型：显示写法 `Fixture.Outer+Inner`，运行时写法 `Fixture.Outer.Inner`。
+        assert_eq!(
+            il2cpp_class_name("Fixture", &["Outer", "Inner"], &[]),
+            "Fixture.Outer.Inner"
+        );
+        // 没有命名空间的类型只写类名；编译器生成的嵌套类型名原样保留。
+        assert_eq!(il2cpp_class_name("", &["Tier"], &[]), "Tier");
+        assert_eq!(il2cpp_class_name("", &["Panel", "<>c"], &[]), "Panel.<>c");
+        // 泛型类型定义本身：去掉每段的反引号元数，写出形参名。
+        assert_eq!(
+            il2cpp_class_name("Fixture", &["Box`1", "Slot`2"], &["T", "U"]),
+            "Fixture.Box.Slot<T,U>"
+        );
+        // 嵌套的泛型实例实参也逐层用同一写法。
+        let inner = generic_instance_name(
+            &il2cpp_class_name("Fixture", &["Bag`1"], &[]),
+            &["Fixture.Outer.Inner".to_owned()],
+            TypeNameFormat::Il2cpp,
+        );
+        assert_eq!(inner, "Fixture.Bag<Fixture.Outer.Inner>");
+        assert_eq!(
+            generic_instance_name(
+                &il2cpp_class_name("Fixture", &["Map`2"], &[]),
+                &["System.String".to_owned(), inner],
+                TypeNameFormat::Il2cpp
+            ),
+            "Fixture.Map<System.String,Fixture.Bag<Fixture.Outer.Inner>>"
+        );
+    }
+
+    #[test]
+    fn runtime_names_match_display_for_plain_types() {
+        let model = model();
+        let fields = model.fields(0).unwrap();
+        for f in &fields {
+            assert_eq!(
+                model.runtime_type_name_by_index(f.type_index).unwrap(),
+                f.type_name,
+                "非嵌套、非泛型类型两种写法相同"
             );
         }
     }

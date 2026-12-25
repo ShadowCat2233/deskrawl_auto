@@ -19,11 +19,12 @@ pub mod runtime;
 mod state;
 mod sys;
 
-pub use arm::{ArmCheckError, check_entries, check_payload};
+pub use arm::{ArmCheckError, check_entries, check_payload, check_reads};
 pub use handler::{COMPONENT_VERSION, HandleReport, SkipReason, handle_request};
 pub use runtime::{
-    Arg, ClassHandle, Il2cppRuntime, InvokeResult, ManagedObject, MethodHandle, MethodInfo,
-    ModuleInfo, ObjectHandle, Platform, ReturnKind, StaticFieldRead, Value,
+    Arg, ClassHandle, FieldHandle, Il2cppRuntime, InvokeResult, ManagedObject, MethodHandle,
+    MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind, SaveBusyRule, StaticFieldRead,
+    Value,
 };
 pub use state::{
     ArmedSet, ExecutorState, ReentryFlag, ReentryToken, ResolvedEntry, ResolvedReceiver,

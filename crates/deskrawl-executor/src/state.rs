@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use deskrawl_exec_proto::ActionKey;
 
-use crate::runtime::{ClassHandle, MethodInfo};
+use crate::runtime::{ClassHandle, MethodInfo, SaveBusyRule};
 
 /// 接收对象的位置：声明类型与静态字段名。只缓存位置，不缓存对象本身。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,10 @@ pub struct ArmedSet {
     pub entries: Vec<deskrawl_exec_proto::ExecutorEntry>,
     /// 核对通过的三个条目，顺序与 `entries` 无关，按逻辑名查找。
     pub resolved: Vec<ResolvedEntry>,
+    /// 原始读取规则，`Probe` 用它重新核对。
+    pub reads: deskrawl_exec_proto::Reads,
+    /// 核对通过的存档系统“忙”标志读取规则。
+    pub save_busy: SaveBusyRule,
 }
 
 impl ArmedSet {

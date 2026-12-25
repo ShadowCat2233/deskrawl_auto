@@ -261,9 +261,15 @@ fn run_steps(
         let data = check_data(&files, &manifest.manifest)?;
         // actions.json 可选：缺失只意味着执行器不可用，因此在说明里写明而不是报错。
         let actions = match &data.actions {
+            // reads 与入口一起由 ActionsFile::validate 校验；缺 reads 的包能通过，但执行器会拒绝 Arm。
             Some(actions) => format!(
-                "actions.json 已校验（{} 个执行器入口）",
-                actions.executor.len()
+                "actions.json 已校验（{} 个执行器入口，{}）",
+                actions.executor.len(),
+                if actions.reads.is_some() {
+                    "含 reads"
+                } else {
+                    "缺 reads，执行器会拒绝 Arm"
+                }
             ),
             None => "无 actions.json".to_owned(),
         };

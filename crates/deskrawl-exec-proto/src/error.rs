@@ -181,6 +181,14 @@ pub enum ActionsError {
         /// 简体中文说明。
         message: String,
     },
+    /// `reads` 中的字段不合格。
+    #[error("{field}：{message}")]
+    Reads {
+        /// 字段路径，如 `reads.save_busy.field_offset`。
+        field: &'static str,
+        /// 简体中文说明。
+        message: String,
+    },
 }
 
 impl ActionsError {
@@ -191,7 +199,7 @@ impl ActionsError {
             Self::Schema(_) => "schema",
             Self::EntryCount(_) | Self::MissingKey(_) => "executor",
             Self::DuplicateKey { .. } => "key",
-            Self::Field { field, .. } => field,
+            Self::Field { field, .. } | Self::Reads { field, .. } => field,
         }
     }
 }

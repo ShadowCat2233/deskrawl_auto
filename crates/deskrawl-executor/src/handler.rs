@@ -8,7 +8,7 @@ use deskrawl_exec_proto::{
     RefusedReason, Response, ShmBuf, State, component_claim, component_respond,
 };
 
-use crate::arm::{ArmCheckError, check_entries, check_payload};
+use crate::arm::{ArmCheckError, check_entries, check_payload, check_reads};
 use crate::runtime::{Arg, Il2cppRuntime, InvokeResult, Platform, ReturnKind, Value};
 use crate::state::{ExecutorState, ThreadRecord};
 
@@ -295,16 +295,19 @@ fn probe(
         return Outcome::Ok;
     };
     // 已启用时重新核对：游戏热更新或模块被替换后，旧的解析结果不能再用。
+    let reads = armed.reads.clone();
     let recheck = match platform.game_assembly() {
         None => Err(ArmCheckError::AssemblyMissing),
         Some(m) if m.size != armed.assembly.0 => Err(ArmCheckError::AssemblySize),
         Some(m) if m.mtime_unix != armed.assembly.1 => Err(ArmCheckError::AssemblyMtime),
-        Some(m) => check_entries(&armed.entries, m.base, rt),
+        Some(m) => check_entries(&armed.entries, m.base, rt)
+            .and_then(|resolved| check_reads(&reads, rt).map(|busy| (resolved, busy))),
     };
     match recheck {
-        Ok(resolved) => {
+        Ok((resolved, save_busy)) => {
             if let Some(a) = state.armed.as_mut() {
                 a.resolved = resolved;
+                a.save_busy = save_busy;
             }
             Outcome::Ok
         }
@@ -327,12 +330,11 @@ fn bulk(
 ) -> Outcome {
     let request = &claimed.request;
     // 适配包标识不同说明宿主换了适配包：旧的启用结果不适用于新请求。
-    let Some(entry) = state
+    let Some((entry, save_busy)) = state
         .armed
         .as_ref()
         .filter(|a| a.adapter_digest == request.adapter_digest)
-        .and_then(|a| a.get(key))
-        .cloned()
+        .and_then(|a| a.get(key).map(|e| (e.clone(), a.save_busy.clone())))
     else {
         return Outcome::Refused(RefusedReason::NotArmed);
     };
@@ -353,7 +355,7 @@ fn bulk(
         return Outcome::Refused(RefusedReason::ThreadMismatch);
     }
     // 分解与存入自己不检查“忙”标志（D-023），读不到时也不能确认不忙，一律拒绝。
-    if rt.save_system_busy() != Some(false) {
+    if rt.save_system_busy(&save_busy) != Some(false) {
         return Outcome::Refused(RefusedReason::SaveBusy);
     }
     // 游戏状态读不到时由宿主外部只读检查，组件不额外拒绝；明确不允许时拒绝。
@@ -372,9 +374,15 @@ fn bulk(
             _ => return Outcome::Refused(RefusedReason::ReceiverMissing),
         },
     };
-    let before = match rt.inventory_digest() {
-        Some(sig) if sig == request.expected_signature => sig,
-        _ => return Outcome::Refused(RefusedReason::SignatureMismatch),
+    // expected_signature 为 0 表示背包一致性由宿主在投递前后只读核对（D-024），组件不核对；
+    // 非 0 时仍按原接口要求相等，读不到背包就无法证明相等，拒绝。
+    let before = if request.expected_signature == 0 {
+        rt.inventory_digest().unwrap_or(0)
+    } else {
+        match rt.inventory_digest() {
+            Some(sig) if sig == request.expected_signature => sig,
+            _ => return Outcome::Refused(RefusedReason::SignatureMismatch),
+        }
     };
     response.before_signature = before;
 

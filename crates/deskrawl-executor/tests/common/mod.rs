@@ -14,14 +14,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use deskrawl_exec_proto::{
-    ActionsFile, ArmPayload, CODE_DIGEST_LEN, ClassRef, Command, ExecutorEntry, MethodSig,
-    ReceiverRef, Request, Response, SHM_SIZE, ShmBuf, TYPE_INT32, TYPE_VOID, adapter_digest,
-    code_digest_hex, host_begin, host_init,
+    ActionsFile, ArmPayload, CODE_DIGEST_LEN, ClassRef, Command, ExecutorEntry, MethodSig, Reads,
+    ReceiverRef, Request, Response, SHM_SIZE, SaveBusyRead, ShmBuf, TYPE_INT32, TYPE_VOID,
+    adapter_digest, code_digest_hex, host_begin, host_init,
 };
 use deskrawl_executor::{
-    Arg, ClassHandle, ExecutorState, HandleReport, Il2cppRuntime, InvokeResult, ManagedObject,
-    MethodHandle, MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind, StaticFieldRead,
-    Value, handle_request,
+    Arg, ClassHandle, ExecutorState, FieldHandle, HandleReport, Il2cppRuntime, InvokeResult,
+    ManagedObject, MethodHandle, MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind,
+    StaticFieldRead, Value, handle_request,
 };
 
 pub const ADAPTER_ID: &str = "fixture-0.0.1-b1";
@@ -48,6 +48,11 @@ pub const TRADER_OBJ: ObjectHandle = ObjectHandle(0xA000);
 pub const VAULT_OBJ: ObjectHandle = ObjectHandle(0xB000);
 pub const PAIR_TYPE: &str = "Fixture.Pair";
 pub const TIER_TYPE: &str = "Fixture.Tier";
+pub const ARCHIVIST_CLASS: ClassHandle = ClassHandle(0x40);
+pub const ARCHIVIST_OBJ: ObjectHandle = ObjectHandle(0xC000);
+pub const ARCHIVIST_FIELD: &str = "Instance";
+pub const BUSY_OFFSET: u32 = 0x31;
+pub const BUSY_FIELD: FieldHandle = FieldHandle(0x4100);
 
 /// 某个 RVA 处的虚构入口代码。
 pub fn fake_code(rva: u32) -> Vec<u8> {
@@ -118,6 +123,13 @@ pub fn actions() -> ActionsFile {
                 args: vec![],
             },
         ],
+        reads: Some(Reads {
+            save_busy: SaveBusyRead {
+                class: class_ref("Fixture", "Archivist"),
+                static_field: ARCHIVIST_FIELD.to_owned(),
+                field_offset: BUSY_OFFSET,
+            },
+        }),
     };
     file.validate().unwrap();
     file
@@ -153,8 +165,13 @@ pub struct FakeRuntime {
     pub methods: HashMap<(ClassHandle, u32), MethodInfo>,
     pub code: HashMap<usize, Vec<u8>>,
     pub statics: HashMap<(ClassHandle, String), StaticFieldRead>,
+    /// （类, 偏移）→ 布尔实例字段。
+    pub bool_fields: HashMap<(ClassHandle, u32), FieldHandle>,
+    /// 读取 `read_bool_field` 的调用记录。
+    pub bool_reads: Vec<(ObjectHandle, ClassHandle, FieldHandle)>,
     pub vm_thread: bool,
     pub attached: bool,
+    /// 存档系统单例上“忙”字节的值；`None` 表示读取失败。
     pub save_busy: Option<bool>,
     pub game_state: Option<bool>,
     pub inventory_before: Option<u64>,
@@ -172,6 +189,7 @@ impl FakeRuntime {
         classes.insert(key("Fixture", "ScrapWorks"), SALVAGE_CLASS);
         classes.insert(key("", "TraderPanel"), TRADER_CLASS);
         classes.insert(key("Fixture", "Vault"), VAULT_CLASS);
+        classes.insert(key("Fixture", "Archivist"), ARCHIVIST_CLASS);
         let mut methods = HashMap::new();
         methods.insert(
             (SALVAGE_CLASS, SALVAGE_TOKEN),
@@ -199,11 +217,19 @@ impl FakeRuntime {
         let mut statics = HashMap::new();
         statics.insert((TRADER_CLASS, "Current".to_owned()), alive(TRADER_OBJ));
         statics.insert((VAULT_CLASS, "Shared".to_owned()), alive(VAULT_OBJ));
+        statics.insert(
+            (ARCHIVIST_CLASS, ARCHIVIST_FIELD.to_owned()),
+            alive(ARCHIVIST_OBJ),
+        );
+        let mut bool_fields = HashMap::new();
+        bool_fields.insert((ARCHIVIST_CLASS, BUSY_OFFSET), BUSY_FIELD);
         Self {
             classes,
             methods,
             code,
             statics,
+            bool_fields,
+            bool_reads: Vec::new(),
             vm_thread: true,
             attached: true,
             save_busy: Some(false),
@@ -286,8 +312,27 @@ impl Il2cppRuntime for FakeRuntime {
         self.attached
     }
 
-    fn save_system_busy(&mut self) -> Option<bool> {
-        self.save_busy
+    fn instance_bool_field(&mut self, class: ClassHandle, offset: u32) -> Option<FieldHandle> {
+        self.bool_fields.get(&(class, offset)).copied()
+    }
+
+    fn read_bool_field(
+        &mut self,
+        object: ObjectHandle,
+        class: ClassHandle,
+        field: FieldHandle,
+    ) -> Option<bool> {
+        self.bool_reads.push((object, class, field));
+        // 只有存档系统单例上登记过的布尔字段有值；其他组合等同于对象类型不符。
+        let known = self
+            .bool_fields
+            .get(&(ARCHIVIST_CLASS, BUSY_OFFSET))
+            .is_some_and(|f| *f == field);
+        if object == ARCHIVIST_OBJ && class == ARCHIVIST_CLASS && known {
+            self.save_busy
+        } else {
+            None
+        }
     }
 
     fn game_state_allows(&mut self) -> Option<bool> {

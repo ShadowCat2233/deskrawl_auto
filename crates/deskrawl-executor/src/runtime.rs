@@ -13,6 +13,10 @@ pub struct ClassHandle(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MethodHandle(pub usize);
 
+/// IL2CPP 字段的不透明句柄（运行时元数据，可以跨回调缓存）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FieldHandle(pub usize);
+
 /// 托管对象的不透明句柄。只在一次回调内使用，组件从不跨回调保存它。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectHandle(pub usize);
@@ -105,6 +109,17 @@ pub struct ModuleInfo {
     pub mtime_unix: i64,
 }
 
+/// `Arm` 时核对通过的存档系统“忙”标志读取规则。只缓存类、静态字段名与字段句柄，不缓存对象。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveBusyRule {
+    /// 存档系统类。
+    pub class: ClassHandle,
+    /// 单例静态字段名。
+    pub static_field: String,
+    /// “忙”布尔实例字段。
+    pub field: FieldHandle,
+}
+
 /// 系统信息：线程、时钟与模块。
 pub trait Platform {
     /// 当前线程编号。
@@ -129,6 +144,16 @@ pub trait Il2cppRuntime {
     fn read_code_bytes(&mut self, address: usize, len: usize) -> Option<Vec<u8>>;
     /// 读取类上的静态字段；字段不存在或不是静态字段时为 `None`。
     fn static_field_object(&mut self, class: ClassHandle, field: &str) -> Option<StaticFieldRead>;
+    /// 类自身声明的、对象内偏移等于 `offset` 的 `System.Boolean` 实例字段；没有时为 `None`。
+    fn instance_bool_field(&mut self, class: ClassHandle, offset: u32) -> Option<FieldHandle>;
+    /// 读取 `object`（必须是 `class` 或其子类的实例）上的布尔字段；对象类型不符、读取失败或
+    /// 字节不是 0/1 时为 `None`。
+    fn read_bool_field(
+        &mut self,
+        object: ObjectHandle,
+        class: ClassHandle,
+        field: FieldHandle,
+    ) -> Option<bool>;
     /// 调用方法，`ret` 决定如何解释返回的对象。
     fn invoke(
         &mut self,
@@ -141,8 +166,19 @@ pub trait Il2cppRuntime {
     fn is_vm_thread(&mut self) -> bool;
     /// `il2cpp_thread_current()` 非空。
     fn thread_attached(&mut self) -> bool;
-    /// 存档系统“忙”标志；无法可靠读取时为 `None`（调用方视为“不能确认不忙”而拒绝）。
-    fn save_system_busy(&mut self) -> Option<bool>;
+    /// 按 `Arm` 时核对过的规则读取存档系统“忙”标志；单例为空、原生对象已销毁或读取失败时为
+    /// `None`（调用方视为“不能确认不忙”而拒绝）。
+    ///
+    /// 默认实现只组合上面的运行时原语，生产实现与假实现共用同一段判断逻辑。
+    fn save_system_busy(&mut self, rule: &SaveBusyRule) -> Option<bool> {
+        let read = self.static_field_object(rule.class, &rule.static_field)?;
+        if !read.self_typed {
+            return None;
+        }
+        // 每次重新读单例，从不跨回调缓存托管对象；原生对象已销毁说明存档系统不在正常状态。
+        let object = read.object.filter(|o| o.alive)?;
+        self.read_bool_field(object.handle, rule.class, rule.field)
+    }
     /// 游戏状态是否允许批量动作；无法可靠读取时为 `None`（调用方不额外拒绝，由宿主外部只读检查）。
     fn game_state_allows(&mut self) -> Option<bool>;
     /// 按 `deskrawl_exec_proto::inventory_signature` 计算的当前背包摘要；读不到时为 `None`。

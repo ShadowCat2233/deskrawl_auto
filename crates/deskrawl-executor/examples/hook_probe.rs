@@ -1,29 +1,34 @@
-//! 宿主侧实机验收（`docs/executor-spec.md` 第 4.5 节）：只做 `Probe` 与安装卸载，不 `Arm`，不调用任何游戏方法。
+//! 宿主侧实机验收（`docs/executor-spec.md` 第 4.5 节与第 7 节）：只做 `Probe`、`Arm` 与安装卸载，
+//! 不调用任何游戏批量方法。
 //!
 //! ```text
 //! cargo run -p deskrawl-executor --example hook_probe -- --pid <游戏进程编号> --dll <deskrawl_executor.dll 路径> probe
 //! cargo run -p deskrawl-executor --example hook_probe -- --pid <游戏进程编号> --dll <路径> install-uninstall
+//! cargo run -p deskrawl-executor --example hook_probe -- --pid <游戏进程编号> --dll <路径> arm --actions <actions.json> --adapter-id <包 ID>
 //! ```
 //!
 //! 流程：本进程加载组件 DLL 取回调地址；创建只允许当前用户访问的共享内存；按进程编号找游戏主窗口与
 //! 窗口线程；`SetWindowsHookExW(WH_GETMESSAGE)`；写请求并 `PostMessageW` 注册消息；轮询状态；
 //! 打印响应；`Unload`；`UnhookWindowsHookEx`；用 Toolhelp 只读枚举确认游戏进程中该模块已消失。
-//! 命令行只接受 `probe` 与 `install-uninstall`，不存在发送其他命令的入口。
+//! `arm` 依次发送 `Probe` 与 `Arm`，打印启用结果（失败时组件给出的检查项文本），然后照常卸载。
+//! 命令行只接受 `probe`、`install-uninstall` 与 `arm`，不存在发送批量命令的入口。
 
 use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use deskrawl_exec_proto::{
-    Command, ComponentVersion, ProtoError, Request, Response, SHM_SIZE, ShmBuf, State, host_begin,
-    host_init,
+    ActionsFile, ArmPayload, Command, ComponentVersion, Outcome, ProtoError, Request, Response,
+    SHM_SIZE, ShmBuf, State, adapter_digest, host_begin, host_init,
 };
 use deskrawl_executor::{COMPONENT_VERSION, DLL_FILE_NAME, HOOK_MESSAGE_NAME, shm_name};
 
 /// 游戏可执行文件名（`docs/game-spec.md`）。
 const GAME_EXE: &str = "Deskrawl.exe";
+/// 组件核对指纹的游戏模块名。
+const GAME_ASSEMBLY: &str = "GameAssembly.dll";
 /// 投递后等待组件领取的时间（`executor-spike.md` 第 4.4 节）。
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(2);
 /// 领取后等待完成的时间。
@@ -32,10 +37,14 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 const UNLOAD_WAIT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(10);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Mode {
     Probe,
     InstallUninstall,
+    Arm {
+        actions: PathBuf,
+        adapter_id: String,
+    },
 }
 
 #[derive(Debug)]
@@ -54,6 +63,9 @@ enum ProbeError {
     VersionMismatch { dll: u32, expected: u32 },
     ModuleAlreadyLoaded,
     Proto(ProtoError),
+    ActionsFile { path: PathBuf, reason: String },
+    AssemblyNotFound,
+    AssemblyMetadata(String),
 }
 
 impl fmt::Display for ProbeError {
@@ -61,8 +73,15 @@ impl fmt::Display for ProbeError {
         match self {
             Self::Usage(m) => write!(
                 f,
-                "{m}\n用法：hook_probe --pid <游戏进程编号> --dll <deskrawl_executor.dll 路径> <probe|install-uninstall>"
+                "{m}\n用法：hook_probe --pid <游戏进程编号> --dll <deskrawl_executor.dll 路径> <probe|install-uninstall|arm --actions <actions.json> --adapter-id <包 ID>>"
             ),
+            Self::ActionsFile { path, reason } => {
+                write!(f, "读取 {} 失败：{reason}", path.display())
+            }
+            Self::AssemblyNotFound => write!(f, "游戏进程中找不到 {GAME_ASSEMBLY}"),
+            Self::AssemblyMetadata(reason) => {
+                write!(f, "读取 {GAME_ASSEMBLY} 的大小与修改时间失败：{reason}")
+            }
             Self::NotGame(pid) => write!(f, "进程 {pid} 不是 {GAME_EXE}"),
             Self::Win32 { what, code } => write!(f, "{what} 失败（Win32 错误 {code}）"),
             Self::WindowNotFound(pid) => write!(f, "进程 {pid} 没有可见的顶层窗口"),
@@ -90,9 +109,25 @@ fn parse_args() -> Result<Args, ProbeError> {
     let mut pid = None;
     let mut dll = None;
     let mut mode = None;
+    let mut arm = false;
+    let mut actions = None;
+    let mut adapter_id = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--actions" => {
+                actions =
+                    Some(PathBuf::from(it.next().ok_or_else(|| {
+                        ProbeError::Usage("--actions 缺少值".into())
+                    })?));
+            }
+            "--adapter-id" => {
+                adapter_id = Some(
+                    it.next()
+                        .ok_or_else(|| ProbeError::Usage("--adapter-id 缺少值".into()))?,
+                );
+            }
+            "arm" => arm = true,
             "--pid" => {
                 let v = it
                     .next()
@@ -112,6 +147,21 @@ fn parse_args() -> Result<Args, ProbeError> {
             "install-uninstall" => mode = Some(Mode::InstallUninstall),
             other => return Err(ProbeError::Usage(format!("未知参数：{other}"))),
         }
+    }
+    // --actions 与 --adapter-id 只属于 arm；混用说明调用方意图不清，直接拒绝。
+    if arm {
+        if mode.is_some() {
+            return Err(ProbeError::Usage("只能给一个子命令".into()));
+        }
+        mode = Some(Mode::Arm {
+            actions: actions.ok_or_else(|| ProbeError::Usage("arm 缺少 --actions".into()))?,
+            adapter_id: adapter_id
+                .ok_or_else(|| ProbeError::Usage("arm 缺少 --adapter-id".into()))?,
+        });
+    } else if actions.is_some() || adapter_id.is_some() {
+        return Err(ProbeError::Usage(
+            "--actions 与 --adapter-id 只能与 arm 一起使用".into(),
+        ));
     }
     Ok(Args {
         pid: pid.ok_or_else(|| ProbeError::Usage("缺少 --pid".into()))?,
@@ -135,12 +185,14 @@ fn send(
     window: &sys::GameWindow,
     message: u32,
     host_pid: u32,
+    digest: [u8; 32],
     command: Command,
 ) -> Result<SendResult, ProbeError> {
     let mut local = shm.snapshot();
+    // expected_signature 为 0：本示例不发批量命令，背包一致性按 D-024 由宿主核对。
     let request = Request {
         command,
-        adapter_digest: [0; 32],
+        adapter_digest: digest,
         expected_signature: 0,
         deadline_ms: sys::tick_ms() + CLAIM_TIMEOUT.as_millis() as u64,
     };
@@ -218,6 +270,44 @@ fn wait_module(
     }
 }
 
+/// 与组件相同的算法取 `GameAssembly.dll` 的字节数与修改时间（Unix 秒）：两端不一致时组件拒绝启用。
+fn assembly_fingerprint(pid: u32) -> Result<(u64, i64), ProbeError> {
+    let path = sys::module_path(pid, GAME_ASSEMBLY)?.ok_or(ProbeError::AssemblyNotFound)?;
+    let meta = std::fs::metadata(&path).map_err(|e| ProbeError::AssemblyMetadata(e.to_string()))?;
+    let modified = meta
+        .modified()
+        .map_err(|e| ProbeError::AssemblyMetadata(e.to_string()))?;
+    let overflow = || ProbeError::AssemblyMetadata("修改时间超出范围".into());
+    let mtime = match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).map_err(|_| overflow())?,
+        Err(e) => -i64::try_from(e.duration().as_secs()).map_err(|_| overflow())?,
+    };
+    Ok((meta.len(), mtime))
+}
+
+/// 读取并校验 `actions.json`，组装 `Arm` 载荷（只在本进程内完成，不接触游戏）。
+fn arm_payload(pid: u32, actions: &PathBuf, adapter_id: &str) -> Result<ArmPayload, ProbeError> {
+    let file_error = |reason: String| ProbeError::ActionsFile {
+        path: actions.clone(),
+        reason,
+    };
+    let bytes = std::fs::read(actions).map_err(|e| file_error(e.to_string()))?;
+    let parsed = ActionsFile::parse(&bytes).map_err(|e| file_error(e.to_string()))?;
+    let (size, mtime) = assembly_fingerprint(pid)?;
+    let payload = ArmPayload::from_actions(adapter_id, size, mtime, &parsed)?;
+    // 只报告有没有 reads，不打印其中的类型名与偏移。
+    println!(
+        "actions.json：{} 个执行器入口，reads {}",
+        payload.entries.len(),
+        if payload.reads.is_some() {
+            "存在"
+        } else {
+            "缺失（组件会拒绝启用）"
+        }
+    );
+    Ok(payload)
+}
+
 fn run() -> Result<bool, ProbeError> {
     let args = parse_args()?;
     if !sys::is_game_process(args.pid, GAME_EXE)? {
@@ -226,6 +316,17 @@ fn run() -> Result<bool, ProbeError> {
     if sys::process_has_module(args.pid, DLL_FILE_NAME)? {
         return Err(ProbeError::ModuleAlreadyLoaded);
     }
+    // 先在本进程内准备好载荷：文件或指纹有问题时根本不安装钩子。
+    let (arm, digest) = match &args.mode {
+        Mode::Arm {
+            actions,
+            adapter_id,
+        } => (
+            Some(arm_payload(args.pid, actions, adapter_id)?),
+            adapter_digest(adapter_id),
+        ),
+        Mode::Probe | Mode::InstallUninstall => (None, [0; 32]),
+    };
     let window = sys::find_main_window(args.pid)?;
     println!(
         "游戏进程 {}：主窗口线程 {}，响应 {}",
@@ -255,10 +356,11 @@ fn run() -> Result<bool, ProbeError> {
 
     let mut thread_ok = None;
     let mut installed = None;
+    let mut arm_ok = None;
     let outcome: Result<(), ProbeError> = (|| {
-        match args.mode {
-            Mode::Probe => {
-                let r = send(&shm, &window, message, host_pid, Command::Probe)?;
+        match &args.mode {
+            Mode::Probe | Mode::Arm { .. } => {
+                let r = send(&shm, &window, message, host_pid, digest, Command::Probe)?;
                 print_result("Probe", &r);
                 if let SendResult::Responded(resp) = &r {
                     let same = resp.callback_thread_id == window.thread_id
@@ -270,6 +372,24 @@ fn run() -> Result<bool, ProbeError> {
                     );
                 }
                 installed = Some(sys::process_has_module(args.pid, DLL_FILE_NAME)?);
+                // 线程假设不成立时不发 Arm：直接卸载。
+                if let (Some(payload), Some(true)) = (&arm, thread_ok) {
+                    let r = send(
+                        &shm,
+                        &window,
+                        message,
+                        host_pid,
+                        digest,
+                        Command::Arm(payload.clone()),
+                    )?;
+                    print_result("Arm", &r);
+                    let ok = matches!(&r, SendResult::Responded(resp)
+                        if resp.outcome == Outcome::Ok && resp.armed);
+                    println!("启用成功：{ok}");
+                    arm_ok = Some(ok);
+                } else if arm.is_some() {
+                    arm_ok = Some(false);
+                }
             }
             Mode::InstallUninstall => {
                 installed = Some(wait_module(
@@ -281,7 +401,7 @@ fn run() -> Result<bool, ProbeError> {
             }
         }
         println!("组件已进入游戏进程：{installed:?}");
-        let r = send(&shm, &window, message, host_pid, Command::Unload)?;
+        let r = send(&shm, &window, message, host_pid, digest, Command::Unload)?;
         print_result("Unload", &r);
         Ok(())
     })();
@@ -301,7 +421,7 @@ fn run() -> Result<bool, ProbeError> {
     if thread_ok == Some(false) {
         println!("线程假设不成立：停止，不要继续任何实机动作。");
     }
-    Ok(gone && alive && responsive && thread_ok != Some(false))
+    Ok(gone && alive && responsive && thread_ok != Some(false) && arm_ok != Some(false))
 }
 
 fn main() -> ExitCode {
@@ -319,11 +439,11 @@ fn main() -> ExitCode {
 mod sys {
     #![allow(unsafe_code)]
 
-    use std::ffi::c_void;
+    use std::ffi::{OsString, c_void};
     use std::iter;
     use std::mem;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -417,6 +537,11 @@ mod sys {
 
     /// 游戏进程的模块列表中是否有名为 `name` 的模块（只读模块快照）。
     pub fn process_has_module(pid: u32, name: &str) -> Result<bool, ProbeError> {
+        Ok(module_path(pid, name)?.is_some())
+    }
+
+    /// 游戏进程中名为 `name` 的模块的完整路径（只读模块快照）；没有该模块时为 `None`。
+    pub fn module_path(pid: u32, name: &str) -> Result<Option<PathBuf>, ProbeError> {
         let snap = loop {
             // SAFETY: 无指针参数。模块快照在目标进程加载模块的瞬间可能返回 ERROR_BAD_LENGTH，按文档重试。
             let s =
@@ -436,12 +561,19 @@ mod sys {
         let mut ok = unsafe { Module32FirstW(snap.0, &mut entry) };
         while ok != 0 {
             if wide_eq_ignore_case(&entry.szModule, name) {
-                return Ok(true);
+                let end = entry
+                    .szExePath
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExePath.len());
+                return Ok(Some(PathBuf::from(OsString::from_wide(
+                    &entry.szExePath[..end],
+                ))));
             }
             // SAFETY: 同上。
             ok = unsafe { Module32NextW(snap.0, &mut entry) };
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// 游戏主窗口与其线程。

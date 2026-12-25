@@ -361,6 +361,145 @@ fn arm_payload_checks_adapter_id_and_size() {
     );
 }
 
+fn reads(v: &mut Value) -> &mut Value {
+    &mut v["reads"]["save_busy"]
+}
+
+fn assert_reads_field(err: &ActionsError, field: &str) {
+    match err {
+        ActionsError::Reads { field: f, .. } => {
+            assert_eq!(*f, field, "{err}");
+            assert!(err.to_string().contains(field), "错误文本应含字段名：{err}");
+            assert_eq!(err.field(), field);
+        }
+        other => panic!("应为 reads 字段错误 {field}：{other:?}"),
+    }
+}
+
+#[test]
+fn reads_are_parsed_and_round_trip() {
+    let file = actions();
+    let r = &file.reads.as_ref().unwrap().save_busy;
+    assert_eq!(r.class.name, "Archivist");
+    assert_eq!(r.static_field, "Instance");
+    assert_eq!(r.field_offset, 49);
+    let text = file.to_json_pretty().unwrap();
+    assert!(text.contains("\"field_offset\": 49"));
+    assert_eq!(ActionsFile::parse(text.as_bytes()).unwrap(), file);
+}
+
+#[test]
+fn missing_reads_is_still_valid_and_not_serialized() {
+    let mut v = actions_value();
+    v.as_object_mut().unwrap().remove("reads");
+    let file = ActionsFile::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert!(file.reads.is_none());
+    let text = file.to_json_pretty().unwrap();
+    assert!(!text.contains("reads"), "缺失的 reads 不应被写成 null");
+}
+
+#[test]
+fn reads_field_offset_bounds() {
+    let err = reject(|v| reads(v)["field_offset"] = json!(0));
+    assert_reads_field(&err, "reads.save_busy.field_offset");
+    let err = reject(|v| reads(v)["field_offset"] = json!(65_536));
+    assert_reads_field(&err, "reads.save_busy.field_offset");
+    let err = reject(|v| reads(v)["field_offset"] = json!(-8));
+    assert!(matches!(err, ActionsError::Json(_)));
+    let mut v = actions_value();
+    reads(&mut v)["field_offset"] = json!(65_535);
+    assert!(ActionsFile::parse(&serde_json::to_vec(&v).unwrap()).is_ok());
+}
+
+#[test]
+fn reads_strings_are_checked() {
+    let err = reject(|v| reads(v)["class"]["image"] = json!(""));
+    assert_reads_field(&err, "reads.save_busy.class.image");
+    let err = reject(|v| reads(v)["class"]["name"] = json!(""));
+    assert_reads_field(&err, "reads.save_busy.class.name");
+    let err = reject(|v| reads(v)["static_field"] = json!(""));
+    assert_reads_field(&err, "reads.save_busy.static_field");
+    let err = reject(|v| reads(v)["class"]["namespace"] = json!("a".repeat(257)));
+    assert_reads_field(&err, "reads.save_busy.class.namespace");
+    let err = reject(|v| reads(v)["static_field"] = json!("In\u{0}stance"));
+    assert_reads_field(&err, "reads.save_busy.static_field");
+    // 命名空间可以为空。
+    let mut v = actions_value();
+    reads(&mut v)["class"]["namespace"] = json!("");
+    assert!(ActionsFile::parse(&serde_json::to_vec(&v).unwrap()).is_ok());
+}
+
+#[test]
+fn reads_unknown_and_missing_fields_are_rejected() {
+    for (path, err) in [
+        ("reads", reject(|v| v["reads"]["inventory"] = json!({}))),
+        ("save_busy", reject(|v| reads(v)["width"] = json!(1))),
+        ("class", reject(|v| reads(v)["class"]["token"] = json!(1))),
+        ("missing save_busy", reject(|v| v["reads"] = json!({}))),
+        (
+            "missing field_offset",
+            reject(|v| {
+                reads(v).as_object_mut().unwrap().remove("field_offset");
+            }),
+        ),
+        ("not an object", reject(|v| v["reads"] = json!([1]))),
+    ] {
+        assert!(matches!(err, ActionsError::Json(_)), "{path}: {err:?}");
+    }
+}
+
+#[test]
+fn reads_duplicate_keys_are_rejected() {
+    let text = actions_json().replacen(
+        "\"field_offset\": 49",
+        "\"field_offset\": 49, \"field_offset\": 50",
+        1,
+    );
+    assert!(matches!(
+        ActionsFile::parse(text.as_bytes()),
+        Err(ActionsError::Json(_))
+    ));
+    let text = actions_json().replacen("\"reads\": {", "\"reads\": {}, \"reads\": {", 1);
+    assert!(matches!(
+        ActionsFile::parse(text.as_bytes()),
+        Err(ActionsError::Json(_))
+    ));
+}
+
+#[test]
+fn arm_payload_carries_reads() {
+    let payload = arm_payload();
+    assert_eq!(payload.reads, actions().reads);
+    let decoded = ArmPayload::decode(&payload.encode().unwrap()).unwrap();
+    assert_eq!(decoded.reads, payload.reads);
+
+    let mut file = actions();
+    file.reads = None;
+    let without = ArmPayload::from_actions(ADAPTER_ID, 1, 0, &file).unwrap();
+    assert!(without.reads.is_none());
+    let json = without.encode().unwrap();
+    assert!(!String::from_utf8(json.clone()).unwrap().contains("reads"));
+    assert_eq!(ArmPayload::decode(&json).unwrap(), without);
+}
+
+#[test]
+fn arm_payload_rejects_bad_reads() {
+    let mut payload = arm_payload();
+    if let Some(r) = payload.reads.as_mut() {
+        r.save_busy.field_offset = 0;
+    }
+    assert!(matches!(
+        payload.encode(),
+        Err(ProtoError::Actions(ActionsError::Reads { .. }))
+    ));
+    let mut v: Value = serde_json::from_slice(&arm_payload().encode().unwrap()).unwrap();
+    v["reads"]["save_busy"]["static_field"] = json!("");
+    assert!(matches!(
+        ArmPayload::decode(&serde_json::to_vec(&v).unwrap()),
+        Err(ProtoError::Actions(ActionsError::Reads { .. }))
+    ));
+}
+
 #[test]
 fn arm_payload_decode_rejects_unknown_fields_and_bad_entries() {
     let mut v: Value = serde_json::from_slice(&arm_payload().encode().unwrap()).unwrap();

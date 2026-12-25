@@ -47,6 +47,7 @@ pub use connection::GameConnection;
 pub use error::GameError;
 pub use executor_entries::{
     DiscoveredEntry, EntriesError, ExecutorEntries, discover_executor_entries,
+    discover_executor_entries_with, discover_save_busy_read,
 };
 pub use game_state::{CarriageAutomation, GameStatus};
 pub use identify::{LogicalKey, LogicalTypes, identify};
@@ -55,7 +56,9 @@ pub use layouts::{
     Layouts, build_layouts, generate_layouts, generate_layouts_and_entries, sha256_file,
 };
 pub use metadata::Metadata;
-pub use model::{EnumConstant, FieldInfo, GameModel, MethodInfo, ParameterInfo, TypeInfo};
+pub use model::{
+    EnumConstant, FieldInfo, GameModel, MethodInfo, ParameterInfo, TypeInfo, TypeNameFormat,
+};
 pub use pe::PeImage;
 pub use process::{GameProcess, MemoryReader, MemoryWriter, ProcessWriter};
 pub use registration::MetadataRegistration;

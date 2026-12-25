@@ -50,7 +50,14 @@ pub fn actions_json() -> String {
       },
       "args": []
     }
-  ]
+  ],
+  "reads": {
+    "save_busy": {
+      "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Archivist" },
+      "static_field": "Instance",
+      "field_offset": 49
+    }
+  }
 }"#
     .to_owned()
 }
