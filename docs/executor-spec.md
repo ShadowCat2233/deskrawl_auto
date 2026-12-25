@@ -119,10 +119,84 @@ M8c-2 与 M8c-3 可并行，M8c-4 与 M8c-5 可并行。本文第 3 节为 M8c-1
 
 通过第 1 节全部门禁，新增测试不少于 40 个，并提交报告：新增文件、测试数量、门禁输出摘要、与本规范的偏离及理由。
 
-## 4. 后续各轮摘要（开始前补写详细规范）
+## 4. M8c-2：`deskrawl-executor`（cdylib）
 
-- **M8c-2**：钩子回调只处理注册消息，处理后改为 `WM_NULL` 并调用下一个钩子；重入标志；`catch_unwind`；该 crate 的发布配置使用 `panic = "unwind"` 并在 `architecture.md` 登记；IL2CPP 访问经 trait（`Il2cppRuntime`），生产实现放 `sys.rs`，测试用假运行时；`Probe` 返回线程核对。实机验收：`Probe` 报告回调线程等于窗口线程且 `il2cpp_is_vm_thread` 为真；加载、卸载后模块消失、游戏正常。
-- **M8c-3**：把 `write_probe entries` 的识别规则移入 `deskrawl-game`，`deskrawl-adapt generate` 输出 `actions.json`；单元测试用虚构反汇编片段。
-- **M8c-4**：`deskrawl-app` 加载组件 DLL 前核对其 SHA-256 等于随包清单；启用前核对第 4.3 节五步；`perform` 返回 `BulkResult`；`ExecReceipt` 入 store（schema 1）；设置 `settings.managed.auto_execute` 默认 `false`；会话开始时要求用户确认“没有在拖拽物品”，执行时要求鼠标左键未按下（D-023）；每次 `apply` 前备份存档目录。
-- **M8c-5**：`ExecutingBulk` 状态与 `ManagedBackend::perform`、`executor_status`；穷举失败注入；首次 `apply` 限存入（D-023 的顺序）。
-- **M8c-6**：接口、界面开关、风险说明（转述 D-022）；实机完整验收。
+### 4.1 要求
+
+- 新 crate `deskrawl-executor`，`crate-type = ["cdylib", "rlib"]`（rlib 供测试与示例使用）。依赖：`deskrawl-exec-proto`、`windows-sys`（与工作区现有版本一致，只增加所需 feature）。不依赖其他内部 crate。
+- `unsafe_code = "deny"`，只在 `sys.rs` 放开，且 `undocumented_unsafe_blocks = "deny"`：每个 `unsafe` 块上写中文 `// SAFETY:` 说明不变量。除 `sys.rs` 外的逻辑（命令处理、核对、状态转换）全部是安全 Rust，并通过 trait 与系统隔离，便于用假实现测试。
+- 工作区发布配置现为 `panic = "abort"`。Cargo 不支持按 crate 覆盖 panic 策略，因此：把工作区 `[profile.release]` 与 `[profile.dev]`（如有）的 `panic` 改为 `"unwind"`，在 `docs/architecture.md` 登记理由（组件在游戏进程内运行，panic 必须在 FFI 边界被捕获并转成响应，不能终止游戏）；回调入口用 `std::panic::catch_unwind` 包住，捕获后写 `Failed`/`Internal` 响应。其余二进制行为不变，工作区的 `panic = "deny"` lint 与禁止 `unwrap/expect` 的规则继续生效。
+- 不创建线程，不在 `DllMain` 中做任何工作（`DllMain` 只对 `DLL_PROCESS_ATTACH` 调用 `DisableThreadLibraryCalls` 并返回真），不写游戏内存，不修改任何游戏文件、注册表或 PlayerPrefs。
+
+### 4.2 导出与回调
+
+- 导出 `deskrawl_executor_hook_proc`：`extern "system" fn(code: i32, wparam: usize, lparam: isize) -> isize`，是 `WH_GETMESSAGE` 的 `GetMsgProc`。逻辑：
+  1. `code < 0` 直接 `CallNextHookEx`；
+  2. 仅当 `wparam == PM_REMOVE` 且消息号等于本组件注册的消息（`RegisterWindowMessageW`，名称含协议版本，例如 `deskrawl_auto.executor.v1`）才处理，把该消息的 `message` 改成 `WM_NULL`，其他消息原样交给 `CallNextHookEx`；
+  3. 处理 = 用消息的 `lParam`（宿主进程编号）打开共享内存 `Local\deskrawl_auto.executor.<pid>`（只读写映射，成功后缓存，宿主编号变化时重新打开），然后调用 `handle_request`。
+- 再导出 `deskrawl_executor_version() -> u32` 供宿主加载后核对组件版本。
+- 重入保护：模块内一个 `AtomicBool`，处理期间再进入的回调直接放行不处理。
+- 线程核对：第一次处理时记录当前线程编号与游戏窗口线程编号（用 `GetCurrentThreadId` 与 `GetWindowThreadProcessId(窗口)`，窗口取本进程中第一个可见的顶层窗口，找不到则 `ThreadMismatch`），此后每次核对；同时要求 `il2cpp_is_vm_thread(null)` 为真且 `il2cpp_thread_current` 非空。
+
+### 4.3 `handle_request` 与运行时抽象
+
+- 纯安全 Rust，入参：共享内存缓冲区（`&mut [u8; SHM_SIZE]`）、`&mut dyn Il2cppRuntime`、`&dyn Platform`、`&mut ExecutorState`。流程严格按 `deskrawl-exec-proto` 的状态转换：`component_claim` → 校验截止时间与序号 → 执行 → `component_respond`。
+- `Platform` trait：当前线程编号、游戏窗口线程编号、单调时钟（毫秒）、加载的 `GameAssembly.dll` 的基址、路径、大小与修改时间。
+- `Il2cppRuntime` trait（生产实现在 `sys.rs`，测试用假实现）：
+  - `resolve_class(image, namespace, name) -> Option<ClassHandle>`；
+  - `find_method_by_token(class, token) -> Option<MethodInfo>`，`MethodInfo` 含参数个数、参数类型全名、返回类型全名、是否静态、代码地址；
+  - `read_code_digest(address) -> [u8; 16]`（对入口代码计算 SHA-256 前 16 字节，算法与规格 `executor-spike.md` 第 4.3 节一致：取入口处固定 64 字节参与摘要，具体长度作为常量并在测试中固定，同一常量供 M8c-3 生成时使用，放在 `deskrawl-exec-proto` 中导出，若 M8c-1 未提供则在本轮于 proto 中新增 `CODE_DIGEST_LEN` 常量并补测试）；
+  - `static_field_object(class, field) -> Option<ObjectHandle>`（读单例，并核对原生对象存活标志由游戏方法 `UnityEngine.Object` 的原生指针字段表示，通过运行时抽象返回 `alive: bool`）；
+  - `invoke(method, receiver: Option<ObjectHandle>, args: &[Arg]) -> InvokeResult { Ok(Value) | ManagedException(String) }`；
+  - `is_vm_thread() -> bool`、`save_system_busy() -> Option<bool>`、`game_state_allows() -> Option<bool>`（游戏状态为游玩中、城镇、不在一局中，具体字段由 `Arm` 条目之外的固定只读规则读取；本轮若无法从 IL2CPP 导出可靠取得，则 `game_state_allows` 返回 `None` 并让宿主在外部只读检查，组件侧对 `None` 视为“不额外拒绝”，在文档中说明）。
+- `ExecutorState`：是否已 `Arm`、已解析的三个方法与接收对象字段、记录的线程编号、重入标志、上次处理序号。
+- 命令行为：
+  - `Probe`：不调用游戏方法；写响应标志 `main_thread_ok`、线程编号、组件版本、`armed`；已 `Arm` 时再核对三个方法仍可解析。
+  - `Arm(payload)`：先核对 `GameAssembly.dll` 的大小与修改时间等于载荷；再对每个条目按 `executor-spike.md` 第 4.3 节第 3、4、5 步逐项核对（类、token、静态性、参数个数与类型名、返回类型名、代码地址 = 基址 + `rva`、代码摘要、接收对象静态字段存在）；全部通过才 `armed`；任一失败 `Refused/ArmCheckFailed`，并清除已 `armed` 状态。
+  - `SalvageAll/SellAll/DepositAll`：未 `Arm` → `NotArmed`；线程不符 → `ThreadMismatch`；存档系统“忙” → `SaveBusy`；接收对象缺失或原生对象不存活 → `ReceiverMissing`；请求摘要（`request.signature`，宿主写入的背包摘要）与组件现读背包得到的摘要不同 → `SignatureMismatch`（背包读取经 `Il2cppRuntime::inventory_digest()` 抽象返回 `Option<u64>`，用 proto 的 `inventory_signature`，读不到则 `SignatureMismatch`）；通过后记录执行前摘要，调用，记录执行后摘要与耗时；返回值按方法签名解释（分解 `Int32`，存入为 `(Int32, Int32)`），托管异常 → `Failed/ManagedException` 并带异常文本；分解参数只允许 `args` 中的四个值之一。
+  - `Unload`：清除 `armed`、缓存与共享内存映射，写 `Ok`。
+- 每个动作都不重试；分解、出售的前置不满足一律拒绝，不降级。
+
+### 4.4 测试（假运行时，不碰游戏）
+
+- 每条命令的成功路径，以及每种拒绝与失败：未 `Arm`、`Arm` 时 token、静态性、参数、返回类型、RVA、摘要、接收对象各自不符，大小或时间不符；线程不符；保存忙；接收对象缺失；摘要不符；托管异常；越界品质；截止时间已过；重复序号；撤销后领取；重入。
+- 状态与回执：每次处理后缓冲区都能被 `deskrawl-exec-proto` 解码，且字段符合预期；panic 注入（假运行时故意 panic）被转成 `Failed/Internal`，缓冲区仍合法。
+- 至少 40 个测试。
+
+### 4.5 实机验收（只做 `Probe` 与安装卸载，不 `Arm`，不调用任何游戏方法）
+
+提供示例 `crates/deskrawl-executor/examples/hook_probe.rs`（宿主侧，`unsafe` 同样只在该示例的 `sys` 模块，并按 `deskrawl-app` 现有约定写注释）：
+
+```
+cargo run -p deskrawl-executor --example hook_probe -- --pid <游戏进程编号> --dll <deskrawl_executor.dll 路径> probe
+cargo run -p deskrawl-executor --example hook_probe -- --pid <游戏进程编号> --dll <路径> install-uninstall
+```
+
+- 做法：宿主 `LoadLibraryW` 加载组件 DLL，取回调地址；创建共享内存；按进程编号找游戏主窗口与窗口线程；`SetWindowsHookExW`；写 `Probe` 请求，`PostMessageW` 注册消息；轮询状态；打印响应；`Unload`；`UnhookWindowsHookEx`；确认游戏进程模块列表中该模块已消失（`CreateToolhelp32Snapshot` 只读枚举）。
+- 实机条件：D-021、D-022、D-023 允许；游戏在城镇，用在线角色。开始前不需要备份存档（本轮不写任何存档数据），但仍要确认游戏在 `Probe` 之后继续正常运行（再读一次只读状态与 `state_probe`）。
+- 报告中要写明：回调线程是否等于窗口线程、`il2cpp_is_vm_thread` 是否为真、卸载后模块是否消失、游戏是否正常；若线程假设不成立，立即停止并报告，不要自行改方案。
+- 钩子安装在目标线程上，卸载后若游戏崩溃或异常，立即停止所有实机动作并报告。
+
+## 5. M8c-3：生成 `actions.json`
+
+- `deskrawl-game`：把 `crates/deskrawl-game/examples/write_probe.rs` 中 `entries` 子命令的识别规则移入库，新增模块 `executor_entries`，对外 `pub fn discover_executor_entries(game: &GameFiles) -> Result<ExecutorEntries, EntriesError>`；`ExecutorEntries` 能转换为 `deskrawl_exec_proto::ActionsFile`。识别规则保持原样：每条规则的候选必须恰好一个，否则返回带规则名的 `EntriesError::NotUnique/NotFound`，不生成。代码摘要用 `deskrawl-exec-proto` 的 `CODE_DIGEST_LEN` 与同一算法（若 M8c-2 尚未提供该常量，本轮在 proto 中新增并补测试，并与 M8c-2 的负责人协调：谁先提交谁新增，另一方复用；提交前先 `git pull` 不适用，直接读工作区即可）。`write_probe entries` 改为调用库函数，保持输出不变。
+- `deskrawl-adapt`：`generate` 额外输出 `data/actions.json`（规格 `gap-spec.md` 第 8 节与本文 3.5），识别失败时不输出该文件并在 `generate` 的人类可读输出里说明原因，退出码仍为 0（只读与锁定功能不受影响）；`pack/verify/inspect/diff` 把 `actions.json` 当作可选数据文件，按 `gap-spec.md` 的哈希清单规则处理；`verify` 对存在的 `actions.json` 调用 `ActionsFile::validate`。
+- 测试：识别规则用虚构的反汇编片段与虚构元数据（沿用 `deskrawl-game` 现有测试夹具的方式）；候选 0 个、2 个、签名不符各自报错；`actions.json` 往返；`generate` 在没有游戏文件时的行为不变。至少 20 个新测试。
+- 实机（只读）：在本机游戏上运行 `deskrawl-adapt generate --game <游戏目录> --out <临时目录>`，确认生成了通过 `validate` 的 `actions.json`；临时目录结束后用单条 `Remove-Item -LiteralPath` 删除；报告中不得贴出 token、RVA 或摘要的值。
+
+## 6. M8c-5：托管状态机的 `ExecutingBulk`
+
+- 只改 `deskrawl-managed`（以及它依赖的 `deskrawl-store` 设置结构），不依赖 `deskrawl-executor` 或 `deskrawl-app`。
+- 设置：`settings.managed.auto_execute: bool`，默认 `false`，`schema` 与迁移沿用现有设置文档的规则（旧文件缺字段时按默认值读入，不报错）。
+- `ManagedBackend` 增加（带默认实现，使现有后端无需改动）：`executor_status(&mut self) -> ExecutorStatus`（`Unavailable(原因) | Available`，默认 `Unavailable(NotImplemented)`）与 `perform(&mut self, request: &BulkRequest) -> Result<BulkResult, ManagedError>`（默认返回 `ManagedError::ExecutorUnavailable`）。类型 `BulkRequest`、`BulkResult`、`BulkAction`、`BulkOutcome` 按 `executor-spike.md` 第 5.1 节。
+- 状态机：提交点之后，若 `auto_execute` 为真、写入允许规则满足（在线角色需要 `writes.allow_online`）、`executor_status` 为 `Available`、本会话用户已确认“没有在拖拽物品”（新增后端方法 `drag_confirmed()`，默认 `false`），则进入 `ExecutingBulk`，否则沿用 `AwaitingUser`，并在状态里写明原因（枚举，供界面显示）。
+- `ExecutingBulk` 的转换：`Ok`/`NoOp` → `Verifying`；`NotStarted` → `Paused`（可重试，计数器加一，连续 3 次后停止）；`Failed`、`Unknown`、`Refused` → `Stopped`，`Unknown` 的回执要求用户检查游戏；`perform` 返回错误 → `Stopped`。
+- 首次 `apply` 限制：同一数据目录首次成功执行前，只允许 `DepositAll`；计划里的分解或出售在首次成功前不执行，保持人工步骤，并在计划说明中写明原因（D-023）。
+- `Verifying`：沿用现有核验，另外对照 `BulkResult.returned`：分解件数或存入格数应等于读回中消失的格子数，不等时记为警告，不改变结论。
+- 回执：`BulkResult.receipt` 的编号写入轮次回执（只记录编号字符串，真实 `ExecReceipt` 在 M8c-4 由 app 写）。
+- 测试：模拟后端实现 `perform`，按 `executor-spike.md` 第 2.2 节规则建模三个批量方法（跳过锁定、受保护、开关范围、战斗自动化、仓库容量）；对“每一步 × 每类失败”（`NotStarted`、`Failed`、`Unknown`、`Refused`、返回值不符、核验发现锁定物品丢失、`perform` 返回错误）穷举断言状态与回执；`auto_execute=false`、执行器不可用、在线角色未允许、未确认拖拽各自走回 `AwaitingUser`；重启后恢复为 `Paused`。至少 30 个新测试；现有测试全部保持通过。
+
+## 7. 后续（开始前补写）
+
+- **M8c-4**：`deskrawl-app` 加载组件 DLL 前核对其 SHA-256 等于随包清单；启用前核对 `executor-spike.md` 第 4.3 节五步；`perform` 的真实实现；`ExecReceipt` 入 store（schema 1）；每次 `apply` 前备份存档目录；执行时要求鼠标左键未按下（D-023）。
+- **M8c-6**：接口、界面开关、风险说明（转述 D-022）；实机完整验收，顺序按 D-023。
