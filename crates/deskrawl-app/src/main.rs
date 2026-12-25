@@ -5,6 +5,7 @@ mod cli;
 mod icon;
 mod instance;
 mod shell;
+mod steam_login;
 mod sys;
 mod window;
 
@@ -169,6 +170,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 port,
                 saved: app.settings().window,
                 webview_data: data_dir.runtime_dir().join(WEBVIEW2_DIR),
+                steam_webview_data: data_dir.steam_webview_dir(),
                 runtime: handle,
                 capture,
             };

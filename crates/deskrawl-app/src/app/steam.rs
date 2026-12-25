@@ -454,7 +454,7 @@ impl App {
             steam.login_open = false;
             std::mem::take(&mut steam.pending_webview_clear)
         };
-        if retry_clear && let Err(error) = self.store.clear_steam_webview() {
+        if retry_clear && let Err(error) = self.clear_webview_with_retry() {
             self.log(
                 "steam",
                 "webview_clear_failed",
@@ -462,6 +462,33 @@ impl App {
                 json!({}),
             );
         }
+        self.publish_steam();
+    }
+
+    /// 窗口刚关闭时 WebView2 的浏览器进程可能仍占用数据目录，最多重试约 2 秒。
+    fn clear_webview_with_retry(&self) -> Result<bool, deskrawl_store::StoreError> {
+        let mut attempt = 0;
+        loop {
+            match self.store.clear_steam_webview() {
+                Ok(done) => return Ok(done),
+                Err(error) if attempt >= 10 => return Err(error),
+                Err(_) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+
+    /// 登录窗口无法创建：记录原因并视为已关闭。
+    pub fn steam_login_unavailable(&self, reason: &str) {
+        let message = format!("无法打开 Steam 登录窗口：{reason}");
+        {
+            let mut steam = self.steam();
+            steam.login_open = false;
+            steam.login_error = Some(message.clone());
+        }
+        self.log("steam", "login_failed", message, json!({}));
         self.publish_steam();
     }
 

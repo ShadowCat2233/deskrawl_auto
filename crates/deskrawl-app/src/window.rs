@@ -21,6 +21,7 @@ use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 use crate::icon;
 use crate::shell::{Capture, Hotkeys, TrayAction, create_tray};
+use crate::steam_login::LoginWindow;
 
 /// 窗口标题。
 pub const TITLE: &str = "deskrawl_auto";
@@ -43,6 +44,10 @@ pub enum UserEvent {
     Hotkey(u32),
     /// settings 已改变，重新注册老板键。
     SettingsChanged,
+    /// 打开（或置前）Steam 登录窗口。
+    OpenSteamLogin,
+    /// 关闭 Steam 登录窗口（退出登录时）。
+    CloseSteamLogin,
 }
 
 /// WebView2 运行时是否可用。
@@ -97,6 +102,22 @@ impl Desktop for ShellDesktop {
         }
         self.capture.run(timeout)
     }
+
+    fn open_steam_login(&self) -> Result<(), String> {
+        let proxy = self
+            .proxy
+            .as_ref()
+            .ok_or_else(|| "无窗口模式下不能打开 Steam 登录窗口".to_owned())?;
+        proxy
+            .send_event(UserEvent::OpenSteamLogin)
+            .map_err(|_| "窗口已关闭".to_owned())
+    }
+
+    fn close_steam_login(&self) {
+        if let Some(proxy) = &self.proxy {
+            let _ = proxy.send_event(UserEvent::CloseSteamLogin);
+        }
+    }
 }
 
 /// 窗口参数。
@@ -107,6 +128,8 @@ pub struct WindowOptions {
     pub saved: WindowSettings,
     /// WebView2 用户数据目录。
     pub webview_data: PathBuf,
+    /// Steam 登录窗口独立的 WebView2 用户数据目录。
+    pub steam_webview_data: PathBuf,
     /// 本机服务的异步运行时（托盘菜单发起连接、刷新等操作时使用）。
     pub runtime: tokio::runtime::Handle,
     /// 组合键捕获状态（捕获时忽略老板键）。
@@ -281,9 +304,23 @@ pub fn run(
     };
     register(&mut hotkeys);
 
-    event_loop.run_return(|event, _, control_flow| {
+    let mut login: Option<LoginWindow> = None;
+    let close_login = |login: &mut Option<LoginWindow>| {
+        if login.take().is_some() {
+            app.steam_login_closed();
+        }
+    };
+
+    event_loop.run_return(|event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::WindowEvent {
+                window_id, event, ..
+            } if login.as_ref().is_some_and(|l| l.id() == window_id) => {
+                if matches!(event, WindowEvent::CloseRequested) {
+                    close_login(&mut login);
+                }
+            }
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
                     save(&geometry, &window);
@@ -317,9 +354,25 @@ pub fn run(
                 }
             }
             Event::UserEvent(UserEvent::SettingsChanged) => register(&mut hotkeys),
+            Event::UserEvent(UserEvent::OpenSteamLogin) => match &login {
+                Some(window) => window.focus(),
+                None => match LoginWindow::open(target, options.steam_webview_data.clone()) {
+                    Ok(window) => login = Some(window),
+                    Err(error) => app.steam_login_unavailable(&format!("{error:#}")),
+                },
+            },
+            Event::UserEvent(UserEvent::CloseSteamLogin) => close_login(&mut login),
             _ => {}
         }
+        if let Some(window) = &mut login {
+            if window.poll(app) {
+                close_login(&mut login);
+            } else if *control_flow == ControlFlow::Wait {
+                *control_flow = ControlFlow::WaitUntil(window.next_poll());
+            }
+        }
     });
+    close_login(&mut login);
     hotkeys.clear();
     drop(tray);
     drop(webview);
