@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- M11a 只读预研（`docs/m11a-spike.md`）：从 metadata 与只读内存确认角色已穿戴槽位（`EquipmentManager` 的 13 槽与两个 `EquipSlotId` 键字典、uid→物品注册表实例）、当前英雄职业与基础属性（`GameManager`/`HeroData`/`PlayerData`/`Player`/`Character`）、仆从定义与进度（`SlaveManager`，`pcs` 的 `Rein_*` 为解锁消耗品而非装备）以及仆从装备标识（`EquipSlotType.Minion`）与 `StatModifier` 词条结构；补充 `ObscuredInt`/`ObscuredLong`/`ObscuredDouble` 的解码与校验（反汇编确认）；新增只读探针 `crates/deskrawl-game/examples/character_probe.rs`。
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
