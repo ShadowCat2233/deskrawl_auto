@@ -38,6 +38,7 @@
 mod actions;
 mod block;
 mod command;
+mod digest;
 mod error;
 pub mod layout;
 mod response;
@@ -53,6 +54,7 @@ pub use block::{
     host_cancel, host_init,
 };
 pub use command::{Command, CommandKind, Rarity};
+pub use digest::{CODE_DIGEST_HEX_LEN, CODE_DIGEST_LEN, code_digest_hex};
 pub use error::{ActionsError, ProtoError};
 pub use layout::{MAGIC, PROTOCOL_VERSION, SHM_SIZE, ShmBuf};
 pub use response::{
