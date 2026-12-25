@@ -89,6 +89,7 @@ const CODE_TEXT = {
   stale_snapshot: "快照已更新，请先查看最新的预览。",
   write_failed: "写操作失败。",
   first_apply_single: "第一次应用只允许一项，成功后才允许批量。",
+  no_update: "没有可安装的更新。",
 };
 
 export function actionText(action) {
@@ -596,4 +597,81 @@ export function layoutContainer(container, slots) {
     }
   }
   return cells;
+}
+
+// ---- 更新、托盘与老板键（M9a） ----
+
+const UPDATE_STATUS_TEXT = {
+  idle: "尚未检查",
+  checking: "正在检查……",
+  up_to_date: "已是最新版本",
+  available: "有新版本可安装",
+  unavailable: "最新版本不可安装",
+  downloading: "正在下载并校验……",
+  installing: "正在安装……",
+  restarting: "安装完成，正在重新启动……",
+  failed: "失败",
+};
+
+export function updateStatusText(status) {
+  return UPDATE_STATUS_TEXT[status] ?? String(status ?? "");
+}
+
+const UPDATE_BUSY = ["checking", "downloading", "installing", "restarting"];
+
+// 更新面板按钮是否可用及不可用的原因。`offline` 取自 state.offline。
+export function updateActions(update, offline) {
+  const busy = UPDATE_BUSY.includes(update?.status);
+  let reason = "";
+  if (offline) {
+    reason = "当前处于离线模式，不检查也不下载更新。";
+  } else if (!update?.repository) {
+    reason = "未设置更新仓库，不检查更新，也不发出请求。";
+  }
+  return {
+    canCheck: !reason && !busy,
+    canInstall: !offline && !busy && Boolean(update?.available),
+    busy,
+    reason,
+  };
+}
+
+const REPOSITORY_PART = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const REPOSITORY_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+
+// 仓库名的前端预检（后端会再校验）：空字符串或 `owner/name`。
+export function repositoryValid(text) {
+  if (text === "") {
+    return true;
+  }
+  const parts = text.split("/");
+  if (parts.length !== 2) {
+    return false;
+  }
+  const [owner, name] = parts;
+  return REPOSITORY_PART.test(owner) && REPOSITORY_NAME.test(name) && name !== "." && name !== "..";
+}
+
+// 托盘与老板键状态的说明行。
+export function shellLines(shell) {
+  if (!shell?.window) {
+    return ["无窗口模式：不创建托盘，不注册老板键。"];
+  }
+  const lines = [shell.tray ? "托盘图标已创建。" : `托盘图标不可用：${shell.tray_error ?? "原因未知"}`];
+  if (!shell.hotkey) {
+    lines.push("未设置老板键。");
+  } else if (shell.hotkey_registered) {
+    lines.push(`老板键 ${shell.hotkey} 已生效。`);
+  } else {
+    lines.push(`老板键 ${shell.hotkey} 未生效：${shell.hotkey_error ?? "原因未知"}`);
+  }
+  return lines;
+}
+
+// 组合键捕获接口的结果说明。
+export function captureText(result) {
+  if (result?.hotkey) {
+    return `已录制 ${result.hotkey}，保存设置后生效。`;
+  }
+  return result?.reason === "cancelled" ? "已取消录制。" : "10 秒内没有按下组合键。";
 }

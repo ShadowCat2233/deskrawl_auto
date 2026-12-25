@@ -9,6 +9,8 @@ const CATEGORIES = [
   { value: "rules", label: "规则" },
   { value: "adapt", label: "适配" },
   { value: "settings", label: "设置" },
+  { value: "update", label: "更新" },
+  { value: "shell", label: "托盘与热键" },
 ];
 const LEVEL_TEXT = { info: "信息", warn: "警告", error: "错误", debug: "调试" };
 

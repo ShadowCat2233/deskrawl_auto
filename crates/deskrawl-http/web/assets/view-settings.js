@@ -1,16 +1,27 @@
-// 设置页：语言、监控、网络、写操作、数据目录、按区块重置。
+// 设置页：语言、监控、网络、写操作、窗口与托盘、老板键、更新、数据目录、按区块重置。
 
 import { ApiError } from "./api.js";
 import { button, confirmDialog, el, field, replace, toast } from "./dom.js";
-import { MONITOR_MAX, MONITOR_MIN } from "./logic.js";
+import {
+  MONITOR_MAX,
+  MONITOR_MIN,
+  captureText,
+  errorSummary,
+  repositoryValid,
+  shellLines,
+  updateActions,
+  updateStatusText,
+} from "./logic.js";
 
 const SECTIONS = [
   { value: "language", label: "语言" },
   { value: "monitor", label: "自动刷新" },
   { value: "network", label: "网络" },
   { value: "adapt", label: "适配包来源" },
-  { value: "window", label: "窗口位置与大小" },
+  { value: "window", label: "窗口（位置、大小与托盘）" },
+  { value: "hotkeys", label: "老板键" },
   { value: "writes", label: "写操作" },
+  { value: "update", label: "更新" },
   { value: "all", label: "全部设置" },
 ];
 
@@ -19,8 +30,77 @@ const ONLINE_RISK = "在线存档由服务器保存，本地备份无法回滚�
 export function createSettings(ctx, root) {
   const { store, api } = ctx;
   const form = el("form", { class: "card settings", attrs: { "aria-label": "设置" } });
+  const updateCard = el("section", { class: "card", attrs: { "aria-label": "更新" } });
   const resets = el("section", { class: "card" });
-  replace(root, el("div", { class: "settings-layout" }, form, resets));
+  const shellHost = el("div", { class: "muted small", attrs: { "aria-live": "polite" } });
+  replace(root, el("div", { class: "settings-layout" }, form, el("div", {}, updateCard, resets)));
+
+  function renderShell() {
+    replace(shellHost, ...shellLines(store.state?.shell).map((text) => el("p", { text })));
+  }
+
+  function renderUpdate() {
+    const update = store.update;
+    if (!update) {
+      replace(updateCard, el("h2", { text: "更新" }), el("p", { class: "muted", text: "正在读取更新状态……" }));
+      return;
+    }
+    const actions = updateActions(update, store.state?.offline === true);
+    const check = button(
+      "检查更新",
+      (e) =>
+        ctx.run(e.currentTarget, async () => {
+          store.update = await api.post("/update/check");
+          renderUpdate();
+        }),
+      { iconName: "refresh", disabled: !actions.canCheck },
+    );
+    const install = button(
+      "安装并重新启动",
+      async (e) => {
+        const node = e.currentTarget;
+        const ok = await confirmDialog({
+          title: `安装 ${update.available?.version ?? ""}`,
+          body: [
+            "下载后先验证发布签名与 SHA-256，任何一步失败都不会替换文件。",
+            "安装成功后助手会以相同参数重新启动，未保存的规则草稿会丢失。请确认手头的工作已经保存。",
+          ],
+          confirmText: "已保存，安装并重新启动",
+        });
+        if (!ok) return;
+        await ctx.run(node, () => api.post("/update/install", { saved: true }));
+      },
+      { kind: "primary", disabled: !actions.canInstall },
+    );
+    const available = update.available;
+    replace(
+      updateCard,
+      el("h2", { text: "更新" }),
+      el(
+        "dl",
+        { class: "facts" },
+        el("dt", { text: "当前版本" }),
+        el("dd", { text: update.current }),
+        el("dt", { text: "状态" }),
+        el("dd", { text: updateStatusText(update.status) }),
+        el("dt", { text: "上次检查" }),
+        el("dd", { text: update.last_check ?? "尚未检查" }),
+      ),
+      update.message
+        ? el("p", { class: update.status === "failed" ? "banner banner-error small" : "muted small", text: update.message })
+        : null,
+      available
+        ? el(
+            "div",
+            { class: "update-notes" },
+            el("p", { text: `新版本 ${available.version}${available.published_at ? `（发布于 ${available.published_at}）` : ""}` }),
+            available.notes ? el("pre", { class: "notes", text: available.notes }) : null,
+          )
+        : null,
+      actions.reason ? el("p", { class: "muted small", text: actions.reason }) : null,
+      el("div", { class: "button-row" }, check, install),
+    );
+  }
 
   function languages() {
     const list = store.state?.catalog?.languages ?? [];
@@ -64,6 +144,42 @@ export function createSettings(ctx, root) {
         },
       },
     });
+    const closeToTray = el("input", { type: "checkbox", checked: settings.window?.close_to_tray === true });
+    const hotkey = el("input", {
+      type: "text",
+      value: settings.hotkeys?.toggle_window ?? "",
+      placeholder: "例如 Ctrl+Alt+D；留空表示不注册",
+      attrs: { autocomplete: "off", spellcheck: "false" },
+    });
+    const captureStatus = el("p", { class: "hint", attrs: { "aria-live": "polite" } });
+    const record = button(
+      "录制组合键",
+      (e) =>
+        ctx.run(e.currentTarget, async () => {
+          captureStatus.textContent = "请在 10 秒内按下组合键（至少一个修饰键），按 Esc 取消……";
+          try {
+            const result = await api.post("/window/hotkey-capture");
+            if (result.hotkey) {
+              hotkey.value = result.hotkey;
+            }
+            captureStatus.textContent = captureText(result);
+          } catch (err) {
+            captureStatus.textContent = err instanceof ApiError ? errorSummary(err.info) : String(err);
+          }
+        }),
+      { disabled: store.state?.shell?.window === false },
+    );
+    const clearHotkey = button("清除", () => {
+      hotkey.value = "";
+      captureStatus.textContent = "已清除，保存设置后生效。";
+    });
+    const repository = el("input", {
+      type: "text",
+      value: settings.update?.repository ?? "",
+      placeholder: "owner/name；留空表示不检查更新",
+      attrs: { autocomplete: "off", spellcheck: "false" },
+    });
+    const autoCheck = el("input", { type: "checkbox", checked: settings.update?.auto_check === true });
     const errorHost = el("div");
     const saveButton = el("button", { type: "submit", class: "btn btn-primary", text: "保存设置" });
     form.onsubmit = async (event) => {
@@ -73,6 +189,11 @@ export function createSettings(ctx, root) {
         replace(errorHost, el("p", { class: "error-title", text: `刷新间隔应为 ${MONITOR_MIN}–${MONITOR_MAX} 秒的整数。` }));
         return;
       }
+      const repo = repository.value.trim();
+      if (!repositoryValid(repo)) {
+        replace(errorHost, el("p", { class: "error-title", text: "更新仓库应为 GitHub 的 owner/name，或留空。" }));
+        return;
+      }
       replace(errorHost);
       const next = {
         ...settings,
@@ -80,6 +201,9 @@ export function createSettings(ctx, root) {
         monitor: { enabled: monitorOn.checked, interval_secs: seconds },
         network: { enabled: network.checked },
         writes: { ...settings.writes, allow_online: allowOnline.checked },
+        window: { ...settings.window, close_to_tray: closeToTray.checked },
+        hotkeys: { ...settings.hotkeys, toggle_window: hotkey.value.trim() || null },
+        update: { ...settings.update, repository: repo, auto_check: autoCheck.checked },
       };
       const body = { settings: next, expected_revision: doc.revision };
       if (allowOnline.checked && !wasOnline) {
@@ -121,9 +245,27 @@ export function createSettings(ctx, root) {
         el("label", { class: "check" }, allowOnline, el("span", { text: "允许对在线角色写入（锁定、解锁）" })),
         el("p", { class: "banner banner-warn small", text: `风险：${ONLINE_RISK}打开时需要再次确认。` }),
       ),
+      el(
+        "fieldset",
+        { class: "shell-settings" },
+        el("legend", { text: "窗口与托盘" }),
+        el("label", { class: "check" }, closeToTray, el("span", { text: "关闭窗口时隐藏到托盘（从托盘菜单“退出”结束程序）" })),
+        field("老板键（显示/隐藏窗口）", hotkey, "格式如 Ctrl+Alt+D，至少包含一个修饰键（Ctrl、Alt、Shift、Win）。"),
+        el("div", { class: "button-row" }, record, clearHotkey),
+        captureStatus,
+        shellHost,
+      ),
+      el(
+        "fieldset",
+        { class: "update-settings" },
+        el("legend", { text: "更新" }),
+        field("更新仓库（GitHub）", repository, "默认留空：不检查更新，也不发出任何请求。"),
+        el("label", { class: "check" }, autoCheck, el("span", { text: "自动检查更新（启动 30 秒后一次，之后每 24 小时一次）" })),
+      ),
       errorHost,
       el("div", { class: "form-actions" }, saveButton),
     );
+    renderShell();
   }
 
   function renderResets() {
@@ -158,6 +300,8 @@ export function createSettings(ctx, root) {
   ctx.onChange((change) => {
     if (change === "settings") {
       render();
+    } else if (change === "update") {
+      renderUpdate();
     } else if (change === "state") {
       const catalog = store.state?.catalog;
       const key = JSON.stringify([catalog?.languages, catalog?.language, store.state?.offline]);
@@ -165,9 +309,17 @@ export function createSettings(ctx, root) {
         stateKey = key;
         render();
       }
+      renderShell();
+      renderUpdate();
     }
   });
   render();
+  renderUpdate();
   renderResets();
-  return { show: () => ctx.loadSettings() };
+  return {
+    show: () => {
+      ctx.loadSettings();
+      ctx.loadUpdate();
+    },
+  };
 }

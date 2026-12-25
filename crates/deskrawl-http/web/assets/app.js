@@ -19,6 +19,7 @@ const store = {
   snapshotError: null,
   rules: null,
   settings: null,
+  update: null,
   events: "connecting",
 };
 
@@ -94,6 +95,14 @@ const ctx = {
       notify("settings");
     } catch (err) {
       reportError(err, "读取设置失败：");
+    }
+  },
+  async loadUpdate() {
+    try {
+      store.update = await api.get("/update");
+      notify("update");
+    } catch (err) {
+      reportError(err, "读取更新状态失败：");
     }
   },
   connected() {
@@ -293,6 +302,9 @@ function handleEvent(name, data) {
     }
   } else if (name === "receipt") {
     notify("receipts");
+  } else if (name === "update") {
+    store.update = data;
+    notify("update");
   } else if (name === "snapshot") {
     if (data.captured_at !== store.snapshot?.snapshot?.captured_at) {
       ctx.loadSnapshot();
@@ -326,7 +338,7 @@ async function start() {
   });
   selectTab("inventory");
   renderGameBar();
-  await Promise.all([ctx.loadRules(), ctx.loadSettings()]);
+  await Promise.all([ctx.loadRules(), ctx.loadSettings(), ctx.loadUpdate()]);
   try {
     applyState(await api.get("/state"));
   } catch (err) {

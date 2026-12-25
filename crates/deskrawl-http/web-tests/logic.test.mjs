@@ -44,6 +44,11 @@ import {
   receiptItemText,
   receiptTitle,
   writeItem,
+  captureText,
+  repositoryValid,
+  shellLines,
+  updateActions,
+  updateStatusText,
 } from "../web/assets/logic.js";
 
 function slot({ container = "inventory", index = 0, outcome = "no_match", name, rarity, base, affixes = 0, locked = false, slotLockedFlag = false, type = "TypeBlade" } = {}) {
@@ -381,5 +386,64 @@ describe("写操作", () => {
     }
     const info = errorFromResponse(400, { error: { code: "first_apply_single", message: "x" }, detail: "实际 2 项" });
     assert.match(errorSummary(info), /实际 2 项/);
+  });
+});
+
+describe("更新与老板键", () => {
+  const update = { current: "0.1.0", repository: "owner/name", status: "idle", available: null };
+
+  it("更新状态文字", () => {
+    assert.equal(updateStatusText("up_to_date"), "已是最新版本");
+    assert.equal(updateStatusText("restarting"), "安装完成，正在重新启动……");
+    assert.equal(updateStatusText("other"), "other");
+  });
+
+  it("按钮可用性与原因", () => {
+    assert.deepEqual(updateActions(update, false), { canCheck: true, canInstall: false, busy: false, reason: "" });
+    const offline = updateActions(update, true);
+    assert.equal(offline.canCheck, false);
+    assert.match(offline.reason, /离线/);
+    const unset = updateActions({ ...update, repository: "" }, false);
+    assert.equal(unset.canCheck, false);
+    assert.match(unset.reason, /未设置更新仓库/);
+    const ready = updateActions({ ...update, status: "available", available: { version: "0.2.0" } }, false);
+    assert.equal(ready.canInstall, true);
+    const busy = updateActions({ ...update, status: "downloading", available: { version: "0.2.0" } }, false);
+    assert.deepEqual([busy.canCheck, busy.canInstall, busy.busy], [false, false, true]);
+    assert.equal(updateActions(null, false).canInstall, false);
+  });
+
+  it("仓库名预检", () => {
+    for (const ok of ["", "owner/name", "a/b", "my-org/repo.name_1", `${"a".repeat(39)}/x`]) {
+      assert.equal(repositoryValid(ok), true, ok);
+    }
+    for (const bad of ["owner", "a/b/c", "-owner/x", "owner-/x", "own_er/x", "owner/..", "owner/.", "https://github.com/a/b", `${"a".repeat(40)}/x`, "a/"]) {
+      assert.equal(repositoryValid(bad), false, bad);
+    }
+  });
+
+  it("托盘与老板键状态说明", () => {
+    assert.deepEqual(shellLines({ window: false }), ["无窗口模式：不创建托盘，不注册老板键。"]);
+    assert.deepEqual(shellLines({ window: true, tray: true, hotkey: null }), ["托盘图标已创建。", "未设置老板键。"]);
+    assert.deepEqual(shellLines({ window: true, tray: true, hotkey: "Ctrl+Alt+D", hotkey_registered: true }), [
+      "托盘图标已创建。",
+      "老板键 Ctrl+Alt+D 已生效。",
+    ]);
+    const failed = shellLines({ window: true, tray: false, tray_error: "无法创建", hotkey: "Ctrl+Alt+D", hotkey_registered: false, hotkey_error: "已被其他程序占用" });
+    assert.match(failed[0], /无法创建/);
+    assert.match(failed[1], /未生效：已被其他程序占用/);
+  });
+
+  it("组合键录制结果", () => {
+    assert.match(captureText({ hotkey: "Ctrl+Alt+K" }), /已录制 Ctrl\+Alt\+K/);
+    assert.equal(captureText({ hotkey: null, reason: "cancelled" }), "已取消录制。");
+    assert.match(captureText({ hotkey: null, reason: "timeout" }), /10 秒内/);
+  });
+
+  it("no_update 有固定文案", () => {
+    const info = errorFromResponse(409, { error: { code: "no_update", message: "" }, detail: "请先检查更新" });
+    assert.match(errorSummary(info), /请先检查更新/);
+    assert.equal(errorFromResponse(409, {}).code, "http_409");
+    assert.equal(errorFromResponse(409, { error: { code: "no_update" } }).message, "没有可安装的更新。");
   });
 });
