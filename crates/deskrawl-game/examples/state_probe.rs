@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo run -p deskrawl-game --example state_probe -- [--game <游戏目录>] [--pid <PID>]
-//!     [--watch <秒>] [--rounds <次数>] [--scalars]
+//!     [--watch <秒>] [--rounds <次数>] [--scalars] [--receivers]
 //! ```
 //!
 //! 每次采样打印：
@@ -18,6 +18,9 @@
 //! - 背包：容量、格子数与非空格子数（经 M3b 快照）。
 //!
 //! `--scalars` 另外列出上述对象的全部标量实例字段，用于观察波次进度等混淆字段的含义。
+//!
+//! `--receivers` 另外打印进程内执行器（M8c，`docs/executor-spike.md`）调用批量方法时用到的
+//! 单例是否存在、其原生 Unity 对象是否存活，以及商人面板“全部出售”所读的筛选开关的值。
 //!
 //! 定位方式：未混淆的类按类名在 metadata 中取得，混淆的面板登记表按“唯一一个有
 //! `HashSet<面板基类>` 静态字段的类型”识别；枚举字段按枚举常量名识别。运行时类经类型信息
@@ -37,7 +40,7 @@ use deskrawl_game::{FieldInfo, GameConnection, GameInstall, GameModel, GameProce
 type BoxError = Box<dyn std::error::Error>;
 
 const USAGE: &str = "用法：state_probe [--game <游戏目录>] [--pid <PID>] [--watch <秒>] \
-    [--rounds <次数>] [--scalars]";
+    [--rounds <次数>] [--scalars] [--receivers]";
 const DEFAULT_ROUNDS: u64 = 60;
 const MAX_DICTIONARY_ENTRIES: u64 = 256;
 const CLASSES: [&str; 9] = [
@@ -51,6 +54,22 @@ const CLASSES: [&str; 9] = [
     "CombatMapCompletionUI",
     "RunPlan",
 ];
+/// 三个批量方法的接收对象与它们在执行中读取的单例。
+const RECEIVERS: [&str; 8] = [
+    "Inventory",
+    "Storage",
+    "CombatAutomationSystem",
+    "SaveSystem",
+    "PlayerData",
+    "MerchantUI",
+    "SalvagePanelUI",
+    "StorageUI",
+];
+const MERCHANT_PANEL: &str = "MerchantUI";
+const TOGGLE: &str = "UnityEngine.UI.Toggle";
+const TOGGLE_IS_ON: &str = "m_IsOn";
+/// `UnityEngine.Object` 保存原生对象指针的字段；原生对象销毁后为 0。
+const NATIVE_POINTER: &str = "m_CachedPtr";
 const PANEL_BASE: &str = "PanelBase";
 const HASH_SET: &str = "System.Collections.Generic.HashSet";
 const LIST: &str = "System.Collections.Generic.List";
@@ -63,6 +82,7 @@ struct Args {
     watch: Option<u64>,
     rounds: Option<u64>,
     scalars: bool,
+    receivers: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -90,6 +110,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             Some("--scalars") => parsed.scalars = true,
+            Some("--receivers") => parsed.receivers = true,
             _ => return Err(format!("无法识别的参数：{}", arg.to_string_lossy())),
         }
     }
@@ -203,6 +224,28 @@ impl Ctx<'_> {
         }
         let object = read_u64(self.process, statics + self.offset(&class, &field)?)?;
         Ok((object != 0).then_some((class, object)))
+    }
+
+    /// Unity 对象的原生指针字段值；类不派生自 `UnityEngine.Object` 时返回 `None`。
+    fn native_pointer(&self, class: &RuntimeClass, object: u64) -> Result<Option<u64>, BoxError> {
+        let mut current = class.parent;
+        for _ in 0..32 {
+            if current == 0 {
+                return Ok(None);
+            }
+            let parent = read_class(self.process, self.rt.offsets(), current)?;
+            if parent.namespace == "UnityEngine" && parent.name == "Object" {
+                let field = parent
+                    .field(NATIVE_POINTER)
+                    .ok_or("UnityEngine.Object 没有原生指针字段")?;
+                return Ok(Some(read_u64(
+                    self.process,
+                    object + u64::try_from(field.offset)?,
+                )?));
+            }
+            current = parent.parent;
+        }
+        Ok(None)
     }
 
     fn read_int(&self, address: u64, kind: u8) -> Result<String, BoxError> {
@@ -692,6 +735,61 @@ fn open_panels(ctx: &Ctx) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// 进程内执行器的接收对象：单例是否存在、原生对象是否存活（M8c）。
+fn receivers(ctx: &Ctx) -> Result<(), BoxError> {
+    for name in RECEIVERS {
+        let line = match ctx.index(name).and_then(|i| ctx.singleton(i)) {
+            Ok(Some((class, object))) => match ctx.native_pointer(&class, object)? {
+                Some(0) => "存在，原生对象已销毁".to_owned(),
+                Some(_) => "存在，原生对象存活".to_owned(),
+                None => "存在（不是 Unity 对象）".to_owned(),
+            },
+            Ok(None) => "单例为空".to_owned(),
+            Err(e) => format!("未取得：{e}"),
+        };
+        println!("接收对象 {name}：{line}");
+    }
+    merchant_toggles(ctx)
+}
+
+/// 商人面板“全部出售”按面板上的开关筛选（类型、品质）。面板关闭时对象仍在，开关值随 PlayerPrefs
+/// 保存，所以执行前可以只读取得出售范围，用来生成预期结果。
+fn merchant_toggles(ctx: &Ctx) -> Result<(), BoxError> {
+    let index = ctx.index(MERCHANT_PANEL)?;
+    let Some((class, object)) = ctx.singleton(index)? else {
+        println!("商人面板：单例为空");
+        return Ok(());
+    };
+    let offsets = ctx.rt.offsets();
+    let mut parts = Vec::new();
+    for f in ctx.model.fields(index)? {
+        if f.is_static || f.is_const || f.type_name != TOGGLE {
+            continue;
+        }
+        let offset = ctx.offset(&class, &f)?;
+        let toggle = read_u64(ctx.process, object + offset)?;
+        if toggle == 0 {
+            parts.push(format!("+0x{offset:X}=空"));
+            continue;
+        }
+        let toggle_class = read_class(
+            ctx.process,
+            offsets,
+            read_u64(ctx.process, toggle + offsets.object_class)?,
+        )?;
+        let is_on = toggle_class
+            .field(TOGGLE_IS_ON)
+            .ok_or("开关没有 m_IsOn 字段")?;
+        let value = read_bytes(ctx.process, toggle + u64::try_from(is_on.offset)?, 1)?;
+        parts.push(format!(
+            "+0x{offset:X}={}",
+            value.first().copied().unwrap_or(0) != 0
+        ));
+    }
+    println!("商人面板出售筛选开关（按字段偏移）：{}", parts.join(" "));
+    Ok(())
+}
+
 /// 面板登记表：唯一一个有 `HashSet<面板基类>` 静态字段的类型。
 fn panel_registry(model: &GameModel) -> Result<Option<u32>, BoxError> {
     let mut found = Vec::new();
@@ -714,7 +812,8 @@ fn panel_registry(model: &GameModel) -> Result<Option<u32>, BoxError> {
     })
 }
 
-fn sample(ctx: &Ctx, conn: &mut GameConnection, scalars: bool) -> Result<(), BoxError> {
+fn sample(ctx: &Ctx, conn: &mut GameConnection, args: &Args) -> Result<(), BoxError> {
+    let scalars = args.scalars;
     match conn.save_state() {
         Ok(s) => println!(
             "存档系统：角色模式 {}（在线 {}）；游玩中 {}；保存中 {}；待保存 {:?}",
@@ -732,6 +831,9 @@ fn sample(ctx: &Ctx, conn: &mut GameConnection, scalars: bool) -> Result<(), Box
     report("马车自动化", carriage_automation(ctx));
     report("地图完成界面", completion_ui(ctx));
     report("面板登记表", open_panels(ctx));
+    if args.receivers {
+        report("执行器接收对象", receivers(ctx));
+    }
     match conn.snapshot() {
         Ok(s) => {
             let inv = &s.containers.inventory;
@@ -757,7 +859,7 @@ fn run(args: &Args) -> Result<(), BoxError> {
     let install = GameInstall::from_dir(conn.game_dir())?;
     let model = GameModel::load(&install)?;
     let mut names = BTreeMap::new();
-    for name in CLASSES {
+    for name in CLASSES.into_iter().chain(RECEIVERS) {
         if let [one] = model.metadata().find_types("", name)?.as_slice() {
             names.insert(name, *one);
         }
@@ -785,7 +887,7 @@ fn run(args: &Args) -> Result<(), BoxError> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         println!("\n--- 采样 {round}（Unix 秒 {now}）---");
-        sample(&ctx, &mut conn, args.scalars)?;
+        sample(&ctx, &mut conn, args)?;
         if let Some(secs) = args.watch
             && round + 1 < rounds
         {

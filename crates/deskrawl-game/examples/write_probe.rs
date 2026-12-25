@@ -10,6 +10,7 @@
 //! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] components --text <脚本命名空间子串>
 //! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] disasm --type <类型全名> --method <方法名>
 //! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] calls --type <类型全名>
+//! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] entries
 //! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] [--pid <PID>] live
 //!     [--container inventory|storage --index <格子>] [--watch <秒>]
 //! ```
@@ -23,6 +24,9 @@
 //! - `components`：统计场景与资源文件中脚本命名空间包含该子串的组件数与启用数。
 //! - `calls`：列出一个或多个（逗号分隔）类型（含嵌套类型）每个方法的直接调用、方法引用与字面量（M8 预研）。
 //! - `disasm`：反汇编方法（含全部重载；`--method` 可逗号分隔，`--type` 为一个或与之一一对应），把调用目标、导出与引用槽标注为名称（M8 预研）。
+//! - `entries`：按结构识别分解、出售、存入三个批量按钮最终调用的游戏方法，打印签名、token、
+//!   RVA、代码摘要、共同的锁定检查与是否读取存档系统，并检查进程内执行器所需的 IL2CPP 导出与
+//!   Unity 主线程挂接相关方法是否保留在构建中（M8c 预研，`docs/executor-spike.md`）。
 //! - `live`：只读连接游戏，打印指定格子的两个锁定字段、`Missing` 格子统计、物品注册表条目数、
 //!   存档系统的标量字段，以及按结构推出的存档目录的文件名、大小与修改时间。`--watch` 按秒重复采样。
 //!
@@ -49,7 +53,7 @@ type BoxError = Box<dyn std::error::Error>;
 const USAGE: &str = "用法：write_probe [--game <游戏目录>] [--pid <PID>] \
     (scan | callers --type <类型全名> --method <方法名> | writers --type <类型全名> --field <字段名> | \
     literal --text <子串> | refs --text <子串> | components --text <子串> | \
-    disasm --type <类型全名> --method <方法名> | calls --type <类型全名> | \
+    disasm --type <类型全名> --method <方法名> | calls --type <类型全名> | entries | \
     live [--container inventory|storage --index <格子>] [--watch <秒>])";
 const IMAGES: [&str; 5] = [
     "Assembly-CSharp.dll",
@@ -77,6 +81,42 @@ const IN_PROCESS_EXPORTS: [&str; 6] = [
     "il2cpp_gc_is_incremental",
 ];
 const MAX_ENTRIES: u64 = 1_000_000;
+/// 进程内执行器（D-022）按 token 定位方法、经 `il2cpp_runtime_invoke` 调用并捕获托管异常、
+/// 用 GC 句柄跨帧持有对象所需的 IL2CPP 导出。
+const EXECUTOR_EXPORTS: [&str; 18] = [
+    "il2cpp_domain_get",
+    "il2cpp_domain_get_assemblies",
+    "il2cpp_assembly_get_image",
+    "il2cpp_image_get_name",
+    "il2cpp_class_from_name",
+    "il2cpp_class_get_field_from_name",
+    "il2cpp_field_static_get_value",
+    "il2cpp_class_get_methods",
+    "il2cpp_method_get_token",
+    "il2cpp_method_get_param_count",
+    "il2cpp_runtime_invoke",
+    "il2cpp_thread_attach",
+    "il2cpp_thread_detach",
+    "il2cpp_thread_current",
+    "il2cpp_is_vm_thread",
+    "il2cpp_gchandle_new",
+    "il2cpp_gchandle_free",
+    "il2cpp_object_unbox",
+];
+/// 主线程挂接与进程内前置检查可能用到的 Unity 托管方法（类型全名、方法名）。
+/// IL2CPP 构建会裁剪未使用的方法，所以要确认它们的代码仍在构建中。
+const UNITY_HOOK_METHODS: [(&str, &str); 4] = [
+    ("UnityEngine.LowLevel.PlayerLoop", "GetCurrentPlayerLoop"),
+    ("UnityEngine.LowLevel.PlayerLoop", "SetPlayerLoop"),
+    ("UnityEngine.GameObject", "get_activeInHierarchy"),
+    ("UnityEngine.Application", "get_isFocused"),
+];
+const SALVAGE_LAMBDAS: &str = "SalvagePanelUI+<>c";
+const SELL_PANEL: &str = "MerchantUI";
+const STORAGE: &str = "Storage";
+const STORAGE_PANEL: &str = "StorageUI";
+/// 叶 lambda 最多解码的指令数：它们只设置参数后尾调用。
+const FORWARDER_INSTRUCTIONS: usize = 6;
 
 #[derive(Default)]
 struct Args {
@@ -118,7 +158,7 @@ fn parse_args() -> Result<Args, String> {
             }
             Some(
                 cmd @ ("scan" | "callers" | "writers" | "literal" | "refs" | "components" | "live"
-                | "disasm" | "calls"),
+                | "disasm" | "calls" | "entries"),
             ) if parsed.command.is_empty() => {
                 parsed.command = cmd.to_owned();
             }
@@ -229,6 +269,7 @@ struct Method {
     type_name: String,
     name: String,
     label: String,
+    token: u32,
 }
 
 /// 方法代码中观察到的结构特征。
@@ -293,7 +334,8 @@ fn build_index(model: &GameModel, literals: &Literals) -> Result<Index, BoxError
         let module = find_codegen_module(model.pe(), image_name, globals.len() as u64)?;
         let pointers = model.pe().u64_at_va(module + 16, "Il2CppCodeGenModule")?;
         for global in globals {
-            let rid = u64::from(md.method(global)?.token & 0x00FF_FFFF);
+            let token = md.method(global)?.token;
+            let rid = u64::from(token & 0x00FF_FFFF);
             let va = model.pe().u64_at_va(pointers + 8 * (rid - 1), "方法指针")?;
             if va == 0 {
                 continue;
@@ -304,6 +346,7 @@ fn build_index(model: &GameModel, literals: &Literals) -> Result<Index, BoxError
                 type_name,
                 name,
                 label,
+                token,
             });
         }
     }
@@ -881,6 +924,255 @@ fn disasm(
     Ok(())
 }
 
+/// 叶 lambda 的转调形状：只允许清零 `edx`（方法信息指针）与给 `ecx` 赋常量，随后 `jmp`/`call`
+/// 到目标。返回 `ecx` 的常量与目标地址；不是这种形状时返回 `None`。
+fn forwarding_call(model: &GameModel, va: u64) -> Result<Option<(u32, u64)>, BoxError> {
+    let pe = model.pe();
+    let code = pe.read_rva(pe.va_to_rva(va)?, 0x40, "代码")?;
+    let mut decoder = Decoder::with_ip(64, code, va, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    let mut ecx = None;
+    for _ in 0..FORWARDER_INSTRUCTIONS {
+        if !decoder.can_decode() {
+            break;
+        }
+        decoder.decode_out(&mut instruction);
+        let reg_reg = instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register;
+        match instruction.mnemonic() {
+            Mnemonic::Xor
+                if reg_reg && instruction.op0_register() == instruction.op1_register() =>
+            {
+                match instruction.op0_register() {
+                    Register::ECX => ecx = Some(0),
+                    Register::EDX => {}
+                    _ => return Ok(None),
+                }
+            }
+            Mnemonic::Mov
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::ECX
+                    && instruction.op1_kind() == OpKind::Immediate32 =>
+            {
+                ecx = Some(instruction.immediate32());
+            }
+            Mnemonic::Jmp | Mnemonic::Call if instruction.op0_kind() == OpKind::NearBranch64 => {
+                return Ok(ecx.map(|v| (v, instruction.near_branch_target())));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// 方法代码的 SHA-256 前 16 位十六进制：有 `.pdata` 记录时取记录的范围，叶函数解码到第一个
+/// `ret`/`jmp`。只用于比较两个游戏版本中入口代码是否变化，结果只打印、不入库。
+fn code_digest(
+    model: &GameModel,
+    functions: &[deskrawl_game::pe::RuntimeFunction],
+    va: u64,
+) -> Result<String, BoxError> {
+    use sha2::{Digest, Sha256};
+    let pe = model.pe();
+    let rva = pe.va_to_rva(va)?;
+    let bytes = match function_containing(functions, rva) {
+        Some(range) => pe
+            .read_rva(range.begin, u64::from(range.end - range.begin), "代码")?
+            .to_vec(),
+        None => {
+            let code = pe.read_rva(rva, 0x40, "代码")?;
+            let mut decoder = Decoder::with_ip(64, code, va, DecoderOptions::NONE);
+            let mut instruction = Instruction::default();
+            let mut len = 0;
+            while decoder.can_decode() {
+                decoder.decode_out(&mut instruction);
+                len += instruction.len();
+                if matches!(instruction.mnemonic(), Mnemonic::Ret | Mnemonic::Jmp) {
+                    break;
+                }
+            }
+            code.get(..len).ok_or("叶函数超出读取窗口")?.to_vec()
+        }
+    };
+    Ok(Sha256::digest(&bytes)
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// 按结构识别三个批量按钮最终调用的游戏方法（M8c 预研）。只做静态分析，不连接游戏。
+fn entries(model: &GameModel, index: &Index) -> Result<(), BoxError> {
+    let pe = model.pe();
+    let functions = pe.runtime_functions()?;
+    let of_type = |ty: &str| -> BTreeMap<u64, &Method> {
+        index
+            .methods
+            .iter()
+            .filter_map(|(va, l)| l.iter().find(|m| m.type_name == ty).map(|m| (*va, m)))
+            .collect()
+    };
+    let signature = |va: &u64, pred: &dyn Fn(&str) -> bool| {
+        index
+            .methods
+            .get(va)
+            .is_some_and(|l| l.iter().any(|m| pred(&m.label)))
+    };
+
+    // 分解面板的品质按钮各是一个静态 lambda，只设置品质参数后尾调用同一个静态分解方法，
+    // 所以按“转调形状 + 目标签名”识别，不依赖混淆名。
+    let mut salvage: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
+    for va in of_type(SALVAGE_LAMBDAS).keys() {
+        let Some((arg, target)) = forwarding_call(model, *va)? else {
+            continue;
+        };
+        if signature(&target, &|l| {
+            l.starts_with("static System.Int32 ") && l.ends_with("(ItemRarity)")
+        }) {
+            salvage.entry(target).or_default().insert(arg);
+        }
+    }
+    let [(salvage_va, rarities)] = <[_; 1]>::try_from(salvage.into_iter().collect::<Vec<_>>())
+        .map_err(|v| format!("分解入口候选 {} 个（应恰好 1 个）", v.len()))?;
+
+    // 出售：商人面板 Awake 中唯一一个注册为按钮回调的无参实例方法。
+    let prefix = format!("System.Void {SELL_PANEL}::");
+    let panel = of_type(SELL_PANEL);
+    let refs: BTreeSet<&String> = panel
+        .iter()
+        .filter(|(_, m)| m.name == "Awake")
+        .filter_map(|(va, _)| index.features.get(va))
+        .flat_map(|f| f.method_refs.iter())
+        .filter(|r| r.starts_with(&prefix) && r.ends_with("()"))
+        .collect();
+    let sell: Vec<u64> = panel
+        .iter()
+        .filter(|(_, m)| refs.contains(&m.label))
+        .map(|(va, _)| *va)
+        .collect();
+    let [sell_va] = <[u64; 1]>::try_from(sell)
+        .map_err(|v| format!("出售入口候选 {} 个（应恰好 1 个）", v.len()))?;
+
+    // 存入：仓库上唯一一个无参、返回两个整数、并读取战斗自动化（跳过分配给它的消耗品）的实例方法。
+    // 另一个同签名方法是“全部取出”，它不读取战斗自动化。
+    let deposit: Vec<u64> = of_type(STORAGE)
+        .into_iter()
+        .filter(|(va, m)| {
+            m.label
+                .starts_with("System.ValueTuple<System.Int32, System.Int32> ")
+                && m.label.ends_with("()")
+                && index
+                    .features
+                    .get(va)
+                    .is_some_and(|f| !calls_into(index, f, "CombatAutomationSystem").is_empty())
+        })
+        .map(|(va, _)| va)
+        .collect();
+    let [deposit_va] = <[u64; 1]>::try_from(deposit)
+        .map_err(|v| format!("存入入口候选 {} 个（应恰好 1 个）", v.len()))?;
+    let deposit_callers: Vec<String> = of_type(STORAGE_PANEL)
+        .into_iter()
+        .filter(|(va, _)| {
+            index
+                .features
+                .get(va)
+                .is_some_and(|f| f.calls.contains(&deposit_va))
+        })
+        .map(|(_, m)| m.label.clone())
+        .collect();
+
+    let static_slot_checks = |va: u64| -> BTreeSet<u64> {
+        index
+            .features
+            .get(&va)
+            .map(|f| {
+                f.calls
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        signature(c, &|l| {
+                            l.starts_with("static System.Boolean ")
+                                && l.ends_with("(InventorySlot)")
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let common: Vec<String> = static_slot_checks(salvage_va)
+        .intersection(&static_slot_checks(sell_va))
+        .copied()
+        .collect::<BTreeSet<u64>>()
+        .intersection(&static_slot_checks(deposit_va))
+        .map(|va| names_of(index, *va))
+        .collect();
+
+    for (role, va, note) in [
+        (
+            "按品质全部分解",
+            salvage_va,
+            format!("分解面板 lambda 传入的品质值：{rarities:?}"),
+        ),
+        (
+            "全部出售",
+            sell_va,
+            "由商人面板 Awake 注册为按钮回调".to_owned(),
+        ),
+        (
+            "全部存入",
+            deposit_va,
+            format!("仓库面板中的调用者：{}", deposit_callers.join("；")),
+        ),
+    ] {
+        let method = index
+            .methods
+            .get(&va)
+            .and_then(|l| l.first())
+            .ok_or("入口没有方法")?;
+        println!("\n{role}：{}", method.label);
+        println!(
+            "    token 0x{:08X}  RVA 0x{:X}  代码摘要 {}",
+            method.token,
+            pe.va_to_rva(va)?,
+            code_digest(model, &functions, va)?
+        );
+        println!("    {note}");
+        println!(
+            "    读取存档系统（忙标志检查）：{}",
+            index
+                .features
+                .get(&va)
+                .is_some_and(|f| f.types.contains("SaveSystem"))
+        );
+    }
+    println!(
+        "\n三个入口共同调用的格子检查（静态 bool(InventorySlot)）：{}",
+        common.join("；")
+    );
+    println!("\n进程内执行器所需的 IL2CPP 导出：");
+    for name in EXECUTOR_EXPORTS {
+        let present = pe.export_rva(name)?.is_some();
+        println!("  {name}：{}", if present { "存在" } else { "缺失" });
+    }
+    println!("Unity 托管方法是否保留：");
+    for (ty, name) in UNITY_HOOK_METHODS {
+        let kept = index
+            .methods
+            .values()
+            .flatten()
+            .any(|m| m.type_name == ty && m.name == name);
+        println!(
+            "  {ty}::{name}：{}",
+            if kept {
+                "有代码"
+            } else {
+                "已裁剪或不存在"
+            }
+        );
+    }
+    Ok(())
+}
+
 fn literal(index: &Index, text: &str) {
     let mut found: Vec<(String, Vec<String>)> = index
         .features
@@ -1206,6 +1498,7 @@ fn run(args: &Args) -> Result<(), BoxError> {
     let index = build_index(&model, &literals)?;
     match args.command.as_str() {
         "scan" => scan(&model, &index),
+        "entries" => entries(&model, &index),
         "callers" => {
             let ty = args.type_name.as_deref().ok_or("callers 需要 --type")?;
             let method = args.method.as_deref().ok_or("callers 需要 --method")?;
