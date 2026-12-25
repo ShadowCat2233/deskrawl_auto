@@ -160,6 +160,15 @@ export function quoteText(quote) {
   return parts.length ? parts.join("，") : "暂无行情";
 }
 
+// “最低价减 1”的买家价输入文本；没有可用的最低价时为 null。
+export function undercutText(quote) {
+  const lowest = quote?.lowest_price;
+  if (!quote?.success || !Number.isSafeInteger(lowest) || lowest < 2) {
+    return null;
+  }
+  return formatMinor(lowest - 1);
+}
+
 // 市场设置表单 → 请求体（费率按百分比输入）。
 export function marketSettingsFromInputs({ currency, steamFee, publisherFee }) {
   const errors = [];

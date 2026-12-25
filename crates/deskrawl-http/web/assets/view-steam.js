@@ -17,6 +17,7 @@ import {
   saleBody,
   steamActions,
   steamStatus,
+  undercutText,
 } from "./steam.js";
 
 export function createSteam(ctx, root) {
@@ -330,13 +331,24 @@ export function createSteam(ctx, root) {
             on: { input: (e) => selected.set(item.assetid, e.target.value) },
           })
         : null;
+      const undercut = isSelected ? undercutText(quote) : null;
+      const fill = undercut
+        ? button(
+            "最低价减 1",
+            () => {
+              selected.set(item.assetid, undercut);
+              renderInventory();
+            },
+            { kind: "ghost", title: `填入 ${undercut}` },
+          )
+        : null;
       list.append(
         el(
           "li",
           { data: { selected: isSelected ? "true" : null } },
           el("label", { class: "steam-item" }, check, el("span", { text: itemLabel(item) })),
           el("span", { class: "muted small", text: item.marketable ? (quote ? quoteText(quote) : "") : "不可在市场出售" }),
-          price,
+          el("span", { class: "steam-price" }, price, fill),
         ),
       );
     }

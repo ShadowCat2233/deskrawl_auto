@@ -1254,6 +1254,12 @@ details.card > summary {
   width: 7rem;
 }
 
+.steam-price {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+
 .receipt-items li[data-outcome="listed"],
 .receipt-items li[data-outcome="awaiting_mobile_confirmation"] {
   color: var(--ok);

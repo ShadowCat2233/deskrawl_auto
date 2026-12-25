@@ -20,6 +20,7 @@ import {
   steamActions,
   steamFocusFor,
   steamStatus,
+  undercutText,
 } from "../web/assets/steam.js";
 
 const MASKED = "*************1234";
@@ -143,6 +144,10 @@ describe("preview, quotes and listings", () => {
       "Alpha · 买家支付 1.15 · 等待手机确认",
     );
     assert.equal(listingText({ listing_id: "5002", assetid: "7", buyer_price: null }), "assetid 7 · 价格未知");
+    assert.equal(undercutText({ success: true, lowest_price: 115 }), "1.14");
+    assert.equal(undercutText({ success: true, lowest_price: 1 }), null);
+    assert.equal(undercutText({ success: false, lowest_price: 115 }), null);
+    assert.equal(undercutText(null), null);
   });
 });
 
