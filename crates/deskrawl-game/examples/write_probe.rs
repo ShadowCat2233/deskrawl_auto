@@ -8,6 +8,8 @@
 //! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] literal --text <子串>
 //! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] refs --text <类型名子串>
 //! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] components --text <脚本命名空间子串>
+//! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] disasm --type <类型全名> --method <方法名>
+//! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] calls --type <类型全名>
 //! cargo run -p deskrawl-game --example write_probe -- [--game <游戏目录>] [--pid <PID>] live
 //!     [--container inventory|storage --index <格子>] [--watch <秒>]
 //! ```
@@ -19,6 +21,8 @@
 //! - `literal`：列出引用了包含该子串的字符串字面量的方法。
 //! - `refs`：列出引用了名称包含该子串的类型或其方法的方法。
 //! - `components`：统计场景与资源文件中脚本命名空间包含该子串的组件数与启用数。
+//! - `calls`：列出一个或多个（逗号分隔）类型（含嵌套类型）每个方法的直接调用、方法引用与字面量（M8 预研）。
+//! - `disasm`：反汇编方法（含全部重载；`--method` 可逗号分隔，`--type` 为一个或与之一一对应），把调用目标、导出与引用槽标注为名称（M8 预研）。
 //! - `live`：只读连接游戏，打印指定格子的两个锁定字段、`Missing` 格子统计、物品注册表条目数、
 //!   存档系统的标量字段，以及按结构推出的存档目录的文件名、大小与修改时间。`--watch` 按秒重复采样。
 //!
@@ -45,6 +49,7 @@ type BoxError = Box<dyn std::error::Error>;
 const USAGE: &str = "用法：write_probe [--game <游戏目录>] [--pid <PID>] \
     (scan | callers --type <类型全名> --method <方法名> | writers --type <类型全名> --field <字段名> | \
     literal --text <子串> | refs --text <子串> | components --text <子串> | \
+    disasm --type <类型全名> --method <方法名> | calls --type <类型全名> | \
     live [--container inventory|storage --index <格子>] [--watch <秒>])";
 const IMAGES: [&str; 5] = [
     "Assembly-CSharp.dll",
@@ -112,7 +117,8 @@ fn parse_args() -> Result<Args, String> {
                 parsed.watch = Some(value("--watch")?.parse().map_err(|_| "--watch 需要整数")?);
             }
             Some(
-                cmd @ ("scan" | "callers" | "writers" | "literal" | "refs" | "components" | "live"),
+                cmd @ ("scan" | "callers" | "writers" | "literal" | "refs" | "components" | "live"
+                | "disasm" | "calls"),
             ) if parsed.command.is_empty() => {
                 parsed.command = cmd.to_owned();
             }
@@ -745,6 +751,136 @@ fn components(install: &GameInstall, namespace: &str) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// 列出类型名等于 `type_name`（或以 `type_name+` 开头的嵌套类型）的每个方法直接调用的方法、
+/// 引用的类型与字面量，用于快速建立调用图。
+fn calls(index: &Index, type_name: &str) {
+    let nested = format!("{type_name}+");
+    let mut vas: Vec<(&u64, String)> = index
+        .methods
+        .iter()
+        .filter(|(va, l)| {
+            index.features.contains_key(va)
+                && l.iter()
+                    .any(|m| m.type_name == type_name || m.type_name.starts_with(&nested))
+        })
+        .map(|(va, _)| (va, names_of(index, *va)))
+        .collect();
+    vas.sort_by(|a, b| a.1.cmp(&b.1));
+    for (va, name) in vas {
+        let f = &index.features[va];
+        let callees: BTreeSet<String> = f
+            .calls
+            .iter()
+            .filter_map(|c| index.methods.get(c))
+            .filter_map(|l| l.first())
+            .map(|m| format!("{}::{}", m.type_name, m.name))
+            .collect();
+        println!("  {name}");
+        if !callees.is_empty() {
+            println!(
+                "      调用：{}",
+                callees.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
+        if !f.method_refs.is_empty() {
+            println!("      方法引用：{:?}", f.method_refs);
+        }
+        if !f.literals.is_empty() {
+            println!("      字面量：{:?}", f.literals);
+        }
+    }
+}
+
+/// 反汇编 `type_name::method` 的全部重载，并把调用目标、类型/方法/字面量引用槽标注为名称。
+fn disasm(
+    model: &GameModel,
+    literals: &Literals,
+    index: &Index,
+    type_name: &str,
+    method: &str,
+) -> Result<(), BoxError> {
+    let functions = model.pe().runtime_functions()?;
+    let mut targets: Vec<u64> = index
+        .methods
+        .iter()
+        .filter(|(_, l)| {
+            l.iter()
+                .any(|m| m.type_name == type_name && m.name == method)
+        })
+        .map(|(va, _)| *va)
+        .collect();
+    targets.sort();
+    if targets.is_empty() {
+        return Err(format!("找不到方法 {type_name}::{method} 的代码").into());
+    }
+    let pe = model.pe();
+    let exports: HashMap<u32, String> = pe
+        .exports()?
+        .into_iter()
+        .filter_map(|e| Some((e.rva, e.name?)))
+        .collect();
+    for va in targets {
+        println!("\n== {} @ 0x{va:X} ==", names_of(index, va));
+        let rva = pe.va_to_rva(va)?;
+        // 没有 `.pdata` 记录的叶函数（多为只转调一次的小 lambda）解码到第一个 ret 或 jmp 为止。
+        // `.pdata` 记录可能只覆盖函数的第一个展开块，因此按 `analyze` 的做法读到填充的 int3 为止。
+        let (begin, len, leaf) = match function_containing(&functions, rva) {
+            Some(range) => (
+                range.begin,
+                u64::from(range.end - range.begin).max(CODE_WINDOW),
+                false,
+            ),
+            None => (rva, 0x100, true),
+        };
+        let code = pe.read_rva(begin, len, "代码")?;
+        let start_va = pe.image_base() + u64::from(begin);
+        let mut decoder = Decoder::with_ip(64, code, start_va, DecoderOptions::NONE);
+        let mut instruction = Instruction::default();
+        let mut int3_run = 0;
+        while decoder.can_decode() {
+            decoder.decode_out(&mut instruction);
+            if instruction.mnemonic() == Mnemonic::Int3 {
+                int3_run += 1;
+                if int3_run >= 2 {
+                    break;
+                }
+            } else {
+                int3_run = 0;
+            }
+            let stop = leaf && matches!(instruction.mnemonic(), Mnemonic::Ret | Mnemonic::Jmp);
+            let mut note = String::new();
+            if instruction.is_ip_rel_memory_operand() {
+                let target = instruction.ip_rel_memory_address();
+                if let Ok(value) = pe.u64_at_va(target, "引用槽")
+                    && let Some((usage, text)) = describe_usage(model, literals, value)
+                {
+                    let kind = match usage {
+                        USAGE_STRING_LITERAL => "字面量",
+                        USAGE_METHOD_DEF => "方法",
+                        _ => "类型",
+                    };
+                    note = format!("  ; {kind} {text:?}");
+                }
+            }
+            if matches!(instruction.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
+                && instruction.op0_kind() == OpKind::NearBranch64
+            {
+                let t = instruction.near_branch_target();
+                if let Some(m) = index.methods.get(&t).and_then(|l| l.first()) {
+                    note = format!("  ; → {}", m.label);
+                } else if let Some(name) = pe.va_to_rva(t).ok().and_then(|r| exports.get(&r)) {
+                    note = format!("  ; → 导出 {name}");
+                }
+            }
+            println!("  {:X}  {instruction}{note}", instruction.ip());
+            if stop {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn literal(index: &Index, text: &str) {
     let mut found: Vec<(String, Vec<String>)> = index
         .features
@@ -1087,6 +1223,37 @@ fn run(args: &Args) -> Result<(), BoxError> {
         ),
         "refs" => {
             refs(&index, args.text.as_deref().ok_or("refs 需要 --text")?);
+            Ok(())
+        }
+        "calls" => {
+            let types = args.type_name.as_deref().ok_or("calls 需要 --type")?;
+            for ty in types.split(',') {
+                println!("\n### {ty}");
+                calls(&index, ty);
+            }
+            Ok(())
+        }
+        "disasm" => {
+            let types: Vec<&str> = args
+                .type_name
+                .as_deref()
+                .ok_or("disasm 需要 --type")?
+                .split(',')
+                .collect();
+            let methods: Vec<&str> = args
+                .method
+                .as_deref()
+                .ok_or("disasm 需要 --method")?
+                .split(',')
+                .collect();
+            for (i, method) in methods.iter().enumerate() {
+                let ty = if types.len() == 1 {
+                    types[0]
+                } else {
+                    types.get(i).ok_or("--type 与 --method 的个数不一致")?
+                };
+                disasm(&model, &literals, &index, ty, method)?;
+            }
             Ok(())
         }
         other => Err(format!("未知子命令 {other}").into()),
