@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M11b-3 第一步（宿主接入 `MoveSlot`）**：
+  - `deskrawl-app`：新模块 `app/storage.rs`（`StorageMoveSpec`、`App::storage_move`）经执行器客户端投递 `Arm`（携带 `moves`）与 `MoveSlot`：前置检查（存档状态、在线角色、执行器就绪、`moves`、拖拽确认、鼠标左键、执行前快照与单步校验）→ `Arm` 后只读复核 → 投递 `MoveSlot`（`expected_signature = 0`）→ 始终 `Unload` → 读回快照核对（变化格按物品/数量/实例比较、其余格完全一致；`no_op` 要求未变化；不一致报告 `mismatch`）并刷新缓存快照；日志类别 `storage`、事件 `move`。新接口 `POST /api/v1/storage/move`（`docs/api.md` 第 15 节）；集成测试 `tests/storage.rs` 15 项与 `FakeBackend` 槽位覆盖/搬运模拟。
+  - 实机验证（单人角色 `M11aProbe`，真实执行器组件 0.2.0）：`storage-to-inventory 6→0 ×1`、`inventory-to-storage 0→6 ×1`、`storage-to-storage 6→7 ×1` 与 `7→6 ×1` 全部 `outcome = ok` 且读回 `verified.state = ok`，夹具复原；撤销拖拽确认后返回 `refused` 且未打开会话。
 - **M11b-2b（执行器单件搬运命令）**：
   - `deskrawl-exec-proto`：协议版本 2；新增 `MoveSlot` 命令（方向编码 1–3 与源格/目标格/数量参数，数量 0 与非法方向拒绝，非搬运命令的参数区必须为 0）；导出 `MoveDirection` 与搬运参数区布局常量；编解码测试补齐。
   - `deskrawl-executor`：`Arm` 逐条核对可选 `moves`（`MoveCheckError` / `ArmCheckError::Move`），`Probe` 重新核对；新增 `ReturnKind::Bool` / `Value::Bool`（`sys` 拆箱 1 字节布尔）；`MoveSlot` 处理沿用保存忙、游戏状态、线程与摘要检查，按方向调用 `gku`/`gkv`/`gkm` 并映射结果（`Boolean` true→Ok、false→NoOp，`Void`→Ok，托管异常→Failed）；钩子消息名升至 `deskrawl_auto.executor.v2`；新增 `tests/move_slot.rs`（7 项）。

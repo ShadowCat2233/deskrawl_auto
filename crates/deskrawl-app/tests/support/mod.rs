@@ -311,6 +311,10 @@ pub struct FakeBackend {
     pub catalog_override: Mutex<Option<EnumCatalog>>,
     /// 模拟的角色已穿戴装备（M11a）。
     pub character: Mutex<Option<CharacterEquipment>>,
+    /// 覆盖快照中的背包非空格子（`Some` 时替换默认夹具；M11b 测试用）。
+    pub inventory_slots: Mutex<Option<Vec<Slot>>>,
+    /// 覆盖快照中的仓库非空格子（`Some` 时替换默认空仓库；M11b 测试用）。
+    pub storage_slots: Mutex<Option<Vec<Slot>>>,
 }
 
 impl FakeBackend {
@@ -319,6 +323,32 @@ impl FakeBackend {
             Ok(())
         } else {
             Err(AppError::NotConnected)
+        }
+    }
+
+    /// 在测试替身中模拟一次 `MoveSlot`（源格扣减，目标格新建或合并同定义堆叠）。
+    pub fn apply_move(
+        &self,
+        direction: deskrawl_exec_proto::MoveDirection,
+        from: u32,
+        to: u32,
+        count: u32,
+    ) -> bool {
+        let mut inventory = self.inventory_slots.lock().unwrap();
+        let mut storage = self.storage_slots.lock().unwrap();
+        let (Some(inv), Some(sto)) = (inventory.as_mut(), storage.as_mut()) else {
+            return false;
+        };
+        match direction {
+            deskrawl_exec_proto::MoveDirection::InventoryToStorage => {
+                move_between(inv, sto, from, to, count)
+            }
+            deskrawl_exec_proto::MoveDirection::StorageToInventory => {
+                move_between(sto, inv, from, to, count)
+            }
+            deskrawl_exec_proto::MoveDirection::StorageToStorage => {
+                move_within(sto, from, to, count)
+            }
         }
     }
 
@@ -340,6 +370,60 @@ impl FakeBackend {
             _ => None,
         }
     }
+}
+
+fn take_for_move(slots: &mut Vec<Slot>, from: u32, count: u32) -> Option<Slot> {
+    let pos = slots.iter().position(|slot| slot.index == from)?;
+    let count = i32::try_from(count).ok().filter(|n| *n > 0)?;
+    if slots[pos].count < count {
+        return None;
+    }
+    let source = slots[pos].clone();
+    let remaining = source.count - count;
+    if remaining == 0 {
+        slots.remove(pos);
+    } else {
+        slots[pos].count = remaining;
+    }
+    let mut moved = source;
+    moved.count = count;
+    Some(moved)
+}
+
+fn place_for_move(slots: &mut Vec<Slot>, to: u32, moved: Slot) -> bool {
+    if let Some(target) = slots.iter_mut().find(|slot| slot.index == to) {
+        if target.item != moved.item || target.uid.is_some() || moved.uid.is_some() {
+            return false;
+        }
+        target.count += moved.count;
+        true
+    } else {
+        let mut placed = moved;
+        placed.index = to;
+        placed.slot_locked = false;
+        slots.push(placed);
+        true
+    }
+}
+
+fn move_between(
+    source: &mut Vec<Slot>,
+    target: &mut Vec<Slot>,
+    from: u32,
+    to: u32,
+    count: u32,
+) -> bool {
+    let Some(moved) = take_for_move(source, from, count) else {
+        return false;
+    };
+    place_for_move(target, to, moved)
+}
+
+fn move_within(slots: &mut Vec<Slot>, from: u32, to: u32, count: u32) -> bool {
+    let Some(moved) = take_for_move(slots, from, count) else {
+        return false;
+    };
+    place_for_move(slots, to, moved)
 }
 
 impl GameBackend for FakeBackend {
@@ -364,6 +448,12 @@ impl GameBackend for FakeBackend {
         }
         let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
         let mut snapshot = snapshot(n);
+        if let Some(slots) = self.inventory_slots.lock().unwrap().clone() {
+            snapshot.containers[0].slots = slots;
+        }
+        if let Some(slots) = self.storage_slots.lock().unwrap().clone() {
+            snapshot.containers[1].slots = slots;
+        }
         if self.unknown_slot.load(Ordering::SeqCst) {
             let mut unknown = snapshot.containers[0].slots[0].clone();
             unknown.index = 5;

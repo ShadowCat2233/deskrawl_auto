@@ -30,12 +30,14 @@ use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
 mod managed;
 mod steam;
+mod storage;
 mod update;
 mod writes;
 
 pub use steam::{
     CookieSource, INVENTORY_TTL, LoginPoll, MAX_STEAM_ITEMS, QUOTE_TTL, SaleItem, parse_sale_items,
 };
+pub use storage::{StorageMoveSpec, parse_direction};
 pub use update::{AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, UpdateStatus};
 pub use writes::{
     BatchOutcome, BatchReceipt, ItemOutcome, MAX_BATCH, Persistence, RECEIPT_SCHEMA, WriteMode,
@@ -71,7 +73,7 @@ pub enum OperationStatus {
 pub struct OperationRecord {
     /// 操作 ID（UUID v4）。
     pub id: String,
-    /// 种类：`connect`、`refresh`、`adapt_load`、`adapt_verify`、`write`、`update_install`、
+    /// 种类：`connect`、`refresh`、`adapt_load`、`adapt_verify`、`write`、`storage`、`update_install`、
     /// `steam_sell` 或 `steam_cancel`。
     pub kind: &'static str,
     /// 状态。

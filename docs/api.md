@@ -407,3 +407,26 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 ### 14.2 `POST /api/v1/rules/copy`
 
 请求 `{rule_id, equip_slot, name?, expected_revision}`，响应 `{rule, revision}`：复制来源规则追加到末尾，新 id 依次为 `<来源 id>-copy`、`-copy2`…；`filter.equip_slots` 设为 `[equip_slot]`，`filter.equip_owner` 为 `character`（`Minion` 时为 `minion`）；`name` 缺省为 `来源名称（equip_slot）`。找不到来源规则 `400 invalid_request`；校验失败 `400 rule_invalid`；`expected_revision` 不匹配 `409 conflict`。日志类别 `rules`，事件 `rule_copied`。
+
+## 15. M11b（第一步）：单件搬运宿主接入
+
+行为以 `m11b-spec.md` 第 5.1 节为准。其余仓库接口（页布局/分区、预演、批量执行、回执）在 M11b-3 后续步骤加入，本节只描述已实现的单步搬运。
+
+### 15.1 `POST /api/v1/storage/move`
+
+经执行器客户端投递一条 `MoveSlot` 命令并前后只读快照核对。
+
+- 请求：`{direction, from, to, count}`。`direction` 为 `inventory-to-storage`、`storage-to-inventory` 或 `storage-to-storage`；`from`、`to`、`count` 为非负整数且 `count > 0`；`storage-to-storage` 要求 `from != to`。字段缺失或取值不符 `400 invalid_request`。
+- 同步错误：未连接 `409 not_connected`；在线角色且设置未允许 `403 online_character`；托管运行中或已有操作在运行 `409 busy`。
+- 响应（`200`），前置检查不通过时也为 `200` 且 `outcome` 为 `refused`：
+
+  - `outcome`：`ok`、`no_op`（游戏返回 `false`）、`not_started`、`refused`、`failed`、`unknown`；`detail` 为中文说明或 `null`；
+  - `direction`、`from`、`to`、`count`：回显请求；
+  - `preconditions[]`：按顺序的检查项 `{check, ok, detail}`；可能出现的检查名：`save_state`、`allow_online`、`executor_ready`、`moves`、`drag_confirmed`、`mouse_left_up`、`snapshot_before`、`slot_state`、`arm`、`unchanged_after_arm`、`command`；
+  - `verified`：`{state, detail}`；`state` 为 `ok`（读回与计划一致）、`unchanged`（`no_op` 且容器未变）、`mismatch`（读回与计划不一致）、`unavailable`（读回不可用或容器不可读）、`not_checked`（未执行或结果未知）；
+  - `component`：`{version, main_thread_ok, elapsed_us, exception}`，未与会话通信时为 `null`；
+  - `close`：`{unload_ok, module_gone, detail}`，未打开会话时为 `null`；
+  - `changes[]`：前后快照差异 `{container, index, before, after}`，`before`/`after` 为 `{asset, item_type, count, has_uid, slot_locked}` 或 `null`；超过 100 条时截断并置 `changes_truncated: true`；
+  - `check_game`：`outcome` 为 `unknown` 时为 `true`。
+
+- 日志：类别 `storage`，事件 `move`。

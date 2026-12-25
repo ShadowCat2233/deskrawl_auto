@@ -9,7 +9,7 @@
 | M11b-1 | 仓库页与容量只读（`deskrawl-game`）、格到格搬运计划（`deskrawl-core`） | 已实现（本文第 2、3 节） |
 | M11b-2a | `actions.json` 可选搬运条目（`deskrawl-exec-proto`）与三个搬运入口的结构识别（`deskrawl-game`） | 已实现（本文第 4.1、4.2 节） |
 | M11b-2b | 执行器单件搬运命令（共享内存协议 v2、`deskrawl-executor` 调用与保存忙检查） | 已实现并完成实机单件验收（第 4.3、4.4 节） |
-| M11b-3 | 应用层编排（预演 → 确认 → 备份 → 执行 → 读回核验 → 回执）、分区配置、接口与前端 | 待做（第 5 节） |
+| M11b-3 | 应用层编排（预演 → 确认 → 备份 → 执行 → 读回核验 → 回执）、分区配置、接口与前端 | 进行中：第一步（宿主接入 `MoveSlot` 与单步读回核对）已实现（第 5.1 节）；其余待做（第 5.2 节） |
 
 ## 2. `deskrawl-game`：仓库页与容量只读（M11b-1）
 
@@ -139,12 +139,39 @@ cargo run -p deskrawl-app --example move_acceptance -- \
 - 持久化：本轮只核对内存状态（只读快照）；验收后 `data/save.json` 的修改时间未更新（存档待城镇自动保存或正常退出落盘），落盘观察与回执留给 M11b-3；
 - 验收后夹具状态：仓库 idx0 25、idx5 22、idx6 3，其余同前；需要复原时用 `target/m11b2-acceptance/backup-before-data` 内的存档。
 
-## 5. `deskrawl-app` 与前端（M11b-3，待做）
+## 5. `deskrawl-app` 与前端（M11b-3）
+
+### 5.1 第一步：宿主接入 `MoveSlot`（已实现）
+
+- 新模块 `crates/deskrawl-app/src/app/storage.rs`：`StorageMoveSpec { direction, from, to, count }` 与 `App::storage_move`，经 `Executor` / `ExecSession` 投递 `Arm` 与 `MoveSlot`。`direction` 接口取值为 `inventory-to-storage`、`storage-to-inventory`、`storage-to-storage`（对应协议 `MoveDirection` 1–3）。
+- 接口 `POST /api/v1/storage/move`（`docs/api.md` 第 15 节）：`count = 0` 或仓库内搬运 `from == to` 在路由层返回 `400 invalid_request`；未连接返回 `409 not_connected`；在线角色且未允许 `writes.allow_online` 返回 `403 online_character`；托管运行中或已有操作在运行返回 `409 busy`。
+- 其余前置检查按顺序写入响应的 `preconditions`，任一失败即返回 `outcome: "refused"` 且不打开执行器会话：`save_state`（读取存档状态）、`allow_online`、`executor_ready`（`check_executor_ready`：已连接、DLL 校验、`actions.json` 与 `reads`、游戏在游玩且位于城镇、非一局中、存档不在保存、窗口可用）、`moves`（`actions.json` 必须含 `moves`）、`drag_confirmed`（D-023）、`mouse_left_up`、`snapshot_before`、`slot_state`。
+- 投递前的单步校验与预期结果（`plan_single_move`）：
+  - 源格存在且数量不少于 `count`；不可堆叠物品（`max_stack <= 1` 或有 uid）一次只能搬 1 件；
+  - 目标格为空，或为同一定义的可堆叠物品且合并后不超过 `max_stack`；
+  - 计算出预期搬运后的背包与仓库非空格子集合（源格清空则移除，目标格新建或合并），并记录发生变化的格子。
+- 会话流程（`run_move_session`）：
+  1. `Arm`（载荷携带 `actions.json` 的 `moves`）：非 `Ok`、未领取、超时或出错分别映射为 `refused` / `not_started` / `failed`；
+  2. `Arm` 后再次只读核对背包与仓库必须与执行前完全一致（`unchanged_after_arm`），否则拒绝并取消投递；
+  3. 投递 `MoveSlot`，`expected_signature` 固定为 0（D-024，宿主只读核对）；响应映射：`Ok` → `ok`、`NoOp` → `no_op`、`Refused` → `refused`、`Failed` → `failed`、`Unknown`/超时/传输错误 → `unknown` 并置 `check_game: true`、未领取 → `not_started`；
+  4. 无论结果如何都执行 `Unload` 并记录 `close { unload_ok, module_gone, detail }`，随后再读一次只读快照并刷新应用缓存快照与 `snapshot` 事件。
+- 读回核对（`verified { state, detail }`）：
+  - `ok`：`outcome = "ok"` 时，变化格子按「物品定义 + 数量 + 实例」比较（忽略 uid 与格子锁定标志），其余格子必须与执行前完全一致；不一致时为 `mismatch`，并在 `detail` 追加“读回与计划不一致”；
+  - `no_op`：要求两个容器与执行前完全一致，返回 `unchanged`，否则 `mismatch`；
+  - `refused` / `not_started` / `failed` / `unknown`：`not_checked`（仍输出 `changes`）；读回快照不可用或容器不可读时为 `unavailable`。
+  - `changes` 为执行前后两个容器的非空格子差异（`container`、`index`、`before`、`after`，仅含 `asset`、`item_type`、`count`、`has_uid`、`slot_locked`），超过 100 条截断并置 `changes_truncated`。
+- 操作日志：类别 `storage`、事件 `move`，记录方向、源/目标、数量、结果与读回状态。
+- 离线测试：`crates/deskrawl-app/tests/storage.rs` 15 项（请求校验、未连接、在线角色限制与允许后成功、拖拽确认与鼠标按键、非城镇、缺少 `moves`、六类非法格子状态、三个方向的成功搬运与读回、`no_op`、读回不一致、`Arm` 拒绝、未领取、超时）；`tests/support/mod.rs` 的 `FakeBackend` 增加背包/仓库槽位覆盖与 `apply_move` 模拟。
+- 实机单件验收（真实游戏、单人角色 `M11aProbe`，服务 `--no-window --port 38419 --data-dir target/m11b3-live/data --offline`，`Arm` 使用从真实游戏文件识别出的带 `moves` 的本地 `actions.json`）：
+  - `storage-to-inventory 6→0 ×1`：`ok` / 读回 `ok`，仓库 idx6 3→2，背包 idx0 空→`GemAmethyst1`×1；
+  - `inventory-to-storage 0→6 ×1`：`ok` / 读回 `ok`，背包 idx0 清空，仓库 idx6 2→3（合并复原）；
+  - `storage-to-storage 6→7 ×1` 与 `7→6 ×1`：`ok` / 读回 `ok`，仓库 idx6/idx7 3/0 → 2/1 → 3/0（复原）；
+  - 每步 `component.version = 0.2.0`、`main_thread_ok = true`、`close.unload_ok = true`、`close.module_gone = true`，`preconditions` 全部通过；撤销拖拽确认后调用返回 `refused`（`drag_confirmed = false`）且未打开会话；夹具最终状态与验收前一致。
+
+### 5.2 其余步骤（待做）
 
 - 设置文档新增 `storage`（schema 1）：`zones`（`SlotCategory` → 页号）；保存时校验页号存在，运行期按 `StorageState` 校验已解锁；未解锁页的分区在预演与执行前拒绝。
-- `GET /api/v1/storage`：页布局（`StorageState`）与分区配置。
-- `PUT /api/v1/storage/zones`：更新分区配置（校验、日志）。
-- `POST /api/v1/storage/transfer/preview`：按方向与选择生成计划（不写游戏）；`POST /api/v1/storage/transfer/execute`：预演 → 确认 → 完整备份存档目录 → 逐件执行（每次调用前后只读核对）→ 落 `TransferReceipt` 回执（`<数据目录>\receipts\`）与日志。目标页满导致剩余时在回执中如实列出并提示“暂停等待”；执行中任一步读回不一致立即停止。
-- 在线角色遵循 `writes.allow_online`；首次使用只允许单件搬运；搬运前要求存档系统不忙且角色处于城镇。
-- 宿主经执行器客户端投递 `MoveSlot`（`ExecuteCommand` 映射：方向 + 源 + 目标 + 数量），每次投递前后各读一次只读快照核对源/目标格子的变化，与计划一致才继续下一步。
+- `GET /api/v1/storage`：页布局（`StorageState`）与分区配置；`PUT /api/v1/storage/zones`：更新分区配置（校验、日志）。
+- `POST /api/v1/storage/transfer/preview`：按方向与选择生成计划（不写游戏）；`POST /api/v1/storage/transfer/execute`：预演 → 确认 → 完整备份存档目录 → 按计划逐步调用 5.1 的单步执行（每次调用前后只读核对）→ 落 `TransferReceipt` 回执（`<数据目录>\receipts\`）与日志。目标页满导致剩余时在回执中如实列出并提示“暂停等待”；执行中任一步读回不一致立即停止。
+- 首次使用只允许单件搬运；按 5.1 已有前置（存档系统不忙、城镇、拖拽确认、在线角色遵循 `writes.allow_online`）。
 - 前端新增“仓库”页：页卡片（解锁、占用/空闲）、分区下拉、背包/仓库选择与预演对比（合并、占位、剩余）、确认与回执列表；模拟后端测试覆盖分区、满页剩余、锁定跳过与读回失败中止。

@@ -17,7 +17,8 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::HOTKEY_CAPTURE_TIMEOUT;
 use crate::app::{
-    App, WriteMode, WriteRequest, WriteSource, parse_items, parse_sale_items, receipt_entry,
+    App, StorageMoveSpec, WriteMode, WriteRequest, WriteSource, parse_direction, parse_items,
+    parse_sale_items, receipt_entry,
 };
 use crate::error::AppError;
 use crate::hotkey::HotkeyCapture;
@@ -79,6 +80,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/managed/reset", post(managed_reset))
         .route("/managed/drag-confirm", post(managed_drag_confirm))
         .route("/managed/executor", post(managed_executor))
+        .route("/storage/move", post(storage_move))
         .route("/steam/state", get(steam_state))
         .route("/steam/login", post(steam_login))
         .route("/steam/logout", post(steam_logout))
@@ -150,6 +152,14 @@ fn optional_u32(map: &Map<String, Value>, key: &str) -> Result<Option<u32>, AppE
             .map(Some)
             .ok_or_else(|| AppError::InvalidRequest(format!("{key} 应为非负整数"))),
     }
+}
+
+fn required_u32(map: &Map<String, Value>, key: &str) -> Result<u32, AppError> {
+    let value = required(map, key)?;
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| AppError::InvalidRequest(format!("{key} 应为非负整数")))
 }
 
 fn require_object<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, AppError> {
@@ -757,6 +767,25 @@ async fn managed_executor(State(app): AppState, body: Bytes) -> ApiResult {
         }
     };
     ok(&app.run_executor_action(action, rarity, mode).await?)
+}
+
+/// `POST /api/v1/storage/move`：单步搬运（宿主接入 `MoveSlot`，M11b-3 第一步）。
+async fn storage_move(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let direction = parse_direction(string(&map, "direction")?).ok_or_else(|| {
+        AppError::InvalidRequest(
+            "direction 应为 inventory-to-storage、storage-to-inventory 或 storage-to-storage"
+                .to_owned(),
+        )
+    })?;
+    let spec = StorageMoveSpec {
+        direction,
+        from: required_u32(&map, "from")?,
+        to: required_u32(&map, "to")?,
+        count: required_u32(&map, "count")?,
+    };
+    spec.validate().map_err(AppError::InvalidRequest)?;
+    ok(&app.storage_move(spec).await?)
 }
 
 async fn window_activate(State(app): AppState) -> ApiResult {

@@ -43,7 +43,7 @@ const IDLE_WAIT: Duration = Duration::from_secs(3600);
 /// `GET /api/v1/managed` 返回的最近轮次回执数。
 const RECENT_RECEIPTS: usize = 10;
 /// `Arm` 命令的等待超时。
-const ARM_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const ARM_TIMEOUT: Duration = Duration::from_secs(5);
 /// `Probe` 命令的等待超时。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -199,14 +199,15 @@ impl ManagedBackend for LiveBackend<'_> {
 }
 
 /// 已就绪的执行器运行前提。
-struct ReadyExecutor {
-    pid: u32,
-    game_build: Option<String>,
-    adapter_id: String,
-    actions: ActionsFile,
-    assembly_size: u64,
-    assembly_mtime: i64,
-    dll_path: PathBuf,
+pub(super) struct ReadyExecutor {
+    pub(super) pid: u32,
+    #[allow(dead_code)]
+    pub(super) game_build: Option<String>,
+    pub(super) adapter_id: String,
+    pub(super) actions: ActionsFile,
+    pub(super) assembly_size: u64,
+    pub(super) assembly_mtime: i64,
+    pub(super) dll_path: PathBuf,
 }
 
 impl App {
@@ -644,7 +645,7 @@ impl App {
     }
 
     /// 检查执行器是否满足全部启用前条件。
-    fn check_executor_ready(&self) -> Result<ReadyExecutor, String> {
+    pub(super) fn check_executor_ready(&self) -> Result<ReadyExecutor, String> {
         let (pid, game_build) = {
             let inner = self.inner();
             match &inner.game {
