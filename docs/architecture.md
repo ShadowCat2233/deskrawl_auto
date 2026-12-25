@@ -12,7 +12,7 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | `deskrawl-store` | lib | 数据目录解析、原子写、备份、JSONL 日志、配置迁移。 | core |
 | `deskrawl-game` | lib | 进程/模块枚举、内存读写、PE 与 IL2CPP metadata 解析、物品对象读取、写操作。 | core |
 | `deskrawl-adapt` | lib | 适配包规范（见 `gap-spec.md`）、验签、信任库、来源加载、本机布局生成。 | core, game |
-| `deskrawl-adapt-cli` | bin `deskrawl-adapt` | 适配包命令行工具。 | adapt, store |
+| `deskrawl-adapt-cli` | bin `deskrawl-adapt` | 适配包命令行工具；发布签名命令（`release-sign`、`release-verify`）。 | adapt, store, updater |
 | `deskrawl-http` | lib | 本机 HTTP 服务、安全中间件、路由、内嵌静态资源（见 `api.md`）。 | core, store |
 | `deskrawl-managed` | lib | 托管自动化状态机。 | core, game, store |
 | `deskrawl-steam` | lib | Steam 公开行情、会话类操作。 | core, store |
@@ -22,6 +22,8 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 依赖方向只允许自上而下（表中“允许依赖”列），禁止循环。`deskrawl-core` 不得依赖任何异步运行时或平台 API。
 
 `deskrawl-adapt-cli` 依赖 `deskrawl-store` 只为确定默认信任库位置 `<数据目录>\config\trust.toml`，并在写入时持有数据目录锁、经 `Store` 备份与原子替换；`deskrawl-adapt` 本身不依赖 store，信任库路径由调用方传入。
+
+发布签名（`app-spec.md` 第 4 节）的实现放在 `deskrawl-updater` 的 `release` 模块：更新器（只允许依赖 store）与 `release-sign`/`release-verify` 命令共用这一份实现，因此 `deskrawl-adapt-cli` 依赖 `deskrawl-updater`。私钥文件的读取与公钥的格式检查仍在 `deskrawl-adapt`，命令行把解析出的密钥交给 `release` 模块。
 
 ### `deskrawl-app` 的外部依赖
 

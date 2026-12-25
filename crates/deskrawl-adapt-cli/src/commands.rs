@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use deskrawl_adapt::container::is_valid_key_id;
 use deskrawl_adapt::fsutil::write_atomic;
-use deskrawl_adapt::signature::parse_release_signature;
 use deskrawl_adapt::source::read_zip_file;
 use deskrawl_adapt::time::now_rfc3339;
 use deskrawl_adapt::verify::current_tool_version;
@@ -15,6 +14,7 @@ use deskrawl_adapt::{
     PublicKey, SecretKey, SignaturePolicy, StepStatus, TrustStore, TrustedKey, VerifyOptions,
     check_package, sign_package,
 };
+use deskrawl_updater::{ReleaseKey, release};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -86,7 +86,10 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
 fn release_sign(key: &Path, input: &Path, out: &Path) -> Result<()> {
     let secret = SecretKey::read_file(key)?;
     let bytes = read_limited(input, MAX_RELEASE_INPUT_BYTES)?;
-    write_atomic(out, secret.sign_release(&bytes).as_bytes())?;
+    write_atomic(
+        out,
+        release::sign_release(secret.signing_key(), &bytes).as_bytes(),
+    )?;
     println!(
         "已为 {} 生成发布签名，写入 {}（公钥 {}）",
         input.display(),
@@ -97,21 +100,12 @@ fn release_sign(key: &Path, input: &Path, out: &Path) -> Result<()> {
 }
 
 fn release_verify(public_key: &str, input: &Path, sig: &Path) -> Result<()> {
-    let key =
-        PublicKey::from_base64(public_key).map_err(|e| UsageError(format!("--public-key {e}")))?;
+    let key = PublicKey::from_base64(public_key)
+        .and_then(|key| ReleaseKey::from_bytes(&key.to_bytes()))
+        .map_err(|e| UsageError(format!("--public-key {e}")))?;
     let bytes = read_limited(input, MAX_RELEASE_INPUT_BYTES)?;
     let signature = read_limited(sig, MAX_RELEASE_SIGNATURE_BYTES)?;
-    let verdict = std::str::from_utf8(&signature)
-        .map_err(|_| "签名文件不是 UTF-8 文本".to_owned())
-        .and_then(parse_release_signature)
-        .and_then(|signature| {
-            if key.verify_release(&bytes, &signature) {
-                Ok(())
-            } else {
-                Err("签名与文件或公钥不符".to_owned())
-            }
-        });
-    match verdict {
+    match key.verify_file(&bytes, &signature) {
         Ok(()) => {
             println!("发布签名验证通过：{}", input.display());
             Ok(())

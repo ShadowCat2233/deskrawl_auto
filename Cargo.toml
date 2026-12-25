@@ -8,6 +8,7 @@ members = [
     "crates/deskrawl-game",
     "crates/deskrawl-http",
     "crates/deskrawl-store",
+    "crates/deskrawl-updater",
 ]
 
 [workspace.package]
