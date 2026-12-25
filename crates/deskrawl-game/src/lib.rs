@@ -41,7 +41,7 @@ pub use catalog::enum_catalog;
 pub use connection::GameConnection;
 pub use error::GameError;
 pub use identify::{LogicalKey, LogicalTypes, identify};
-pub use install::{GameInstall, steam_build_id};
+pub use install::{GameInstall, steam_app_id, steam_build_id};
 pub use layouts::{Layouts, build_layouts, generate_layouts, sha256_file};
 pub use metadata::Metadata;
 pub use model::{EnumConstant, FieldInfo, GameModel, MethodInfo, ParameterInfo, TypeInfo};

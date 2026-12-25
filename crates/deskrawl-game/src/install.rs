@@ -154,6 +154,31 @@ enum Vdf {
 /// `appmanifest_*.acf` 中，取 `installdir` 与目录名相同（不区分大小写）的清单的 `buildid`。
 /// 没有或多于一个匹配的清单、`buildid` 不是 1–20 位十进制数字时返回 `None`。
 pub fn steam_build_id(game_dir: &Path) -> Option<String> {
+    match matching_manifests(game_dir)?.as_slice() {
+        [manifest] => manifest.build.clone().filter(|b| is_decimal(b, 20)),
+        _ => None,
+    }
+}
+
+/// 从 Steam 应用清单读取游戏的 AppID。
+///
+/// 清单的查找方式与 [`steam_build_id`] 相同。`appid` 必须是 1–10 位十进制数字、不超过
+/// `u32`，并且与文件名 `appmanifest_<AppID>.acf` 中的数字一致；没有或多于一个匹配的清单、
+/// 任何一项不符时返回 `None`，不猜测。
+pub fn steam_app_id(game_dir: &Path) -> Option<u32> {
+    match matching_manifests(game_dir)?.as_slice() {
+        [manifest] => {
+            let app_id = manifest.app_id.as_deref().filter(|a| is_decimal(a, 10))?;
+            (app_id == manifest.file_app_id)
+                .then(|| app_id.parse().ok())
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+/// `<库>/steamapps` 下 `installdir` 与游戏目录名相同的全部清单。
+fn matching_manifests(game_dir: &Path) -> Option<Vec<AppManifest>> {
     let dir_name = game_dir.file_name()?.to_str()?;
     let common = game_dir.parent()?;
     if !common.file_name()?.to_str()?.eq_ignore_ascii_case("common") {
@@ -167,9 +192,12 @@ pub fn steam_build_id(game_dir: &Path) -> Option<String> {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if !lower.starts_with("appmanifest_") || !lower.ends_with(".acf") {
+        let Some(file_app_id) = lower
+            .strip_prefix("appmanifest_")
+            .and_then(|rest| rest.strip_suffix(".acf"))
+        else {
             continue;
-        }
+        };
         let path = entry.path();
         let Ok(meta) = fs::metadata(&path) else {
             continue;
@@ -180,24 +208,35 @@ pub fn steam_build_id(game_dir: &Path) -> Option<String> {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Ok((install_dir, build)) = parse_app_manifest(&text)
-            && install_dir.eq_ignore_ascii_case(dir_name)
+        if let Ok(mut manifest) = parse_app_manifest(&text)
+            && manifest.install_dir.eq_ignore_ascii_case(dir_name)
         {
-            found.push(build);
+            manifest.file_app_id = file_app_id.to_owned();
+            found.push(manifest);
         }
     }
-    match found.as_slice() {
-        [build] if is_build_id(build) => Some(build.clone()),
-        _ => None,
-    }
+    Some(found)
 }
 
-fn is_build_id(text: &str) -> bool {
-    (1..=20).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+fn is_decimal(text: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// 解析 `appmanifest_*.acf`，返回 `(installdir, buildid)`。
-pub(crate) fn parse_app_manifest(text: &str) -> Result<(String, String), String> {
+/// `appmanifest_*.acf` 中用到的字段。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AppManifest {
+    /// `installdir`。
+    pub install_dir: String,
+    /// `buildid`。
+    pub build: Option<String>,
+    /// `appid`。
+    pub app_id: Option<String>,
+    /// 文件名中的 AppID（由调用方填写）。
+    pub file_app_id: String,
+}
+
+/// 解析 `appmanifest_*.acf`。`installdir` 是必需字段。
+pub(crate) fn parse_app_manifest(text: &str) -> Result<AppManifest, String> {
     let entries = parse_vdf_root(text, "AppState")?;
     let field = |name: &str| {
         entries.iter().find_map(|(k, v)| match v {
@@ -205,9 +244,12 @@ pub(crate) fn parse_app_manifest(text: &str) -> Result<(String, String), String>
             _ => None,
         })
     };
-    let install_dir = field("installdir").ok_or("缺少 installdir")?;
-    let build = field("buildid").ok_or("缺少 buildid")?;
-    Ok((install_dir, build))
+    Ok(AppManifest {
+        install_dir: field("installdir").ok_or("缺少 installdir")?,
+        build: field("buildid"),
+        app_id: field("appid"),
+        file_app_id: String::new(),
+    })
 }
 
 /// 解析根键为 `root`（不区分大小写）的 VDF 文本，返回根对象的条目。
@@ -443,12 +485,61 @@ mod tests {
     #[test]
     fn parses_app_manifest_fields() {
         let text = "\"AppState\"\n{\n\t\"appid\"\t\t\"1\"\n\t\"installdir\"\t\t\"Deskrawl\"\n\t\"buildid\"\t\t\"123456\"\n\t\"UserConfig\" { \"language\" \"x\" }\n}\n";
-        assert_eq!(
-            parse_app_manifest(text).unwrap(),
-            ("Deskrawl".to_owned(), "123456".to_owned())
-        );
-        assert!(parse_app_manifest("\"AppState\" { \"installdir\" \"D\" }").is_err());
+        let manifest = parse_app_manifest(text).unwrap();
+        assert_eq!(manifest.install_dir, "Deskrawl");
+        assert_eq!(manifest.build.as_deref(), Some("123456"));
+        assert_eq!(manifest.app_id.as_deref(), Some("1"));
+        let bare = parse_app_manifest("\"AppState\" { \"installdir\" \"D\" }").unwrap();
+        assert_eq!((bare.build, bare.app_id), (None, None));
+        assert!(parse_app_manifest("\"AppState\" { \"buildid\" \"1\" }").is_err());
         assert!(parse_app_manifest("\"Other\" { }").is_err());
+    }
+
+    #[test]
+    fn reads_app_id_from_matching_manifest_only() {
+        let tmp = TempDir::new();
+        let steamapps = tmp.0.join("steamapps");
+        let game = steamapps.join("common").join("Deskrawl");
+        make_game(&game);
+        let manifest = |app: &str, dir: &str| {
+            format!("\"AppState\" {{ \"appid\" \"{app}\" \"installdir\" \"{dir}\" }}")
+        };
+        assert_eq!(steam_app_id(&game), None);
+        fs::write(steamapps.join("appmanifest_7.acf"), manifest("7", "Other")).unwrap();
+        assert_eq!(steam_app_id(&game), None);
+        fs::write(
+            steamapps.join("appmanifest_4242.acf"),
+            manifest("4242", "deskrawl"),
+        )
+        .unwrap();
+        assert_eq!(steam_app_id(&game), Some(4242));
+        assert_eq!(steam_build_id(&game), None, "没有 buildid");
+        fs::write(
+            steamapps.join("appmanifest_4242.acf"),
+            manifest("4243", "Deskrawl"),
+        )
+        .unwrap();
+        assert_eq!(steam_app_id(&game), None, "与文件名不一致");
+        for bad in ["", "x1", "99999999999", "4294967296"] {
+            fs::write(
+                steamapps.join("appmanifest_4242.acf"),
+                manifest(bad, "Deskrawl"),
+            )
+            .unwrap();
+            assert_eq!(steam_app_id(&game), None, "{bad:?}");
+        }
+        fs::write(
+            steamapps.join("appmanifest_4242.acf"),
+            manifest("4242", "Deskrawl"),
+        )
+        .unwrap();
+        fs::write(
+            steamapps.join("appmanifest_5.acf"),
+            manifest("5", "Deskrawl"),
+        )
+        .unwrap();
+        assert_eq!(steam_app_id(&game), None, "多个匹配时不猜测");
+        assert_eq!(steam_app_id(&tmp.0), None);
     }
 
     #[test]
