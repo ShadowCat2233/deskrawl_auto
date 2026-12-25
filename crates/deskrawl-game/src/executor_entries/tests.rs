@@ -14,6 +14,14 @@ const WITHDRAW: u64 = BASE + 0x4100;
 const CALLER: u64 = BASE + 0x5000;
 const COMBAT: u64 = BASE + 0x6000;
 const SLOT_CHECK: u64 = BASE + 0x7000;
+const PAGE_CHECK: u64 = BASE + 0x7100;
+const NOTIFY: u64 = BASE + 0x7200;
+const NOTIFY_INV: u64 = BASE + 0x7210;
+const SLOT_FTS: u64 = BASE + 0x7300;
+const MOVE_IN: u64 = BASE + 0x8000;
+const MOVE_OUT: u64 = BASE + 0x8100;
+const MOVE_RE: u64 = BASE + 0x8200;
+const MOVE_NOT: u64 = BASE + 0x8300;
 
 const LAMBDA_T: u32 = 9;
 const SCRAP_T: u32 = 10;
@@ -22,6 +30,7 @@ const STORAGE_T: u32 = 12;
 const COMBAT_T: u32 = 13;
 const STORAGE_UI_T: u32 = 14;
 const RULES_T: u32 = 15;
+const SLOT_T: u32 = 16;
 
 const GAME_IMAGE: &str = "Assembly-CSharp.dll";
 
@@ -115,6 +124,18 @@ fn sell_method() -> MethodRecord {
         false,
         &[],
         TYPE_VOID,
+    )
+}
+
+fn move_method(name: &str, token: u32, returns: &str) -> MethodRecord {
+    record(
+        STORAGE_T,
+        STORAGE,
+        name,
+        token,
+        false,
+        &[TYPE_INT32, TYPE_INT32, TYPE_INT32],
+        returns,
     )
 }
 
@@ -249,6 +270,44 @@ fn world() -> (Catalog, Fake) {
             TYPE_BOOLEAN,
         ),
     );
+    catalog.insert(
+        PAGE_CHECK,
+        record(
+            STORAGE_T,
+            STORAGE,
+            "Pc",
+            0x0600_0701,
+            false,
+            &["System.Int32"],
+            TYPE_BOOLEAN,
+        ),
+    );
+    catalog.insert(
+        NOTIFY,
+        record(STORAGE_T, STORAGE, "Nt", 0x0600_0702, false, &[], TYPE_VOID),
+    );
+    // 背包+仓库通知：调用只通知仓库的 NOTIFY。
+    catalog.insert(
+        NOTIFY_INV,
+        record(STORAGE_T, STORAGE, "Nv", 0x0600_0704, false, &[], TYPE_VOID),
+    );
+    fake.features.insert(NOTIFY_INV, calls(&[NOTIFY]));
+    catalog.insert(
+        SLOT_FTS,
+        record(
+            SLOT_T,
+            SLOT_TYPE,
+            "Fs",
+            0x0600_0703,
+            true,
+            &[SLOT_TYPE, SLOT_TYPE, "System.Int32"],
+            TYPE_BOOLEAN,
+        ),
+    );
+    catalog.insert(MOVE_IN, move_method("MvIn", 0x0600_0711, TYPE_BOOLEAN));
+    catalog.insert(MOVE_OUT, move_method("MvOut", 0x0600_0712, TYPE_BOOLEAN));
+    catalog.insert(MOVE_RE, move_method("MvRe", 0x0600_0713, TYPE_VOID));
+    catalog.insert(MOVE_NOT, move_method("MvX", 0x0600_0714, TYPE_BOOLEAN));
 
     fake.features.insert(
         AWAKE_VA,
@@ -268,6 +327,14 @@ fn world() -> (Catalog, Fake) {
     fake.features.insert(DEPOSIT, calls(&[SLOT_CHECK, COMBAT]));
     fake.features.insert(WITHDRAW, calls(&[SLOT_CHECK]));
     fake.features.insert(CALLER, calls(&[DEPOSIT]));
+    fake.features
+        .insert(MOVE_IN, calls(&[SLOT_FTS, PAGE_CHECK, NOTIFY_INV]));
+    fake.features
+        .insert(MOVE_OUT, calls(&[SLOT_FTS, NOTIFY_INV]));
+    fake.features
+        .insert(MOVE_RE, calls(&[SLOT_FTS, PAGE_CHECK, NOTIFY]));
+    // 同签名但既不调用格子搬运也不调用变化通知的方法不是候选。
+    fake.features.insert(MOVE_NOT, calls(&[PAGE_CHECK]));
 
     fake.classes.insert(SCRAP_T, class("Fixture", "Scrap", &[]));
     fake.classes.insert(
@@ -276,7 +343,14 @@ fn world() -> (Catalog, Fake) {
     );
     fake.classes
         .insert(STORAGE_T, class("", STORAGE, &["Instance"]));
-    for (va, seed) in [(SCRAP, 1u8), (SELL, 2), (DEPOSIT, 3)] {
+    for (va, seed) in [
+        (SCRAP, 1u8),
+        (SELL, 2),
+        (DEPOSIT, 3),
+        (MOVE_IN, 4),
+        (MOVE_OUT, 5),
+        (MOVE_RE, 6),
+    ] {
         fake.windows.insert(
             va,
             EntryCode {
@@ -840,13 +914,28 @@ fn receiver_must_be_a_unique_singleton() {
         let (catalog, mut fake) = world();
         fake.classes
             .insert(STORAGE_T, class("", STORAGE, &singletons));
+        // 仓库类型的单例字段同时影响搬运条目（先识别）与存入条目；两边都必须报接收对象错误。
         match run(&catalog, &fake).unwrap_err() {
-            EntriesError::Receiver { rule, count } => {
-                assert_eq!(rule, ActionKey::StorageDepositAll);
+            EntriesError::Move(MoveEntriesError::Receiver { rule, count }) => {
+                assert_eq!(rule, MoveKey::InventoryToStorage);
                 assert_eq!(count, singletons.len());
             }
             other => panic!("应为接收对象错误：{other}"),
         }
+        let deposit = build_entry(
+            &fake,
+            ActionKey::StorageDepositAll,
+            DEPOSIT,
+            &deposit_method("Dp", 0x0600_0301),
+            Vec::new(),
+        );
+        assert!(matches!(
+            deposit.unwrap_err(),
+            EntriesError::Receiver {
+                rule: ActionKey::StorageDepositAll,
+                count
+            } if count == singletons.len()
+        ));
     }
 }
 
@@ -948,4 +1037,87 @@ fn error_messages_name_the_rule_without_addresses() {
     for rule in ActionKey::ALL {
         assert!(rule_label(rule).contains(rule.as_str()));
     }
+}
+
+#[test]
+fn discovers_three_move_entries_by_call_shape() {
+    let (catalog, fake) = world();
+    let found = run(&catalog, &fake).unwrap();
+    let moves = &found.moves;
+    let expected = [
+        (
+            MoveKey::InventoryToStorage,
+            MOVE_IN,
+            "MvIn",
+            4u8,
+            TYPE_BOOLEAN,
+        ),
+        (
+            MoveKey::StorageToInventory,
+            MOVE_OUT,
+            "MvOut",
+            5,
+            TYPE_BOOLEAN,
+        ),
+        (MoveKey::StorageToStorage, MOVE_RE, "MvRe", 6, TYPE_VOID),
+    ];
+    for (key, va, name, seed, returns) in expected {
+        let discovered = match key {
+            MoveKey::InventoryToStorage => &moves.inventory_to_storage,
+            MoveKey::StorageToInventory => &moves.storage_to_inventory,
+            MoveKey::StorageToStorage => &moves.storage_to_storage,
+        };
+        let entry = &discovered.entry;
+        assert_eq!(entry.key, key.as_str());
+        assert_eq!(entry.class.name, STORAGE);
+        assert!(entry.class.image == GAME_IMAGE);
+        assert!(!entry.method.is_static);
+        assert_eq!(entry.method.params, [TYPE_INT32, TYPE_INT32, TYPE_INT32]);
+        assert_eq!(entry.method.returns, returns);
+        assert_eq!(entry.rva, u32::try_from(va - BASE).unwrap());
+        assert_eq!(
+            entry.code_sha256_16,
+            code_digest_hex(&window(seed)).unwrap()
+        );
+        assert!(entry.args.is_empty());
+        let receiver = entry.receiver.as_ref().unwrap();
+        assert_eq!(receiver.static_field, "Instance");
+        assert_eq!(receiver.class.name, STORAGE);
+        assert!(discovered.label.contains(name));
+        assert!(!discovered.reads_save_system);
+    }
+    // 识别结果写出的 actions.json 带 moves，三个搬运条目都通过协议校验。
+    let file = found.to_actions_file().unwrap();
+    for key in MoveKey::ALL {
+        assert!(file.move_entry(key).is_some());
+    }
+}
+
+#[test]
+fn move_entries_require_calls_to_fts_and_unique_candidates() {
+    // 去掉 MOVE_IN 对格子搬运方法的调用后，背包 → 仓库这一条规则没有候选。
+    let (catalog, mut fake) = world();
+    fake.features
+        .insert(MOVE_IN, calls(&[PAGE_CHECK, NOTIFY_INV]));
+    let err = run(&catalog, &fake).unwrap_err();
+    assert!(matches!(
+        err,
+        EntriesError::Move(MoveEntriesError::NotFound {
+            rule: MoveKey::InventoryToStorage
+        })
+    ));
+    // 再给仓库格 → 背包格加一个同形状候选：不唯一。
+    let (catalog, mut fake) = world();
+    let extra = BASE + 0x8400;
+    let mut catalog = catalog;
+    catalog.insert(extra, move_method("MvTwo", 0x0600_0715, TYPE_BOOLEAN));
+    fake.features.insert(extra, calls(&[SLOT_FTS, NOTIFY_INV]));
+    let err = run(&catalog, &fake).unwrap_err();
+    assert!(matches!(
+        err,
+        EntriesError::Move(MoveEntriesError::NotUnique {
+            rule: MoveKey::StorageToInventory,
+            count: 2
+        })
+    ));
 }

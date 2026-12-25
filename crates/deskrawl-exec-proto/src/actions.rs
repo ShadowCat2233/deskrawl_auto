@@ -70,6 +70,43 @@ impl ActionKey {
     }
 }
 
+/// 搬运条目 `method.params` 的个数（`docs/m11b-spec.md` 第 4 节：源格、目标格、数量）。
+pub const MOVE_ARG_COUNT: usize = 3;
+
+/// 搬运条目的逻辑名（`actions.json` 的可选 `moves` 数组）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MoveKey {
+    /// `move_inventory_to_storage`：背包格 → 仓库格，按数量搬运（游戏 `Storage.gku`）。
+    InventoryToStorage,
+    /// `move_storage_to_inventory`：仓库格 → 背包格，按数量搬运（游戏 `Storage.gkv`）。
+    StorageToInventory,
+    /// `move_storage_to_storage`：仓库格 → 仓库格，按数量搬运（游戏 `Storage.gkm`）。
+    StorageToStorage,
+}
+
+impl MoveKey {
+    /// 全部搬运逻辑名。
+    pub const ALL: [MoveKey; 3] = [
+        Self::InventoryToStorage,
+        Self::StorageToInventory,
+        Self::StorageToStorage,
+    ];
+
+    /// JSON 中的文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InventoryToStorage => "move_inventory_to_storage",
+            Self::StorageToInventory => "move_storage_to_inventory",
+            Self::StorageToStorage => "move_storage_to_storage",
+        }
+    }
+
+    /// 从 JSON 文本解析。
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
 /// 类型引用。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +168,11 @@ impl ExecutorEntry {
     /// 逻辑名；未知时为 `None`。
     pub fn action(&self) -> Option<ActionKey> {
         ActionKey::parse(&self.key)
+    }
+
+    /// 搬运逻辑名；未知时为 `None`。
+    pub fn move_action(&self) -> Option<MoveKey> {
+        MoveKey::parse(&self.key)
     }
 }
 
@@ -212,6 +254,9 @@ pub struct ActionsFile {
     pub schema: u32,
     /// 三个执行器条目。
     pub executor: Vec<ExecutorEntry>,
+    /// 三个搬运条目（`docs/m11b-spec.md` 第 4 节）；缺失时搬运命令不可用，批量动作不受影响。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moves: Option<Vec<ExecutorEntry>>,
     /// 组件自己读取的规则；缺失时文件仍合法，但执行器不可用（`Arm` 拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Reads>,
@@ -232,6 +277,9 @@ impl ActionsFile {
             return Err(ActionsError::Schema(self.schema));
         }
         validate_entries(&self.executor)?;
+        if let Some(moves) = &self.moves {
+            validate_moves(moves)?;
+        }
         match &self.reads {
             Some(reads) => reads.validate(),
             None => Ok(()),
@@ -241,6 +289,14 @@ impl ActionsFile {
     /// 按逻辑名取条目。
     pub fn entry(&self, key: ActionKey) -> Option<&ExecutorEntry> {
         self.executor.iter().find(|e| e.action() == Some(key))
+    }
+
+    /// 按搬运逻辑名取条目；没有 `moves` 或缺少该条目时为 `None`。
+    pub fn move_entry(&self, key: MoveKey) -> Option<&ExecutorEntry> {
+        self.moves
+            .as_ref()?
+            .iter()
+            .find(|e| e.move_action() == Some(key))
     }
 
     /// 序列化为带缩进的 JSON（先校验，不输出不合格的文件）。
@@ -431,6 +487,140 @@ fn validate_entry(i: usize, entry: &ExecutorEntry, key: ActionKey) -> Result<(),
     Ok(())
 }
 
+/// 校验搬运条目数组：恰好三个、key 各一次、每个条目是返回 `System.Boolean` 的三参数实例方法。
+pub fn validate_moves(entries: &[ExecutorEntry]) -> Result<(), ActionsError> {
+    if entries.len() != MoveKey::ALL.len() {
+        return Err(ActionsError::MoveCount(entries.len()));
+    }
+    let mut seen = HashSet::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(key) = entry.move_action() else {
+            return Err(move_field_err(i, entry, "key", "不是已知的搬运逻辑名"));
+        };
+        if !seen.insert(key) {
+            return Err(ActionsError::MoveDuplicateKey {
+                entry: i,
+                key: entry.key.clone(),
+            });
+        }
+        validate_move_entry(i, entry, key)?;
+    }
+    for key in MoveKey::ALL {
+        if !seen.contains(&key) {
+            return Err(ActionsError::MoveMissingKey(key.as_str()));
+        }
+    }
+    Ok(())
+}
+
+fn move_field_err(i: usize, entry: &ExecutorEntry, field: &'static str, msg: &str) -> ActionsError {
+    ActionsError::MoveField {
+        entry: i,
+        key: entry.key.clone(),
+        field,
+        message: msg.to_owned(),
+    }
+}
+
+fn validate_move_entry(i: usize, entry: &ExecutorEntry, key: MoveKey) -> Result<(), ActionsError> {
+    for (field, value, required) in [
+        ("class.image", entry.class.image.as_str(), true),
+        ("class.namespace", entry.class.namespace.as_str(), false),
+        ("class.name", entry.class.name.as_str(), true),
+    ] {
+        if let Some(m) = str_problem(value, required) {
+            return Err(move_field_err(i, entry, field, m));
+        }
+    }
+    if entry.method.token == 0 {
+        return Err(move_field_err(i, entry, "method.token", "不能为 0"));
+    }
+    if entry.method.is_static {
+        return Err(move_field_err(
+            i,
+            entry,
+            "method.static",
+            "搬运方法必须是实例方法",
+        ));
+    }
+    if entry.method.params.len() != MOVE_ARG_COUNT {
+        return Err(move_field_err(
+            i,
+            entry,
+            "method.params",
+            "搬运方法必须恰好有 3 个参数",
+        ));
+    }
+    if entry.method.params.iter().any(|p| p != TYPE_INT32) {
+        return Err(move_field_err(
+            i,
+            entry,
+            "method.params",
+            "搬运方法的三个参数都必须是 System.Int32",
+        ));
+    }
+    // 背包 ↔ 仓库的搬运返回是否成功（布尔），仓库内搬运无返回值。
+    let expected = if key == MoveKey::StorageToStorage {
+        TYPE_VOID
+    } else {
+        TYPE_BOOLEAN
+    };
+    if entry.method.returns != expected {
+        return Err(move_field_err(
+            i,
+            entry,
+            "method.returns",
+            if key == MoveKey::StorageToStorage {
+                "仓库内搬运方法必须返回 System.Void"
+            } else {
+                "搬运方法必须返回 System.Boolean"
+            },
+        ));
+    }
+    if entry.rva == 0 {
+        return Err(move_field_err(i, entry, "rva", "不能为 0"));
+    }
+    let digest = &entry.code_sha256_16;
+    if digest.len() != 32
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(move_field_err(
+            i,
+            entry,
+            "code_sha256_16",
+            "必须是 32 个小写十六进制字符",
+        ));
+    }
+    let Some(r) = &entry.receiver else {
+        return Err(move_field_err(
+            i,
+            entry,
+            "receiver",
+            "实例方法必须有接收对象",
+        ));
+    };
+    for (field, value, required) in [
+        ("receiver.class.image", r.class.image.as_str(), true),
+        (
+            "receiver.class.namespace",
+            r.class.namespace.as_str(),
+            false,
+        ),
+        ("receiver.class.name", r.class.name.as_str(), true),
+        ("receiver.static_field", r.static_field.as_str(), true),
+    ] {
+        if let Some(m) = str_problem(value, required) {
+            return Err(move_field_err(i, entry, field, m));
+        }
+    }
+    if !entry.args.is_empty() {
+        return Err(move_field_err(i, entry, "args", "必须为空"));
+    }
+    Ok(())
+}
+
 /// 校验适配包标识：与 `gap-spec.md` 第 3 节 `id` 相同的 `^[a-z0-9][a-z0-9.-]{0,79}$`。
 pub fn validate_adapter_id(id: &str) -> Result<(), ProtoError> {
     let bytes = id.as_bytes();
@@ -463,6 +653,9 @@ pub struct ArmPayload {
     pub assembly_mtime_unix: i64,
     /// `actions.json` 的三个执行器条目。
     pub entries: Vec<ExecutorEntry>,
+    /// `actions.json` 的可选搬运条目（`docs/m11b-spec.md` 第 4 节）；缺失时搬运命令不可用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moves: Option<Vec<ExecutorEntry>>,
     /// `actions.json` 的 `reads`；缺失时组件拒绝启用（无法自己确认存档系统不忙）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Reads>,
@@ -482,6 +675,7 @@ impl ArmPayload {
             assembly_size,
             assembly_mtime_unix,
             entries: actions.executor.clone(),
+            moves: actions.moves.clone(),
             reads: actions.reads.clone(),
         };
         payload.validate()?;
@@ -495,6 +689,9 @@ impl ArmPayload {
             return Err(ProtoError::InvalidAssemblySize);
         }
         validate_entries(&self.entries)?;
+        if let Some(moves) = &self.moves {
+            validate_moves(moves)?;
+        }
         if let Some(reads) = &self.reads {
             reads.validate()?;
         }

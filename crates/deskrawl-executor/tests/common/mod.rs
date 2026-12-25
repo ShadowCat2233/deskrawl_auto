@@ -123,6 +123,7 @@ pub fn actions() -> ActionsFile {
                 args: vec![],
             },
         ],
+        moves: None,
         reads: Some(Reads {
             save_busy: SaveBusyRead {
                 class: class_ref("Fixture", "Archivist"),

@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use deskrawl_exec_proto::{
     ACTIONS_SCHEMA, ActionKey, ActionsError, ActionsFile, CODE_DIGEST_LEN, ClassRef, ExecutorEntry,
-    MAX_FIELD_OFFSET, MethodSig, Reads, ReceiverRef, SaveBusyRead, TYPE_INT32, TYPE_VOID,
-    code_digest_hex,
+    MAX_FIELD_OFFSET, MethodSig, MoveKey, Reads, ReceiverRef, SaveBusyRead, TYPE_INT32, TYPE_VOID,
+    code_digest_hex, validate_moves,
 };
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
@@ -137,6 +137,9 @@ pub enum EntriesError {
     /// 解析游戏文件失败。
     #[error("解析游戏文件失败：{0}")]
     Game(#[from] GameError),
+    /// 搬运条目识别失败。
+    #[error("搬运条目识别失败：{0}")]
+    Move(#[from] MoveEntriesError),
 }
 
 impl EntriesError {
@@ -150,8 +153,94 @@ impl EntriesError {
             | Self::Receiver { rule, .. }
             | Self::Code { rule, .. }
             | Self::Relocated { rule } => Some(*rule),
-            Self::Actions(_) | Self::Game(_) => None,
+            Self::Actions(_) | Self::Game(_) | Self::Move(_) => None,
         }
+    }
+}
+
+/// 搬运条目（`docs/m11b-spec.md` 第 4 节）识别失败的原因。消息中不含地址、token 或摘要。
+#[derive(Debug, thiserror::Error)]
+pub enum MoveEntriesError {
+    /// 规则没有任何候选。
+    #[error("{}：没有符合规则的候选（应恰好 1 个）", move_label(*.rule))]
+    NotFound {
+        /// 规则。
+        rule: MoveKey,
+    },
+    /// 规则的候选不止一个。
+    #[error("{}：有 {count} 个符合规则的候选（应恰好 1 个）", move_label(*.rule))]
+    NotUnique {
+        /// 规则。
+        rule: MoveKey,
+        /// 候选数。
+        count: usize,
+    },
+    /// 声明类型是嵌套类型，无法作为 `actions.json` 的条目。
+    #[error("{}：声明类型是嵌套类型", move_label(*.rule))]
+    NestedClass {
+        /// 规则。
+        rule: MoveKey,
+    },
+    /// 声明类型不属于任何被分析的映像。
+    #[error("{}：声明类型不在分析的映像中", move_label(*.rule))]
+    NoImage {
+        /// 规则。
+        rule: MoveKey,
+    },
+    /// 实例方法的接收对象（声明类型上的自身类型静态字段）不是恰好一个。
+    #[error("{}：声明类型上的单例字段有 {count} 个（应恰好 1 个）", move_label(*.rule))]
+    Receiver {
+        /// 规则。
+        rule: MoveKey,
+        /// 单例字段个数。
+        count: usize,
+    },
+    /// 读取入口代码失败。
+    #[error("{}：读取入口代码失败：{source}", move_label(*.rule))]
+    Code {
+        /// 规则。
+        rule: MoveKey,
+        /// 底层错误。
+        #[source]
+        source: GameError,
+    },
+    /// 入口代码含基址重定位，无法用固定摘要核对。
+    #[error("{}：入口代码含基址重定位", move_label(*.rule))]
+    Relocated {
+        /// 规则。
+        rule: MoveKey,
+    },
+}
+
+/// 搬运规则的中文名与 `actions.json` 中的 key。
+pub fn move_label(rule: MoveKey) -> String {
+    let role = match rule {
+        MoveKey::InventoryToStorage => "背包格到仓库格",
+        MoveKey::StorageToInventory => "仓库格到背包格",
+        MoveKey::StorageToStorage => "仓库格到仓库格",
+    };
+    format!("{role}（{}）", rule.as_str())
+}
+
+/// 三个搬运入口与诊断信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveEntries {
+    /// 背包格 → 仓库格。
+    pub inventory_to_storage: DiscoveredEntry,
+    /// 仓库格 → 背包格。
+    pub storage_to_inventory: DiscoveredEntry,
+    /// 仓库格 → 仓库格。
+    pub storage_to_storage: DiscoveredEntry,
+}
+
+impl MoveEntries {
+    /// 按 `actions.json` 的顺序列出三个搬运条目。
+    pub fn entries(&self) -> [&DiscoveredEntry; 3] {
+        [
+            &self.inventory_to_storage,
+            &self.storage_to_inventory,
+            &self.storage_to_storage,
+        ]
     }
 }
 
@@ -185,6 +274,8 @@ pub struct ExecutorEntries {
     pub sell: DiscoveredEntry,
     /// 仓库全部存入。
     pub deposit: DiscoveredEntry,
+    /// 三个搬运入口（`actions.json` 的可选 `moves`）。
+    pub moves: MoveEntries,
     /// 仓库面板中调用存入方法的方法签名（诊断）。
     pub deposit_callers: Vec<String>,
     /// 三个入口共同调用的静态格子检查的签名（诊断）。
@@ -205,6 +296,13 @@ impl ExecutorEntries {
                 self.sell.entry.clone(),
                 self.deposit.entry.clone(),
             ],
+            moves: Some(
+                self.moves
+                    .entries()
+                    .iter()
+                    .map(|e| e.entry.clone())
+                    .collect(),
+            ),
             reads: self.reads.clone(),
         };
         file.validate()?;
@@ -359,6 +457,38 @@ impl MethodRecord {
     fn is_slot_check(&self) -> bool {
         self.is_static && self.returns == TYPE_BOOLEAN && self.params == [SLOT_TYPE]
     }
+
+    /// 搬运候选：仓库上的三参数实例方法，返回布尔值（背包 ↔ 仓库）或无返回值（仓库内搬运）。
+    fn is_move_candidate(&self) -> bool {
+        !self.is_static
+            && self.type_name == STORAGE
+            && (self.returns == TYPE_BOOLEAN || self.returns == TYPE_VOID)
+            && self.params == [TYPE_INT32, TYPE_INT32, TYPE_INT32]
+    }
+
+    /// 格子间的按数量搬运（`InventorySlot.fts`）：静态、两个格子参数加一个整数、返回布尔值。
+    fn is_slot_fts(&self) -> bool {
+        self.is_static
+            && self.type_name == SLOT_TYPE
+            && self.returns == TYPE_BOOLEAN
+            && self.params == [SLOT_TYPE, SLOT_TYPE, TYPE_INT32]
+    }
+
+    /// 仓库的页解锁判定：一个整数参数、返回布尔值的实例方法（`Storage.gkc`）。
+    fn is_storage_page_check(&self) -> bool {
+        !self.is_static
+            && self.type_name == STORAGE
+            && self.returns == TYPE_BOOLEAN
+            && self.params == [TYPE_INT32]
+    }
+
+    /// 仓库的无参无返回实例方法（变化通知：`gki` / `gkh`）。
+    fn is_storage_void(&self) -> bool {
+        !self.is_static
+            && self.type_name == STORAGE
+            && self.returns == TYPE_VOID
+            && self.params.is_empty()
+    }
 }
 
 /// 代码地址 → 该地址上的方法（相同代码可能被多个方法共用），按镜像、类型、方法顺序。
@@ -477,6 +607,7 @@ pub(crate) fn discover(
     let (salvage_va, salvage_method, rarities) = find_salvage(catalog, view)?;
     let (sell_va, sell_method) = find_sell(catalog, view)?;
     let (deposit_va, deposit_method) = find_deposit(catalog, view)?;
+    let moves = find_moves(catalog, view)?;
 
     let deposit_callers: Vec<String> = catalog
         .of_type(STORAGE_PANEL)
@@ -528,12 +659,21 @@ pub(crate) fn discover(
             &deposit_method,
             Vec::new(),
         )?,
+        moves,
         deposit_callers,
         common_slot_checks,
         reads: None,
         reads_skipped: None,
     };
     // 不合格的识别结果不能写成 actions.json，这里就拒绝，调用方拿到的总是可用结果。
+    validate_moves(
+        &entries
+            .moves
+            .entries()
+            .iter()
+            .map(|e| e.entry.clone())
+            .collect::<Vec<_>>(),
+    )?;
     entries.to_actions_file()?;
     Ok(entries)
 }
@@ -606,6 +746,164 @@ fn find_deposit(
         .map(|(va, m)| (va, m.clone()))
         .collect();
     unique(ActionKey::StorageDepositAll, candidates)
+}
+
+/// 搬运入口（`docs/m11b-spike.md` 第 3.1 节）：仓库上签名为 `bool (int, int, int)` 的实例方法，
+/// 且调用格子间的按数量搬运（`InventorySlot.fts`）与仓库的变化通知（无参无返回的仓库方法）。
+/// 两类变化通知靠是否再调用另一个同类方法区分（背包+仓库通知的 `gki` 会调用只通知仓库的 `gkh`）：
+///
+/// - 只调用“不转调同类方法”的通知：仓库格 → 仓库格（`gkm`，只通知仓库）；
+/// - 调用“转调同类方法”的通知，且直接调用页解锁判定（`Storage.gkc`）：背包格 → 仓库格（`gku`）；
+/// - 调用同一通知但不调用页解锁判定：仓库格 → 背包格（`gkv`）。
+fn find_moves(catalog: &Catalog, view: &dyn GameView) -> Result<MoveEntries, MoveEntriesError> {
+    let calls_storage_void = |va: u64| catalog.has(va, MethodRecord::is_storage_void);
+    let nested_notify = |va: u64| -> bool {
+        view.features(va)
+            .is_some_and(|f| f.calls.iter().any(|c| calls_storage_void(*c)))
+    };
+    let mut found: BTreeMap<MoveKey, Vec<(u64, MethodRecord)>> = BTreeMap::new();
+    for (va, record) in catalog.of_type(STORAGE) {
+        if !record.is_move_candidate() {
+            continue;
+        }
+        let Some(features) = view.features(va) else {
+            continue;
+        };
+        let calls_fts = features
+            .calls
+            .iter()
+            .any(|c| catalog.has(*c, MethodRecord::is_slot_fts));
+        if !calls_fts {
+            continue;
+        }
+        let notify_targets: Vec<u64> = features
+            .calls
+            .iter()
+            .copied()
+            .filter(|c| calls_storage_void(*c))
+            .collect();
+        if notify_targets.is_empty() {
+            continue;
+        }
+        // 背包+仓库通知（gki）会调用只通知仓库的 gkh；只通知仓库的那一个不再转调同类方法。
+        let inventory_and_storage_notify = notify_targets.iter().any(|c| nested_notify(*c));
+        let key = if !inventory_and_storage_notify {
+            MoveKey::StorageToStorage
+        } else {
+            let page_checks = features
+                .calls
+                .iter()
+                .filter(|c| catalog.has(**c, MethodRecord::is_storage_page_check))
+                .count();
+            if page_checks >= 1 {
+                MoveKey::InventoryToStorage
+            } else {
+                MoveKey::StorageToInventory
+            }
+        };
+        found.entry(key).or_default().push((va, record.clone()));
+    }
+    let mut take = |key: MoveKey| -> Result<(u64, MethodRecord), MoveEntriesError> {
+        let mut candidates = found.remove(&key).unwrap_or_default();
+        unique_move(key, std::mem::take(&mut candidates))
+    };
+    let (from_inventory_va, from_inventory) = take(MoveKey::InventoryToStorage)?;
+    let (to_inventory_va, to_inventory) = take(MoveKey::StorageToInventory)?;
+    let (storage_va, storage_method) = take(MoveKey::StorageToStorage)?;
+    Ok(MoveEntries {
+        inventory_to_storage: build_move_entry(
+            view,
+            MoveKey::InventoryToStorage,
+            from_inventory_va,
+            &from_inventory,
+        )?,
+        storage_to_inventory: build_move_entry(
+            view,
+            MoveKey::StorageToInventory,
+            to_inventory_va,
+            &to_inventory,
+        )?,
+        storage_to_storage: build_move_entry(
+            view,
+            MoveKey::StorageToStorage,
+            storage_va,
+            &storage_method,
+        )?,
+    })
+}
+
+fn unique_move<T>(rule: MoveKey, mut candidates: Vec<T>) -> Result<T, MoveEntriesError> {
+    match candidates.len() {
+        0 => Err(MoveEntriesError::NotFound { rule }),
+        1 => candidates.pop().ok_or(MoveEntriesError::NotFound { rule }),
+        count => Err(MoveEntriesError::NotUnique { rule, count }),
+    }
+}
+
+fn build_move_entry(
+    view: &dyn GameView,
+    rule: MoveKey,
+    va: u64,
+    method: &MethodRecord,
+) -> Result<DiscoveredEntry, MoveEntriesError> {
+    let facts = view
+        .class_facts(method.type_index)
+        .map_err(|source| MoveEntriesError::Code { rule, source })?;
+    if facts.nested {
+        return Err(MoveEntriesError::NestedClass { rule });
+    }
+    let class = ClassRef {
+        image: facts.image.ok_or(MoveEntriesError::NoImage { rule })?,
+        namespace: facts.namespace,
+        name: facts.name,
+    };
+    let receiver = match facts.singletons.as_slice() {
+        [field] => Some(ReceiverRef {
+            class: class.clone(),
+            static_field: field.clone(),
+        }),
+        other => {
+            return Err(MoveEntriesError::Receiver {
+                rule,
+                count: other.len(),
+            });
+        }
+    };
+    let code = view
+        .entry_code(va)
+        .map_err(|source| MoveEntriesError::Code { rule, source })?;
+    if code.relocated {
+        return Err(MoveEntriesError::Relocated { rule });
+    }
+    let digest = code_digest_hex(&code.window).ok_or_else(|| MoveEntriesError::Code {
+        rule,
+        source: GameError::OutOfBounds {
+            context: "入口代码",
+            offset: u64::from(code.rva),
+            len: CODE_DIGEST_LEN as u64,
+            size: code.window.len() as u64,
+        },
+    })?;
+    Ok(DiscoveredEntry {
+        entry: ExecutorEntry {
+            key: rule.as_str().to_owned(),
+            class,
+            method: MethodSig {
+                token: method.token,
+                is_static: method.is_static,
+                params: method.runtime_params.clone(),
+                returns: method.runtime_returns.clone(),
+            },
+            rva: code.rva,
+            code_sha256_16: digest,
+            receiver,
+            args: Vec::new(),
+        },
+        label: method.label(),
+        reads_save_system: view
+            .features(va)
+            .is_some_and(|f| f.types.contains(SAVE_SYSTEM)),
+    })
 }
 
 fn build_entry(

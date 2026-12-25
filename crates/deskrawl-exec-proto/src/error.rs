@@ -158,6 +158,32 @@ pub enum ActionsError {
     /// `executor` 不是恰好三个条目。
     #[error("executor：必须恰好 3 个条目，实际 {0}")]
     EntryCount(usize),
+    /// `moves` 不是恰好三个条目。
+    #[error("moves：必须恰好 3 个条目，实际 {0}")]
+    MoveCount(usize),
+    /// 搬运条目的 `key` 出现了不止一次。
+    #[error("moves[{entry}].key：{key} 重复")]
+    MoveDuplicateKey {
+        /// 条目序号。
+        entry: usize,
+        /// 重复的 key。
+        key: String,
+    },
+    /// 某个必需的搬运 `key` 没有出现。
+    #[error("moves：缺少 key {0}")]
+    MoveMissingKey(&'static str),
+    /// 搬运条目字段不合格。
+    #[error("moves[{entry}]（{key}）.{field}：{message}")]
+    MoveField {
+        /// 条目序号。
+        entry: usize,
+        /// 条目的 key 原文。
+        key: String,
+        /// 字段路径，如 `method.params`。
+        field: &'static str,
+        /// 简体中文说明。
+        message: String,
+    },
     /// 某个 `key` 出现了不止一次。
     #[error("executor[{entry}].key：{key} 重复")]
     DuplicateKey {
@@ -198,6 +224,9 @@ impl ActionsError {
             Self::Json(_) => "$",
             Self::Schema(_) => "schema",
             Self::EntryCount(_) | Self::MissingKey(_) => "executor",
+            Self::MoveCount(_) | Self::MoveMissingKey(_) => "moves",
+            Self::MoveDuplicateKey { .. } => "key",
+            Self::MoveField { field, .. } => field,
             Self::DuplicateKey { .. } => "key",
             Self::Field { field, .. } | Self::Reads { field, .. } => field,
         }

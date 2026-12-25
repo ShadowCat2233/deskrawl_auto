@@ -7,7 +7,8 @@
 | 轮 | 内容 | 状态 |
 | --- | --- | --- |
 | M11b-1 | 仓库页与容量只读（`deskrawl-game`）、格到格搬运计划（`deskrawl-core`） | 已实现（本文第 2、3 节） |
-| M11b-2 | 执行器单件搬运命令（`deskrawl-exec-proto`、`deskrawl-executor`、`deskrawl-game` 条目生成）、模拟与实机单件验收 | 待做（第 4 节） |
+| M11b-2a | `actions.json` 可选搬运条目（`deskrawl-exec-proto`）与三个搬运入口的结构识别（`deskrawl-game`） | 已实现（本文第 4.1、4.2 节） |
+| M11b-2b | 执行器单件搬运命令（共享内存协议、`deskrawl-executor` 调用与保存忙检查）、模拟与实机单件验收 | 待做（第 4.3 节） |
 | M11b-3 | 应用层编排（预演 → 确认 → 备份 → 执行 → 读回核验 → 回执）、分区配置、接口与前端 | 待做（第 5 节） |
 
 ## 2. `deskrawl-game`：仓库页与容量只读（M11b-1）
@@ -78,11 +79,32 @@ StoragePage { index: u32, unlocked: bool, used: u32, free: u32 }
 - 输出 `moves` 顺序即建议执行顺序；`moved_count` 为各步骤数量之和。
 - 计划不使用也不修改锁定标志；调用方按需在构造 `source` 时排除锁定格子（批量搬运）或允许（手动选择）。
 
-## 4. `deskrawl-exec-proto` / `deskrawl-executor`：单件搬运命令（M11b-2，待做）
+## 4. 搬运条目与执行器单件搬运命令（M11b-2）
+
+### 4.1 `actions.json` 与 `Arm` 载荷（M11b-2a）
+
+- `schema` 仍为 1（与可选的 `reads` 同一做法）：新增**可选**顶层数组 `moves`，恰好 3 个条目，逻辑名（`MoveKey`）各一次：
+  - `move_inventory_to_storage`（背包格 → 仓库格，`Storage.gku`，返回 `System.Boolean`）；
+  - `move_storage_to_inventory`（仓库格 → 背包格，`Storage.gkv`，返回 `System.Boolean`）；
+  - `move_storage_to_storage`（仓库格 → 仓库格，`Storage.gkm`，返回 `System.Void`）。
+- 每个搬运条目的字段与批量条目相同（`key`、`class`、`method`、`rva`、`code_sha256_16`、`receiver`、`args`），约束：非静态方法、恰好 3 个 `System.Int32` 参数、按逻辑名要求返回 `System.Boolean` 或 `System.Void`、`receiver` 必填且类名/静态字段非空、`args` 为空。错误为 `ActionsError::MoveCount` / `MoveDuplicateKey` / `MoveMissingKey` / `MoveField`。
+- 不含 `moves` 的旧 `actions.json` 仍合法；此时搬运命令不可用，三个批量动作不受影响。`ActionsFile::move_entry(key)` 取条目，`validate_moves` 供组件与生成器共用。
+- `ArmPayload` 增加可选 `moves`（原样携带 `actions.json` 的 `moves`），编解码往返保留。
+
+### 4.2 `deskrawl-game` 结构识别（M11b-2a）
+
+- 规则（`docs/m11b-spike.md` 第 3.1 节）：仓库 `Storage` 上签名为 `(Int32, Int32, Int32)` 的实例方法，返回布尔值或无返回值，且代码直接调用格子间按数量搬运（`InventorySlot` 上的静态 `bool(InventorySlot, InventorySlot, Int32)`）与仓库的变化通知（`Storage` 上的无参无返回实例方法）。
+- 方向分类：
+  - 调用的变化通知**不**再直接调用另一个仓库变化通知方法（只通知仓库的 `gkh`）：`move_storage_to_storage`；
+  - 调用的变化通知会再调用只通知仓库的方法（背包+仓库通知的 `gki`），且直接调用页解锁判定（`Storage` 上的实例 `bool(Int32)`）：`move_inventory_to_storage`；
+  - 同一通知但未调用页解锁判定：`move_storage_to_inventory`。
+- 三条规则各自候选必须恰好一个，否则 `EntriesError::Move(MoveEntriesError::NotFound / NotUnique / …)`；条目记录类、方法签名、RVA、入口代码摘要与接收对象（`Storage` 的单例字段）。`ExecutorEntries::to_actions_file()` 输出带 `moves` 的 `actions.json`，并按 `validate_moves` 校验。
+- 真实游戏文件复核：`write_probe entries` 在真实 `GameAssembly.dll` 上识别出三条搬运入口，`actions.json` 通过 `validate_moves`。
+
+### 4.3 执行器搬运命令（M11b-2b，待做）
 
 - 共享内存协议升级为版本 2：新增命令种类 `MoveSlot`，参数区（原保留区）携带方向（`inventory_to_storage` / `storage_to_inventory` / `storage_to_storage`）、源格子下标、目标格子下标、数量（均 32 位，数量为 0 视为 1）。
-- `actions.json` 升级为 `schema = 2`：原 3 个批量条目之外增加 3 个搬运条目——`move_inventory_to_storage`（`Storage.gku`）、`move_storage_to_inventory`（`Storage.gkv`）、`move_storage_to_storage`（`Storage.gkm`）；每个条目记录类、方法签名（3 个 `System.Int32` 参数）、RVA 与代码摘要，由 `deskrawl-game` 的条目生成按结构识别并输出。
-- 组件在主线程调用对应方法前读存档系统“忙”标志；返回成功但宿主读回不一致时宿主中止后续步骤并按既有流程处理。
+- 组件在 `Arm` 时按 4.1 核对 `moves` 条目，在游戏主线程调用对应方法（`il2cpp_runtime_invoke`，3 个整数参数）；调用前读存档系统“忙”标志；返回成功但宿主读回不一致时宿主中止后续步骤并按既有流程处理。
 - 先实现模拟后端与离线测试，再按 D-016 在单人角色上从单件、单页、单类别开始实机验收，并核对 `docs/m11b-spike.md` 第 4 节的开放问题（`count` 语义、`fts` 合并规则、`gks` 的界面刷新）。
 
 ## 5. `deskrawl-app` 与前端（M11b-3，待做）

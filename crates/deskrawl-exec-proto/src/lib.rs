@@ -46,9 +46,9 @@ mod signature;
 
 pub use actions::{
     ACTIONS_SCHEMA, ActionKey, ActionsFile, ArmPayload, ClassRef, ExecutorEntry, MAX_FIELD_OFFSET,
-    MAX_STRING_LEN, MethodSig, Reads, ReceiverRef, SALVAGE_ARG_COUNT, SALVAGE_ARG_MAX,
-    SaveBusyRead, TYPE_BOOLEAN, TYPE_INT32, TYPE_INT32_PAIR, TYPE_VOID, validate_adapter_id,
-    validate_entries,
+    MAX_STRING_LEN, MOVE_ARG_COUNT, MethodSig, MoveKey, Reads, ReceiverRef, SALVAGE_ARG_COUNT,
+    SALVAGE_ARG_MAX, SaveBusyRead, TYPE_BOOLEAN, TYPE_INT32, TYPE_INT32_PAIR, TYPE_VOID,
+    validate_adapter_id, validate_entries, validate_moves,
 };
 pub use block::{
     Block, Claimed, Request, State, adapter_digest, component_claim, component_respond, host_begin,

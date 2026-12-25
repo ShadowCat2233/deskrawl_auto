@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M11b-2a（搬运条目模型与识别）**：
+  - `deskrawl-exec-proto`：`actions.json`（`schema` 仍为 1）新增可选 `moves` 数组（`MoveKey`：`move_inventory_to_storage` / `move_storage_to_inventory` / `move_storage_to_storage`，前两个返回 `System.Boolean`、仓库内搬运返回 `System.Void`），`validate_moves` 校验条目（3 个 `System.Int32` 参数、实例方法、接收对象必填），`ActionsFile::move_entry` 查询，`ArmPayload` 原样携带可选 `moves`；旧文件不含 `moves` 仍合法；6 项集成测试。
+  - `deskrawl-game`：执行器条目生成新增三条搬运入口的结构识别（`Storage` 上三参数实例方法且调用 `InventorySlot.fts` 与仓库变化通知；按通知是否转调同类方法区分仓库内搬运，按是否调用页解锁判定区分背包↔仓库方向），输出到 `actions.json` 的 `moves`；真实游戏文件复核 `write_probe entries` 识别出三条入口。
 - **M11b（第 1 轮：仓库页只读与搬运计划）**：预研 `docs/m11b-spike.md`、规范 `docs/m11b-spec.md`：
   - `deskrawl-game`：新增 `storage` 模块与 `GameConnection::storage_state`：读取 `Storage` 选中页与 400 个格位（按 50 格分 8 页）并统计逐页占用；页解锁按第 0 页恒开、第 1–3 页读玩家对象上的解锁页数、第 4 页与第 5–7 页读存档系统两项 `LocalDlcEntitlement` 权益（在线角色或读取失败按未解锁并记 `issues`）；新增只读示例 `storage_live`。预研同时反汇编确认了仓库原生单件/按数量/批量搬运入口（`gkn`/`gkr`/`gks`/`gkt`/`gku`/`gkv`/`gkm`/`gko`/`gkp`/`gkx`）与锁定跳过规则，并用单人存档夹具复核分页占用与 DLC 页解锁。
   - `deskrawl-core`：新增 `transfer` 模块（`SlotCategory` 按物品类型分类、`SlotItem`、`PageInfo`、`PlanRequest`、`plan_transfer`）：背包→仓库（按类别分区）、仓库→背包、仓库→仓库重分区的格到格搬运计划；同定义堆叠优先合并到目标页已有堆叠再放空格，只使用已解锁的分区页，满页剩余写回 `leftovers` 不借用其它页，重分区不使用已选源格作目标；14 项集成测试。
