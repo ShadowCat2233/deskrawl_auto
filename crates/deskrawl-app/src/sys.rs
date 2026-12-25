@@ -52,8 +52,8 @@ use windows_sys::core::BOOL;
 
 /// 鼠标左键虚拟键码（`VK_LBUTTON`）。
 const VK_LBUTTON: u16 = 0x01;
-/// 协议约定的窗口消息名（与 `deskrawl-executor` 一致）。
-pub const EXECUTOR_HOOK_MESSAGE: &str = "deskrawl_auto.executor.v1";
+/// 协议约定的窗口消息名（与 `deskrawl-executor` 的 `HOOK_MESSAGE_NAME` 一致；协议 v2）。
+pub const EXECUTOR_HOOK_MESSAGE: &str = "deskrawl_auto.executor.v2";
 /// 进程内执行器共享内存名前缀。
 pub const EXECUTOR_SHM_PREFIX: &str = "Local\\deskrawl_auto.executor.";
 /// 组件导出的回调符号名。

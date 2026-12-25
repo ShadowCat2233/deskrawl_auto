@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | M11b-1 | 仓库页与容量只读（`deskrawl-game`）、格到格搬运计划（`deskrawl-core`） | 已实现（本文第 2、3 节） |
 | M11b-2a | `actions.json` 可选搬运条目（`deskrawl-exec-proto`）与三个搬运入口的结构识别（`deskrawl-game`） | 已实现（本文第 4.1、4.2 节） |
-| M11b-2b | 执行器单件搬运命令（共享内存协议 v2、`deskrawl-executor` 调用与保存忙检查） | 已实现（第 4.3 节；离线测试通过，实机单件验收随 M11b-3 宿主接入完成） |
+| M11b-2b | 执行器单件搬运命令（共享内存协议 v2、`deskrawl-executor` 调用与保存忙检查） | 已实现并完成实机单件验收（第 4.3、4.4 节） |
 | M11b-3 | 应用层编排（预演 → 确认 → 备份 → 执行 → 读回核验 → 回执）、分区配置、接口与前端 | 待做（第 5 节） |
 
 ## 2. `deskrawl-game`：仓库页与容量只读（M11b-1）
@@ -107,7 +107,37 @@ StoragePage { index: u32, unlocked: bool, used: u32, free: u32 }
 - `Arm` 载荷的可选 `moves` 由组件逐条核对（列/非静态/参数个数与类型/返回类型/RVA 与代码摘要/接收对象单例字段），错误为 `ArmCheckError::Move(MoveCheckError)`（文本带搬运逻辑名）；`actions.json` 不含 `moves` 时启用仍成功，只让搬运命令返回 `NotArmed`；`Probe` 也重新核对搬运条目，失败即清除启用状态。
 - `MoveSlot` 执行（`deskrawl-executor` 的 `move_slot`）：沿用批量的前置检查（截止时间、线程一致与 VM 线程、适配包摘要一致、保存忙标志、游戏状态、备份前后背包摘要（`expected_signature`）；接收对象每次重读、不缓存）。按方向选择搬运条目与返回形状：背包 ↔ 仓库为装箱 `Boolean`（新增 `ReturnKind::Bool` / `Value::Bool`，拆箱检查值类型后读 1 字节），仓库内搬运为 `Void`。调用参数为 3 个 `Int32`（源、目标、数量）；结果映射：`Boolean true → Ok`、`false → NoOp`（游戏拒绝搬运）；`Void → Ok`（是否生效由宿主读回仓库核对）；托管异常 → `Failed(ManagedException)` 并附异常文本；返回值形状不符 → `Unknown`。
 - 离线测试：`deskrawl-exec-proto` 编解码测试覆盖协议版本、布局、搬运参数往返、数量 0 与方向非法、非搬运命令参数区非零；`deskrawl-executor` 新增 `tests/move_slot.rs`（7 项：未启用/缺少 `moves`、三个方向的调用参数与返回形状、`Boolean false → NoOp`、保存忙/摘要不符/游戏状态拒绝且不调用、托管异常、参数越界、`Arm` 核对失败与 `Probe` 重新核对）。
-- 实机单件验收（真实游戏 `Arm` 携带生成的 `moves`、调用 `gku`/`gkv`/`gkm` 并读回核验）随 M11b-3 的宿主接入一起完成。
+- 实机单件验收见第 4.4 节。应用侧的钩子消息名（`deskrawl-app/src/sys.rs` 的 `EXECUTOR_HOOK_MESSAGE`）必须与组件 `HOOK_MESSAGE_NAME` 同步为协议 v2（验收时发现应用侧仍为 `v1` 导致 `NotClaimed`，已改为 `v2`）；协议升级时两处一起改。
+
+### 4.4 实机单件验收（M11b-2b）
+
+验收工具：`crates/deskrawl-app/examples/move_acceptance.rs`（读文件识别条目 → 执行前后各读一次只读快照 → 经 `Win32Executor` 安装钩子并 `Arm` → 发一条 `MoveSlot` → `Unload` 并核对模块移除 → 输出差异 JSON）。命令：
+
+```
+cargo run -p deskrawl-app --example move_acceptance -- \
+  --dll target/debug/deskrawl_executor.dll \
+  --direction <storage-to-inventory|inventory-to-storage|storage-to-storage> \
+  --from <源格> --to <目标格> --count <件数>
+```
+
+环境：运行中的真实游戏（单人角色，等级 1，生命 220）；写入前已将游戏 `data` 目录备份到 `target/m11b2-acceptance/backup-before-data`。夹具（单人角色仓库）：第 0 页 idx0 `GemAmethyst1`×30、idx5 `GemAmethyst1`×20、第 1 页 idx51 `GemAmethyst2`×5（锁定）、第 4 页 idx200 `GemAmethyst2`×5、第 5 页 idx250 `HunterSetRune1_1`×2、第 7 页 idx399 `GemAmethyst1`×10；背包 60 格全空；页解锁 0/4/5/7（两项 DLC 权益已领取），第 1–3 页锁定。
+
+| 步骤 | 命令参数 | 结果（快照读回） |
+| --- | --- | --- |
+| 1 仓库 → 背包 | `storage-to-inventory --from 0 --to 0 --count 5` | `Arm` ok（`main_thread_ok`，回调/窗口线程一致，组件 0.2.0）；`MoveSlot` ok；仓库 idx0 30→25，背包 idx0 空→`GemAmethyst1`×5 |
+| 2 背包 → 仓库（合并） | `inventory-to-storage --from 0 --to 5 --count 5` | `MoveSlot` ok；背包 idx0 清空，仓库 idx5 20→25 |
+| 3 仓库 → 仓库（拆分） | `storage-to-storage --from 5 --to 6 --count 3` | `MoveSlot` ok；仓库 idx5 25→22，idx6 空→`GemAmethyst1`×3 |
+
+每步 `Unload` 均为 `unload_ok=true`、`module_gone=true`，游戏窗口保持响应；三次写入前后快照均 `complete=true`、`issues=[]`。
+
+结论：
+
+- 三个方向与 `gku`/`gkv`/`gkm` 的对应正确（`StorageToInventory` → `gkv`、`InventoryToStorage` → `gku`、`StorageToStorage` → `gkm`）；
+- `count` 的语义为“搬移件数”：源堆叠按数量减少、目标为空格时新建该数量的堆叠（步骤 3）、目标为同定义堆叠时按数量合并（步骤 2）；实测与计划口径（`docs/m11b-spec.md` 第 3.3 节“搬运数量”）一致；
+- 背包 ↔ 仓库（返回 `Boolean`）的 `true` 映射为 `Ok`；仓库内搬运（`Void`）以写入前后只读快照差分为准（步骤 3 读回一致）；
+- 组件生产实现的 `inventory_digest()` 为 `None`，请求使用 `expected_signature = 0`（D-024），响应的前后摘要均为 0，依赖宿主只读快照核对（步骤 1–3 均按预期变化，无多余改动）；
+- 持久化：本轮只核对内存状态（只读快照）；验收后 `data/save.json` 的修改时间未更新（存档待城镇自动保存或正常退出落盘），落盘观察与回执留给 M11b-3；
+- 验收后夹具状态：仓库 idx0 25、idx5 22、idx6 3，其余同前；需要复原时用 `target/m11b2-acceptance/backup-before-data` 内的存档。
 
 ## 5. `deskrawl-app` 与前端（M11b-3，待做）
 
