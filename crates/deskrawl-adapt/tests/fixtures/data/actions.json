@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "executor": [
+    {
+      "key": "salvage_all_by_rarity",
+      "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Smelter" },
+      "method": { "token": 100663553, "static": true, "params": ["Fixture.Grade"], "returns": "System.Int32" },
+      "rva": 20480,
+      "code_sha256_16": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "receiver": null,
+      "args": [0, 1, 2, 3]
+    },
+    {
+      "key": "merchant_sell_all",
+      "class": { "image": "Fixture.Game.dll", "namespace": "", "name": "Stall" },
+      "method": { "token": 100663554, "static": false, "params": [], "returns": "System.Void" },
+      "rva": 24576,
+      "code_sha256_16": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "receiver": {
+        "class": { "image": "Fixture.Game.dll", "namespace": "", "name": "Stall" },
+        "static_field": "Active"
+      },
+      "args": []
+    },
+    {
+      "key": "storage_deposit_all",
+      "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Locker" },
+      "method": { "token": 100663555, "static": false, "params": [], "returns": "Fixture.Counts" },
+      "rva": 28672,
+      "code_sha256_16": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "receiver": {
+        "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Locker" },
+        "static_field": "Main"
+      },
+      "args": []
+    }
+  ]
+}

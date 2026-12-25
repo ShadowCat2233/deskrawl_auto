@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use deskrawl_exec_proto::ActionsFile;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::container::{ACTIONS, ENUMS, LAYOUTS, STATICS};
 use crate::json::parse_strict;
@@ -100,8 +100,9 @@ pub struct AdaptationData {
     pub statics: StaticsData,
     /// `enums.json`。
     pub enums: EnumsData,
-    /// `actions.json`（结构由 M7 规范定义，这里只保证是严格 JSON）；缺失时只能使用只读功能。
-    pub actions: Option<Value>,
+    /// `actions.json`（结构与校验见 `docs/executor-spec.md` 第 3.5 节）；缺失时执行器不可用，
+    /// 只读与锁定功能不受影响。
+    pub actions: Option<ActionsFile>,
 }
 
 fn is_valid_key(key: &str) -> bool {
@@ -156,8 +157,9 @@ impl AdaptationData {
             layouts: decode(LAYOUTS, get(LAYOUTS)?)?,
             statics: decode(STATICS, get(STATICS)?)?,
             enums: decode(ENUMS, get(ENUMS)?)?,
+            // 先按第 2 节严格解析（重复键、NaN 等），再按执行器规范解码；字段校验在 validate 中。
             actions: match data.get(ACTIONS) {
-                Some(bytes) => Some(parse_strict(bytes).map_err(|e| format!("{ACTIONS}：{e}"))?),
+                Some(bytes) => Some(decode(ACTIONS, bytes)?),
                 None => None,
             },
         };
@@ -223,6 +225,12 @@ impl AdaptationData {
             if item.name.is_empty() || item.values.iter().any(|(name, _)| name.is_empty()) {
                 return Err(format!("enums 中 {} 的类型名或成员名为空", item.key));
             }
+        }
+        // 存在的 actions.json 必须完整通过执行器条目校验，错误中带条目与字段名。
+        if let Some(actions) = &self.actions {
+            actions
+                .validate()
+                .map_err(|e| format!("{ACTIONS} 不合格：{e}"))?;
         }
         Ok(())
     }

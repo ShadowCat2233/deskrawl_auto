@@ -156,6 +156,18 @@ fn generate(game: &Path, out: &Path, id: Option<String>, revision: u64) -> Resul
         generated.data.statics.entries.len(),
         generated.data.enums.enums.len()
     );
+    // 识别失败不是生成失败：只读与锁定所需的 data 已写出，因此说明原因后仍以 0 退出。
+    match (&generated.data.actions, &generated.actions_skipped) {
+        (Some(actions), _) => println!(
+            "  actions.json：已生成并通过校验（{} 个执行器入口）",
+            actions.executor.len()
+        ),
+        (None, Some(reason)) => {
+            println!("  actions.json：未生成，执行器入口识别失败：{reason}");
+            println!("    只读与锁定功能不受影响；游戏更新后可重新生成。");
+        }
+        (None, None) => println!("  actions.json：未生成"),
+    }
     Ok(())
 }
 

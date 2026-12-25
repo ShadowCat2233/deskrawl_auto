@@ -74,6 +74,8 @@ pub struct GeneratedPackage {
     pub manifest: Manifest,
     /// data。
     pub data: AdaptationData,
+    /// 尝试识别执行器入口但没有生成 `actions.json` 时的原因；生成了或没有尝试识别时为 `None`。
+    pub actions_skipped: Option<String>,
 }
 
 /// 默认包 ID：`deskrawl-<build 或 local>-<metadata SHA-256 前 12 位>`。
@@ -88,16 +90,32 @@ pub fn default_id(build: &str, game_files: &BTreeMap<String, String>) -> String 
 
 /// 从游戏目录生成未签名的包：调用 `deskrawl-game` 的布局生成，`game.build` 从 Steam 应用
 /// 清单读取，读不到为空字符串。
+///
+/// 同时识别执行器的三个入口并输出 `data/actions.json`（`docs/executor-spec.md` 第 5 节）。
+/// 识别失败只是不输出该文件，原因记在 [`GeneratedPackage::actions_skipped`]，布局照常生成：
+/// 只读与锁定功能不依赖它。
 pub fn generate(
     game_dir: &Path,
     options: &GenerateOptions,
 ) -> Result<GeneratedPackage, AdaptError> {
-    let layouts = deskrawl_game::generate_layouts(game_dir)?;
-    let data = AdaptationData::from_game(&layouts).map_err(|reason| AdaptError::Pack {
+    let (layouts, entries) = deskrawl_game::generate_layouts_and_entries(game_dir)?;
+    let mut data = AdaptationData::from_game(&layouts).map_err(|reason| AdaptError::Pack {
         reason: format!("生成的布局不符合第 8 节：{reason}"),
     })?;
+    let actions = entries
+        .map_err(|e| e.to_string())
+        .and_then(|found| found.to_actions_file().map_err(|e| e.to_string()));
+    let skipped = match actions {
+        Ok(file) => {
+            data.actions = Some(file);
+            None
+        }
+        Err(reason) => Some(reason),
+    };
     let build = deskrawl_game::steam_build_id(game_dir).unwrap_or_default();
-    build_package(data, layouts.game_files, build, options)
+    let mut package = build_package(data, layouts.game_files, build, options)?;
+    package.actions_skipped = skipped;
+    Ok(package)
 }
 
 /// 本机生成并只保留在内存中（`origin` 为本机，不需要签名）。
@@ -168,6 +186,7 @@ pub fn build_package(
         },
         manifest,
         data,
+        actions_skipped: None,
     })
 }
 
@@ -221,6 +240,62 @@ mod tests {
         let generated = build_package(sample(), game_files(), String::new(), &options).unwrap();
         assert_eq!(generated.manifest.revision, 7);
         assert_eq!(generated.manifest.created_at, "2026-12-24T00:00:00Z");
+    }
+
+    fn with_actions() -> AdaptationData {
+        let mut files = sample().to_files().unwrap();
+        files.insert(
+            crate::container::ACTIONS.to_owned(),
+            crate::data::tests::fixture_actions(),
+        );
+        AdaptationData::parse(&files).unwrap()
+    }
+
+    #[test]
+    fn actions_are_listed_in_the_manifest_and_survive_checks() {
+        let data = with_actions();
+        let generated = build_package(
+            data.clone(),
+            game_files(),
+            String::new(),
+            &GenerateOptions::default(),
+        )
+        .unwrap();
+        let name = crate::container::ACTIONS;
+        let bytes = &generated.files.data[name];
+        assert_eq!(generated.manifest.files[name].sha256, sha256_hex(bytes));
+        assert_eq!(generated.manifest.files[name].size, bytes.len() as u64);
+        let zip = generated.files.to_zip().unwrap();
+        let again = PackageFiles::from_zip(&zip).unwrap();
+        assert_eq!(check_package(again).unwrap().data, data);
+
+        let without = build_package(
+            sample(),
+            game_files(),
+            String::new(),
+            &GenerateOptions::default(),
+        )
+        .unwrap();
+        assert!(!without.files.data.contains_key(name));
+        assert!(!without.manifest.files.contains_key(name));
+    }
+
+    #[test]
+    fn invalid_actions_are_never_packed() {
+        let mut data = with_actions();
+        if let Some(actions) = data.actions.as_mut() {
+            actions.executor.swap(0, 1);
+            actions.executor[0].args = vec![7];
+        }
+        match build_package(
+            data,
+            game_files(),
+            String::new(),
+            &GenerateOptions::default(),
+        ) {
+            Err(AdaptError::InvalidArgument { reason }) => assert!(reason.contains("actions.json")),
+            other => panic!("应拒绝不合格的 actions：{other:?}"),
+        }
     }
 
     #[test]

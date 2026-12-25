@@ -11,6 +11,8 @@
 //! - M7：锁定与解锁（`docs/write-spec.md`）。写入时另开带 `PROCESS_VM_WRITE | PROCESS_VM_OPERATION`
 //!   的句柄，只写格子或装备实例的 `Locked` 字节与存档系统的待保存标志，用完立即关闭。
 //! - M8：托管模式用的只读游戏状态（[`GameConnection::game_state`]）。
+//! - M8c：按结构识别进程内执行器的三个批量入口，生成 `actions.json` 条目
+//!   （[`discover_executor_entries`]，`docs/executor-spec.md` 第 5 节）。
 
 pub mod assets;
 pub mod auxiliary;
@@ -20,6 +22,7 @@ mod code;
 pub mod connection;
 mod convert;
 mod error;
+pub mod executor_entries;
 mod game_state;
 pub mod identify;
 pub mod il2cpp;
@@ -42,10 +45,15 @@ pub mod write;
 pub use catalog::enum_catalog;
 pub use connection::GameConnection;
 pub use error::GameError;
+pub use executor_entries::{
+    DiscoveredEntry, EntriesError, ExecutorEntries, discover_executor_entries,
+};
 pub use game_state::{CarriageAutomation, GameStatus};
 pub use identify::{LogicalKey, LogicalTypes, identify};
 pub use install::{GameInstall, steam_app_id, steam_build_id};
-pub use layouts::{Layouts, build_layouts, generate_layouts, sha256_file};
+pub use layouts::{
+    Layouts, build_layouts, generate_layouts, generate_layouts_and_entries, sha256_file,
+};
 pub use metadata::Metadata;
 pub use model::{EnumConstant, FieldInfo, GameModel, MethodInfo, ParameterInfo, TypeInfo};
 pub use pe::PeImage;

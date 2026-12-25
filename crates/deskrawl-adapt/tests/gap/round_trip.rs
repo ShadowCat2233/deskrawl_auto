@@ -9,7 +9,11 @@ use deskrawl_adapt::{
     load, verify,
 };
 
-use crate::common::{Signer, TempDir, fixture_data, fixture_game_dir, unsigned};
+use deskrawl_adapt::generate::build_package;
+
+use crate::common::{
+    Signer, TempDir, fixed_options, fixture_data, fixture_game_dir, fixtures, game_files, unsigned,
+};
 
 fn real_game_dir() -> Option<PathBuf> {
     std::env::var_os("DESKRAWL_GAME_DIR")
@@ -86,6 +90,28 @@ fn fixture_round_trip() {
 }
 
 #[test]
+fn fixture_with_actions_round_trip() {
+    let bytes = std::fs::read(fixtures().join("data").join("actions.json")).unwrap();
+    let mut data = fixture_data();
+    data.actions = Some(deskrawl_exec_proto::ActionsFile::parse(&bytes).unwrap());
+    let generated = build_package(
+        data.clone(),
+        game_files(&fixture_game_dir()),
+        String::new(),
+        &fixed_options(),
+    )
+    .unwrap();
+    assert!(generated.files.data.contains_key("data/actions.json"));
+    assert!(
+        generated.manifest.files.contains_key("data/actions.json"),
+        "actions.json 按哈希清单规则登记"
+    );
+    assert_eq!(generated.actions_skipped, None);
+    assert_eq!(AdaptationDataOf(&generated.files).get(), data);
+    round_trip(generated.files, &fixture_game_dir(), "fixture-actions");
+}
+
+#[test]
 fn real_game_round_trip_when_available() {
     let Some(game) = real_game_dir() else {
         eprintln!("未设置 DESKRAWL_GAME_DIR，跳过真实游戏目录的全流程");
@@ -94,6 +120,11 @@ fn real_game_round_trip_when_available() {
     let options = GenerateOptions::default();
     let generated = generate(&game, &options).unwrap();
     assert!(!generated.data.layouts.types.is_empty());
+    // 识别失败不影响生成；是否生成 actions.json 只打印，不作为本测试的条件。
+    match &generated.actions_skipped {
+        Some(reason) => eprintln!("未生成 actions.json：{reason}"),
+        None => assert!(generated.data.actions.is_some()),
+    }
     let again = generate(&game, &options).unwrap();
     assert_eq!(
         again.data, generated.data,

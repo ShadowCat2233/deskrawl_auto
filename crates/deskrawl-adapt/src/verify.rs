@@ -259,8 +259,16 @@ fn run_steps(
     };
     let data = recorder.run(Step::DataFiles, || {
         let data = check_data(&files, &manifest.manifest)?;
+        // actions.json 可选：缺失只意味着执行器不可用，因此在说明里写明而不是报错。
+        let actions = match &data.actions {
+            Some(actions) => format!(
+                "actions.json 已校验（{} 个执行器入口）",
+                actions.executor.len()
+            ),
+            None => "无 actions.json".to_owned(),
+        };
         let detail = format!(
-            "{} 个类型，{} 个静态入口，{} 个枚举",
+            "{} 个类型，{} 个静态入口，{} 个枚举，{actions}",
             data.layouts.types.len(),
             data.statics.entries.len(),
             data.enums.enums.len()

@@ -1,0 +1,847 @@
+//! 进程内执行器三个批量入口的结构识别（`docs/executor-spec.md` 第 5 节）。
+//!
+//! 规则来自 `docs/executor-spike.md` 第 1 节，按结构识别、不依赖混淆名：
+//!
+//! - **分解**：分解面板编译器生成的嵌套类型中，“清零方法信息参数、给第一个参数赋常量、尾调用”
+//!   形状的 lambda，目标签名为 `static System.Int32 (ItemRarity)`，且全部 lambda 指向同一目标；
+//! - **出售**：商人面板 `Awake` 中以方法引用形式出现的、商人面板自身的无参 `void` 实例方法；
+//! - **存入**：仓库上无参、返回 `ValueTuple<int, int>`、并调用战斗自动化方法的实例方法
+//!   （同签名的另一个方法是“全部取出”，它不读取战斗自动化）。
+//!
+//! 每条规则的候选必须恰好一个，否则返回带规则名的错误，不生成 `actions.json`。
+//! 入口代码摘要取磁盘上 `GameAssembly.dll` 中方法入口处固定 [`CODE_DIGEST_LEN`] 字节，
+//! 用 [`code_digest_hex`] 计算，与进程内组件读取内存时的算法相同。
+//!
+//! 只读取磁盘上的两个游戏文件，不打开游戏进程。
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use deskrawl_exec_proto::{
+    ACTIONS_SCHEMA, ActionKey, ActionsError, ActionsFile, CODE_DIGEST_LEN, ClassRef, ExecutorEntry,
+    MethodSig, ReceiverRef, TYPE_INT32, TYPE_VOID, code_digest_hex,
+};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+
+use crate::code::method_addresses;
+use crate::error::GameError;
+use crate::model::GameModel;
+use crate::pe::{RuntimeFunction, function_containing};
+
+/// 建立方法目录的镜像：调用目标可能落在这些镜像的方法上（与 `write_probe` 的索引范围相同）。
+pub const IMAGES: [&str; 5] = [
+    "Assembly-CSharp.dll",
+    "Assembly-CSharp-firstpass.dll",
+    "mscorlib.dll",
+    "UnityEngine.CoreModule.dll",
+    "ACTk.Runtime.dll",
+];
+/// 只分析这个镜像的方法体：三个入口与它们的调用者都在游戏脚本程序集中。
+pub const SCANNED_IMAGE: &str = "Assembly-CSharp.dll";
+/// 分解面板按钮 lambda 所在的编译器生成嵌套类型。
+pub const SALVAGE_LAMBDAS: &str = "SalvagePanelUI+<>c";
+/// 商人面板。
+pub const SELL_PANEL: &str = "MerchantUI";
+/// 仓库。
+pub const STORAGE: &str = "Storage";
+/// 仓库面板。
+pub const STORAGE_PANEL: &str = "StorageUI";
+/// 战斗自动化：存入会跳过分配给它的消耗品，“全部取出”不会读取它。
+pub const COMBAT_AUTOMATION: &str = "CombatAutomationSystem";
+/// 存档系统（只用于诊断：入口是否读取“忙”标志）。
+pub const SAVE_SYSTEM: &str = "SaveSystem";
+/// 分解参数的品质枚举。
+pub const RARITY_TYPE: &str = "ItemRarity";
+/// 格子类型（只用于诊断：三个入口共同调用的格子检查）。
+pub const SLOT_TYPE: &str = "InventorySlot";
+/// 存入方法的返回类型。
+pub const DEPOSIT_RETURN: &str = "System.ValueTuple<System.Int32, System.Int32>";
+
+const TYPE_BOOLEAN: &str = "System.Boolean";
+const AWAKE: &str = "Awake";
+/// 单个方法最少反汇编的字节数（`.pdata` 记录可能只覆盖函数的第一个展开块）。
+const CODE_WINDOW: u64 = 0x800;
+const MAX_INSTRUCTIONS: usize = 4000;
+/// 叶 lambda 读取的字节数与最多解码的指令数：它们只设置参数后尾调用。
+const FORWARDER_WINDOW: u64 = 0x40;
+const FORWARDER_INSTRUCTIONS: usize = 6;
+const USAGE_TYPE_INFO: u64 = 1;
+const USAGE_IL2CPP_TYPE: u64 = 2;
+const USAGE_METHOD_DEF: u64 = 3;
+
+/// 识别失败的原因。消息中不含地址、token 或摘要。
+#[derive(Debug, thiserror::Error)]
+pub enum EntriesError {
+    /// 规则没有任何候选。
+    #[error("{}：没有符合规则的候选（应恰好 1 个）", rule_label(*.rule))]
+    NotFound {
+        /// 规则。
+        rule: ActionKey,
+    },
+    /// 规则的候选不止一个。
+    #[error("{}：有 {count} 个符合规则的候选（应恰好 1 个）", rule_label(*.rule))]
+    NotUnique {
+        /// 规则。
+        rule: ActionKey,
+        /// 候选数。
+        count: usize,
+    },
+    /// 声明类型是嵌套类型：进程内按“镜像、命名空间、类型名”解析不到它。
+    #[error("{}：声明类型是嵌套类型，进程内无法按命名空间与类型名解析", rule_label(*.rule))]
+    NestedClass {
+        /// 规则。
+        rule: ActionKey,
+    },
+    /// 声明类型不属于任何镜像。
+    #[error("{}：声明类型不属于任何程序集镜像", rule_label(*.rule))]
+    NoImage {
+        /// 规则。
+        rule: ActionKey,
+    },
+    /// 接收对象（声明类型上类型为自身的静态字段）不是恰好一个。
+    #[error(
+        "{}：声明类型中类型为自身的静态字段有 {count} 个（应恰好 1 个）",
+        rule_label(*.rule)
+    )]
+    Receiver {
+        /// 规则。
+        rule: ActionKey,
+        /// 候选字段数。
+        count: usize,
+    },
+    /// 入口代码读不满摘要窗口。
+    #[error("{}：无法读取入口处 {CODE_DIGEST_LEN} 字节代码：{source}", rule_label(*.rule))]
+    Code {
+        /// 规则。
+        rule: ActionKey,
+        /// 底层错误。
+        #[source]
+        source: GameError,
+    },
+    /// 摘要窗口内有基址重定位，进程内外读到的字节不同。
+    #[error(
+        "{}：入口处 {CODE_DIGEST_LEN} 字节代码含基址重定位，进程内外的摘要不可比较",
+        rule_label(*.rule)
+    )]
+    Relocated {
+        /// 规则。
+        rule: ActionKey,
+    },
+    /// 识别结果不符合 `actions.json` 规则（例如分解按钮的品质值不是 4 个互不相同的 0–3）。
+    #[error("识别结果不符合 actions.json 规则：{0}")]
+    Actions(#[from] ActionsError),
+    /// 解析游戏文件失败。
+    #[error("解析游戏文件失败：{0}")]
+    Game(#[from] GameError),
+}
+
+impl EntriesError {
+    /// 出错的规则；与单条规则无关的错误返回 `None`。
+    pub fn rule(&self) -> Option<ActionKey> {
+        match self {
+            Self::NotFound { rule }
+            | Self::NotUnique { rule, .. }
+            | Self::NestedClass { rule }
+            | Self::NoImage { rule }
+            | Self::Receiver { rule, .. }
+            | Self::Code { rule, .. }
+            | Self::Relocated { rule } => Some(*rule),
+            Self::Actions(_) | Self::Game(_) => None,
+        }
+    }
+}
+
+/// 规则的中文名与 `actions.json` 中的 key。
+pub fn rule_label(rule: ActionKey) -> String {
+    let role = match rule {
+        ActionKey::SalvageAllByRarity => "按品质全部分解",
+        ActionKey::MerchantSellAll => "全部出售",
+        ActionKey::StorageDepositAll => "全部存入",
+    };
+    format!("{role}（{}）", rule.as_str())
+}
+
+/// 识别出的一个入口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredEntry {
+    /// `actions.json` 条目。
+    pub entry: ExecutorEntry,
+    /// 方法签名文本，例如 `System.Void T::M()`（只用于显示）。
+    pub label: String,
+    /// 方法代码是否引用存档系统类型（诊断：是否自己检查“忙”标志）。
+    pub reads_save_system: bool,
+}
+
+/// 三个入口与诊断信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorEntries {
+    /// 按品质全部分解。
+    pub salvage: DiscoveredEntry,
+    /// 商人全部出售。
+    pub sell: DiscoveredEntry,
+    /// 仓库全部存入。
+    pub deposit: DiscoveredEntry,
+    /// 仓库面板中调用存入方法的方法签名（诊断）。
+    pub deposit_callers: Vec<String>,
+    /// 三个入口共同调用的静态格子检查的签名（诊断）。
+    pub common_slot_checks: Vec<String>,
+}
+
+impl ExecutorEntries {
+    /// 转换为 `actions.json`，并按 `executor-spec.md` 第 3.5 节完整校验。
+    pub fn to_actions_file(&self) -> Result<ActionsFile, ActionsError> {
+        let file = ActionsFile {
+            schema: ACTIONS_SCHEMA,
+            executor: vec![
+                self.salvage.entry.clone(),
+                self.sell.entry.clone(),
+                self.deposit.entry.clone(),
+            ],
+        };
+        file.validate()?;
+        Ok(file)
+    }
+}
+
+impl TryFrom<&ExecutorEntries> for ActionsFile {
+    type Error = ActionsError;
+
+    fn try_from(entries: &ExecutorEntries) -> Result<Self, Self::Error> {
+        entries.to_actions_file()
+    }
+}
+
+/// 从已加载的游戏文件识别三个入口。任一规则的候选不是恰好一个就返回错误。
+pub fn discover_executor_entries(model: &GameModel) -> Result<ExecutorEntries, EntriesError> {
+    let catalog = Catalog::build(model)?;
+    let view = ModelView::new(model, &catalog)?;
+    discover(&catalog, &view)
+}
+
+// ---- 规则层：只依赖方法目录与 [`GameView`]，测试用虚构数据驱动 ----
+
+/// 一个有代码的托管方法。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MethodRecord {
+    /// 所在镜像。
+    pub(crate) image: String,
+    /// 声明类型的定义索引。
+    pub(crate) type_index: u32,
+    /// 声明类型全名。
+    pub(crate) type_name: String,
+    /// 方法名。
+    pub(crate) name: String,
+    /// metadata token。
+    pub(crate) token: u32,
+    /// 是否静态。
+    pub(crate) is_static: bool,
+    /// 参数类型全名。
+    pub(crate) params: Vec<String>,
+    /// 返回类型全名。
+    pub(crate) returns: String,
+}
+
+impl MethodRecord {
+    /// `[static ]返回类型 声明类型::方法名(参数, …)`，与 `write_probe` 的打印格式一致。
+    pub(crate) fn label(&self) -> String {
+        format!(
+            "{}{} {}::{}({})",
+            if self.is_static { "static " } else { "" },
+            self.returns,
+            self.type_name,
+            self.name,
+            self.params.join(", ")
+        )
+    }
+
+    fn is_salvage_target(&self) -> bool {
+        self.is_static && self.returns == TYPE_INT32 && self.params == [RARITY_TYPE]
+    }
+
+    fn is_deposit_candidate(&self) -> bool {
+        !self.is_static && self.returns == DEPOSIT_RETURN && self.params.is_empty()
+    }
+
+    fn is_slot_check(&self) -> bool {
+        self.is_static && self.returns == TYPE_BOOLEAN && self.params == [SLOT_TYPE]
+    }
+}
+
+/// 代码地址 → 该地址上的方法（相同代码可能被多个方法共用），按镜像、类型、方法顺序。
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Catalog {
+    pub(crate) methods: BTreeMap<u64, Vec<MethodRecord>>,
+}
+
+impl Catalog {
+    pub(crate) fn insert(&mut self, va: u64, record: MethodRecord) {
+        self.methods.entry(va).or_default().push(record);
+    }
+
+    /// 声明类型为 `type_name` 的方法：每个地址取该类型的第一个方法。
+    fn of_type(&self, type_name: &str) -> BTreeMap<u64, &MethodRecord> {
+        self.methods
+            .iter()
+            .filter_map(|(va, list)| {
+                list.iter()
+                    .find(|m| m.type_name == type_name)
+                    .map(|m| (*va, m))
+            })
+            .collect()
+    }
+
+    fn has(&self, va: u64, pred: impl Fn(&MethodRecord) -> bool) -> bool {
+        self.methods
+            .get(&va)
+            .is_some_and(|list| list.iter().any(pred))
+    }
+
+    fn calls_into(&self, features: &CodeFeatures, type_name: &str) -> bool {
+        features
+            .calls
+            .iter()
+            .any(|c| self.has(*c, |m| m.type_name == type_name))
+    }
+
+    fn label_of(&self, va: u64) -> Option<String> {
+        self.methods
+            .get(&va)
+            .and_then(|list| list.first())
+            .map(MethodRecord::label)
+    }
+}
+
+/// 方法代码中观察到的结构特征。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CodeFeatures {
+    /// 直接调用或跳转的目标地址。
+    pub(crate) calls: BTreeSet<u64>,
+    /// 经类型信息引用槽引用的类型全名。
+    pub(crate) types: BTreeSet<String>,
+    /// 经方法引用槽引用的方法签名文本（[`MethodRecord::label`] 格式）。
+    pub(crate) method_refs: BTreeSet<String>,
+}
+
+/// 引用槽指向的元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SlotRef {
+    Type(String),
+    Method(String),
+}
+
+/// 声明类型的事实。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClassFacts {
+    /// 所在镜像；不属于任何镜像时为 `None`。
+    pub(crate) image: Option<String>,
+    /// 命名空间。
+    pub(crate) namespace: String,
+    /// 类型名。
+    pub(crate) name: String,
+    /// 是否嵌套类型。
+    pub(crate) nested: bool,
+    /// 类型为自身、有静态区偏移的静态字段名（单例候选）。
+    pub(crate) singletons: Vec<String>,
+}
+
+/// 入口代码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EntryCode {
+    /// 相对映像基址的 RVA。
+    pub(crate) rva: u32,
+    /// 入口处的字节（应为 [`CODE_DIGEST_LEN`] 字节）。
+    pub(crate) window: Vec<u8>,
+    /// 窗口内是否有基址重定位。
+    pub(crate) relocated: bool,
+}
+
+/// 规则需要的游戏文件视图。生产实现读取 [`GameModel`]，测试用虚构数据。
+pub(crate) trait GameView {
+    /// 方法代码的结构特征；不在分析范围或无法分析时为 `None`。
+    fn features(&self, va: u64) -> Option<CodeFeatures>;
+    /// 叶 lambda 入口处的代码字节。
+    fn forwarder_code(&self, va: u64) -> Result<Vec<u8>, GameError>;
+    /// 声明类型的事实。
+    fn class_facts(&self, type_index: u32) -> Result<ClassFacts, GameError>;
+    /// 入口代码。
+    fn entry_code(&self, va: u64) -> Result<EntryCode, GameError>;
+}
+
+fn unique<T>(rule: ActionKey, mut candidates: Vec<T>) -> Result<T, EntriesError> {
+    match candidates.len() {
+        0 => Err(EntriesError::NotFound { rule }),
+        1 => candidates.pop().ok_or(EntriesError::NotFound { rule }),
+        count => Err(EntriesError::NotUnique { rule, count }),
+    }
+}
+
+/// 执行三条规则并生成条目；结果必须通过 `actions.json` 校验。
+pub(crate) fn discover(
+    catalog: &Catalog,
+    view: &dyn GameView,
+) -> Result<ExecutorEntries, EntriesError> {
+    let (salvage_va, salvage_method, rarities) = find_salvage(catalog, view)?;
+    let (sell_va, sell_method) = find_sell(catalog, view)?;
+    let (deposit_va, deposit_method) = find_deposit(catalog, view)?;
+
+    let deposit_callers: Vec<String> = catalog
+        .of_type(STORAGE_PANEL)
+        .into_iter()
+        .filter(|(va, _)| {
+            view.features(*va)
+                .is_some_and(|f| f.calls.contains(&deposit_va))
+        })
+        .map(|(_, m)| m.label())
+        .collect();
+
+    let slot_checks = |va: u64| -> BTreeSet<u64> {
+        view.features(va)
+            .map(|f| {
+                f.calls
+                    .into_iter()
+                    .filter(|c| catalog.has(*c, MethodRecord::is_slot_check))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let common_slot_checks: Vec<String> = slot_checks(salvage_va)
+        .intersection(&slot_checks(sell_va))
+        .copied()
+        .collect::<BTreeSet<u64>>()
+        .intersection(&slot_checks(deposit_va))
+        .filter_map(|va| catalog.label_of(*va))
+        .collect();
+
+    let entries = ExecutorEntries {
+        salvage: build_entry(
+            view,
+            ActionKey::SalvageAllByRarity,
+            salvage_va,
+            &salvage_method,
+            rarities.into_iter().collect(),
+        )?,
+        sell: build_entry(
+            view,
+            ActionKey::MerchantSellAll,
+            sell_va,
+            &sell_method,
+            Vec::new(),
+        )?,
+        deposit: build_entry(
+            view,
+            ActionKey::StorageDepositAll,
+            deposit_va,
+            &deposit_method,
+            Vec::new(),
+        )?,
+        deposit_callers,
+        common_slot_checks,
+    };
+    // 不合格的识别结果不能写成 actions.json，这里就拒绝，调用方拿到的总是可用结果。
+    entries.to_actions_file()?;
+    Ok(entries)
+}
+
+/// 分解：按“转调形状 + 目标签名”识别，所有 lambda 必须指向同一个目标。
+fn find_salvage(
+    catalog: &Catalog,
+    view: &dyn GameView,
+) -> Result<(u64, MethodRecord, BTreeSet<u32>), EntriesError> {
+    let rule = ActionKey::SalvageAllByRarity;
+    let mut targets: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
+    for va in catalog.of_type(SALVAGE_LAMBDAS).keys() {
+        let code = view.forwarder_code(*va)?;
+        let Some((arg, target)) = forwarding_call(&code, *va) else {
+            continue;
+        };
+        if catalog.has(target, MethodRecord::is_salvage_target) {
+            targets.entry(target).or_default().insert(arg);
+        }
+    }
+    let (va, rarities) = unique(rule, targets.into_iter().collect())?;
+    // 同一段代码可能被多个方法共用；条目必须指向唯一一个符合签名的方法。
+    let methods: Vec<MethodRecord> = catalog
+        .methods
+        .get(&va)
+        .map(|list| {
+            list.iter()
+                .filter(|m| m.is_salvage_target())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((va, unique(rule, methods)?, rarities))
+}
+
+/// 出售：商人面板 `Awake` 中以方法引用出现的、面板自身的无参 `void` 实例方法。
+fn find_sell(catalog: &Catalog, view: &dyn GameView) -> Result<(u64, MethodRecord), EntriesError> {
+    // 方法引用以签名文本表示；实例方法的文本不以 `static ` 开头，所以前缀同时排除了静态方法。
+    let prefix = format!("{TYPE_VOID} {SELL_PANEL}::");
+    let panel = catalog.of_type(SELL_PANEL);
+    let refs: BTreeSet<String> = panel
+        .iter()
+        .filter(|(_, m)| m.name == AWAKE)
+        .filter_map(|(va, _)| view.features(*va))
+        .flat_map(|f| f.method_refs.into_iter())
+        .filter(|r| r.starts_with(&prefix) && r.ends_with("()"))
+        .collect();
+    let candidates: Vec<(u64, MethodRecord)> = panel
+        .iter()
+        .filter(|(_, m)| refs.contains(&m.label()))
+        .map(|(va, m)| (*va, (*m).clone()))
+        .collect();
+    unique(ActionKey::MerchantSellAll, candidates)
+}
+
+/// 存入：仓库上无参、返回两个整数、并调用战斗自动化方法的实例方法。
+fn find_deposit(
+    catalog: &Catalog,
+    view: &dyn GameView,
+) -> Result<(u64, MethodRecord), EntriesError> {
+    let candidates: Vec<(u64, MethodRecord)> = catalog
+        .of_type(STORAGE)
+        .into_iter()
+        .filter(|(va, m)| {
+            m.is_deposit_candidate()
+                && view
+                    .features(*va)
+                    .is_some_and(|f| catalog.calls_into(&f, COMBAT_AUTOMATION))
+        })
+        .map(|(va, m)| (va, m.clone()))
+        .collect();
+    unique(ActionKey::StorageDepositAll, candidates)
+}
+
+fn build_entry(
+    view: &dyn GameView,
+    rule: ActionKey,
+    va: u64,
+    method: &MethodRecord,
+    args: Vec<u32>,
+) -> Result<DiscoveredEntry, EntriesError> {
+    let facts = view.class_facts(method.type_index)?;
+    if facts.nested {
+        return Err(EntriesError::NestedClass { rule });
+    }
+    let class = ClassRef {
+        image: facts.image.ok_or(EntriesError::NoImage { rule })?,
+        namespace: facts.namespace,
+        name: facts.name,
+    };
+    // 静态方法（分解）没有接收对象；实例方法的接收对象是声明类型的单例字段，必须唯一。
+    let receiver = if method.is_static {
+        None
+    } else {
+        match facts.singletons.as_slice() {
+            [field] => Some(ReceiverRef {
+                class: class.clone(),
+                static_field: field.clone(),
+            }),
+            other => {
+                return Err(EntriesError::Receiver {
+                    rule,
+                    count: other.len(),
+                });
+            }
+        }
+    };
+    let code = view
+        .entry_code(va)
+        .map_err(|source| EntriesError::Code { rule, source })?;
+    if code.relocated {
+        return Err(EntriesError::Relocated { rule });
+    }
+    let digest = code_digest_hex(&code.window).ok_or_else(|| EntriesError::Code {
+        rule,
+        source: GameError::OutOfBounds {
+            context: "入口代码",
+            offset: u64::from(code.rva),
+            len: CODE_DIGEST_LEN as u64,
+            size: code.window.len() as u64,
+        },
+    })?;
+    Ok(DiscoveredEntry {
+        entry: ExecutorEntry {
+            key: rule.as_str().to_owned(),
+            class,
+            method: MethodSig {
+                token: method.token,
+                is_static: method.is_static,
+                params: method.params.clone(),
+                returns: method.returns.clone(),
+            },
+            rva: code.rva,
+            code_sha256_16: digest,
+            receiver,
+            args,
+        },
+        label: method.label(),
+        reads_save_system: view
+            .features(va)
+            .is_some_and(|f| f.types.contains(SAVE_SYSTEM)),
+    })
+}
+
+/// 叶 lambda 的转调形状：只允许清零 `edx`（方法信息参数）与给 `ecx` 赋常量，随后 `jmp`/`call`
+/// 到目标。返回 `ecx` 的常量与目标地址；不是这种形状时返回 `None`。
+pub(crate) fn forwarding_call(code: &[u8], va: u64) -> Option<(u32, u64)> {
+    let mut decoder = Decoder::with_ip(64, code, va, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    let mut ecx = None;
+    for _ in 0..FORWARDER_INSTRUCTIONS {
+        if !decoder.can_decode() {
+            break;
+        }
+        decoder.decode_out(&mut instruction);
+        let reg_reg = instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register;
+        match instruction.mnemonic() {
+            Mnemonic::Xor
+                if reg_reg && instruction.op0_register() == instruction.op1_register() =>
+            {
+                match instruction.op0_register() {
+                    Register::ECX => ecx = Some(0),
+                    Register::EDX => {}
+                    _ => return None,
+                }
+            }
+            Mnemonic::Mov
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::ECX
+                    && instruction.op1_kind() == OpKind::Immediate32 =>
+            {
+                ecx = Some(instruction.immediate32());
+            }
+            Mnemonic::Jmp | Mnemonic::Call if instruction.op0_kind() == OpKind::NearBranch64 => {
+                return ecx.map(|v| (v, instruction.near_branch_target()));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 反汇编一段方法代码并提取特征；连续两个 `int3` 视为函数结束。`resolve` 把 RIP 相对引用的
+/// 地址解释为元数据引用槽。
+pub(crate) fn extract_features(
+    code: &[u8],
+    start_va: u64,
+    resolve: &dyn Fn(u64) -> Option<SlotRef>,
+) -> CodeFeatures {
+    let mut decoder = Decoder::with_ip(64, code, start_va, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    let mut out = CodeFeatures::default();
+    let mut int3_run = 0;
+    for _ in 0..MAX_INSTRUCTIONS {
+        if !decoder.can_decode() {
+            break;
+        }
+        decoder.decode_out(&mut instruction);
+        if instruction.mnemonic() == Mnemonic::Int3 {
+            int3_run += 1;
+            if int3_run >= 2 {
+                break;
+            }
+            continue;
+        }
+        int3_run = 0;
+        if instruction.is_ip_rel_memory_operand()
+            && let Some(slot) = resolve(instruction.ip_rel_memory_address())
+        {
+            match slot {
+                SlotRef::Type(name) => out.types.insert(name),
+                SlotRef::Method(label) => out.method_refs.insert(label),
+            };
+        }
+        if matches!(instruction.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
+            && instruction.op0_kind() == OpKind::NearBranch64
+        {
+            out.calls.insert(instruction.near_branch_target());
+        }
+    }
+    out
+}
+
+/// IL2CPP 未初始化的元数据引用槽保存编码值：最低位为 1、高 32 位为 0、第 29–31 位为用途，
+/// 其余位右移一位为索引。返回 `(用途, 索引)`。
+pub(crate) fn decode_usage(value: u64) -> Option<(u64, u32)> {
+    if value & 1 == 0 || value >> 32 != 0 {
+        return None;
+    }
+    let index = u32::try_from((value & 0x1FFF_FFFF) >> 1).ok()?;
+    Some((value >> 29, index))
+}
+
+// ---- 生产实现：读取 GameModel ----
+
+fn method_record(model: &GameModel, global: u32, image: &str) -> Result<MethodRecord, GameError> {
+    let md = model.metadata();
+    let method = md.method(global)?;
+    let type_index = method
+        .declaring_type
+        .ok_or_else(|| GameError::InvalidMetadata {
+            reason: format!("方法 {global} 没有声明类型"),
+        })?;
+    let params = md
+        .method_parameters(method)
+        .iter()
+        .map(|p| model.type_name_by_index(p.type_index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let returns = match method.return_type {
+        Some(t) => model.type_name_by_index(t)?,
+        None => TYPE_VOID.to_owned(),
+    };
+    Ok(MethodRecord {
+        image: image.to_owned(),
+        type_index,
+        type_name: md.type_full_name(type_index)?,
+        name: md.string(method.name_index)?.to_owned(),
+        token: method.token,
+        is_static: method.is_static(),
+        params,
+        returns,
+    })
+}
+
+impl Catalog {
+    /// 为 [`IMAGES`] 中存在的镜像建立方法目录（只收录有代码的方法）。
+    pub(crate) fn build(model: &GameModel) -> Result<Self, GameError> {
+        let md = model.metadata();
+        let mut catalog = Self::default();
+        for image_name in IMAGES {
+            let Some(image) = md
+                .images()
+                .iter()
+                .find(|i| md.string(i.name_index).ok() == Some(image_name))
+            else {
+                continue;
+            };
+            let Some(start) = image.type_start else {
+                continue;
+            };
+            let addresses = method_addresses(model, image_name)?;
+            for t in start..start + image.type_count {
+                for global in md.method_range(t)? {
+                    if let Some(va) = addresses.get(&global) {
+                        catalog.insert(*va, method_record(model, global, image_name)?);
+                    }
+                }
+            }
+        }
+        Ok(catalog)
+    }
+}
+
+struct ModelView<'a> {
+    model: &'a GameModel,
+    functions: Vec<RuntimeFunction>,
+    /// 有 [`SCANNED_IMAGE`] 方法的代码地址：只分析这些方法体。
+    scanned: BTreeSet<u64>,
+    cache: RefCell<HashMap<u64, Option<CodeFeatures>>>,
+}
+
+impl<'a> ModelView<'a> {
+    fn new(model: &'a GameModel, catalog: &Catalog) -> Result<Self, GameError> {
+        let scanned = catalog
+            .methods
+            .iter()
+            .filter(|(_, list)| list.iter().any(|m| m.image == SCANNED_IMAGE))
+            .map(|(va, _)| *va)
+            .collect();
+        Ok(Self {
+            model,
+            functions: model.pe().runtime_functions()?,
+            scanned,
+            cache: RefCell::new(HashMap::new()),
+        })
+    }
+
+    fn resolve_slot(&self, address: u64) -> Option<SlotRef> {
+        let value = self.model.pe().u64_at_va(address, "引用槽").ok()?;
+        let (usage, index) = decode_usage(value)?;
+        match usage {
+            USAGE_TYPE_INFO | USAGE_IL2CPP_TYPE => {
+                self.model.type_name_by_index(index).ok().map(SlotRef::Type)
+            }
+            USAGE_METHOD_DEF => method_record(self.model, index, "")
+                .ok()
+                .map(|m| SlotRef::Method(m.label())),
+            _ => None,
+        }
+    }
+
+    fn analyze(&self, va: u64) -> Option<CodeFeatures> {
+        let pe = self.model.pe();
+        let rva = pe.va_to_rva(va).ok()?;
+        let range = function_containing(&self.functions, rva)?;
+        let len = u64::from(range.end - range.begin).max(CODE_WINDOW);
+        let code = pe.read_rva(range.begin, len, "代码").ok()?;
+        let start_va = pe.image_base() + u64::from(range.begin);
+        Some(extract_features(code, start_va, &|address| {
+            self.resolve_slot(address)
+        }))
+    }
+}
+
+impl GameView for ModelView<'_> {
+    fn features(&self, va: u64) -> Option<CodeFeatures> {
+        if !self.scanned.contains(&va) {
+            return None;
+        }
+        if let Some(cached) = self.cache.borrow().get(&va) {
+            return cached.clone();
+        }
+        let features = self.analyze(va);
+        self.cache.borrow_mut().insert(va, features.clone());
+        features
+    }
+
+    fn forwarder_code(&self, va: u64) -> Result<Vec<u8>, GameError> {
+        let pe = self.model.pe();
+        Ok(pe
+            .read_rva(pe.va_to_rva(va)?, FORWARDER_WINDOW, "代码")?
+            .to_vec())
+    }
+
+    fn class_facts(&self, type_index: u32) -> Result<ClassFacts, GameError> {
+        let md = self.model.metadata();
+        let full_name = md.type_full_name(type_index)?;
+        let singletons = self
+            .model
+            .fields(type_index)?
+            .into_iter()
+            .filter(|f| {
+                f.is_static
+                    && !f.is_const
+                    && f.type_name == full_name
+                    // 线程静态字段的偏移为负，不是进程内可读的单例。
+                    && f.offset.is_some_and(|o| o >= 0)
+            })
+            .map(|f| f.name)
+            .collect();
+        Ok(ClassFacts {
+            image: md.image_name_of(type_index)?.map(str::to_owned),
+            namespace: md.type_namespace(type_index)?.to_owned(),
+            name: md.type_name(type_index)?.to_owned(),
+            nested: md.declaring_type_of(type_index).is_some(),
+            singletons,
+        })
+    }
+
+    fn entry_code(&self, va: u64) -> Result<EntryCode, GameError> {
+        let pe = self.model.pe();
+        let rva = pe.va_to_rva(va)?;
+        let window = pe
+            .read_rva(rva, CODE_DIGEST_LEN as u64, "入口代码")?
+            .to_vec();
+        let relocated = pe.relocation_overlaps(rva, CODE_DIGEST_LEN as u32)?;
+        Ok(EntryCode {
+            rva,
+            window,
+            relocated,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,8 +6,8 @@ use deskrawl_adapt::{
 };
 
 use crate::common::{
-    KEY_ID, RawEntry, Signer, TempDir, failing_step, fixture_game_dir, raw_entries, raw_zip,
-    step_of, unsigned,
+    KEY_ID, RawEntry, Signer, TempDir, failing_step, fixture_game_dir, fixtures, raw_entries,
+    raw_zip, step_of, unsigned,
 };
 
 fn signed(signer: &Signer) -> PackageFiles {
@@ -175,33 +175,76 @@ fn missing_entries_are_rejected() {
         Step::Container
     );
 
-    let with_actions = signer.rebuild(
-        unsigned(),
-        |data| {
-            data.insert("data/actions.json".to_owned(), b"{}\n".to_vec());
-        },
-        |manifest| {
-            manifest.files.insert(
-                "data/actions.json".to_owned(),
-                deskrawl_adapt::manifest::FileDigest {
-                    sha256: deskrawl_adapt::verify::sha256_hex(b"{}\n"),
-                    size: 3,
-                },
-            );
-        },
-    );
+    let with_actions = with_actions_bytes(&signer, &fixture_actions());
     let game = fixture_game_dir();
-    load(
+    let loaded = load(
         &PackageInput::Zip(with_actions.to_zip().unwrap()),
         &signer.options(&game),
     )
     .unwrap();
+    assert_eq!(loaded.data.actions.unwrap().executor.len(), 3);
     let mut missing = with_actions;
     missing.data.remove("data/actions.json");
     assert_eq!(
         failing_step(&signer, missing.to_zip().unwrap()),
         Step::Manifest
     );
+}
+
+fn fixture_actions() -> Vec<u8> {
+    std::fs::read(fixtures().join("data").join("actions.json")).unwrap()
+}
+
+/// 加入 `data/actions.json` 并在 manifest 中登记其摘要，使篡改只命中第 4 步的内容校验。
+fn with_actions_bytes(signer: &Signer, bytes: &[u8]) -> PackageFiles {
+    signer.rebuild(
+        unsigned(),
+        |data| {
+            data.insert("data/actions.json".to_owned(), bytes.to_vec());
+        },
+        |manifest| {
+            manifest.files.insert(
+                "data/actions.json".to_owned(),
+                deskrawl_adapt::manifest::FileDigest {
+                    sha256: deskrawl_adapt::verify::sha256_hex(bytes),
+                    size: bytes.len() as u64,
+                },
+            );
+        },
+    )
+}
+
+#[test]
+fn invalid_actions_fail_the_data_step_with_field_names() {
+    let signer = Signer::new();
+    let text = String::from_utf8(fixture_actions()).unwrap();
+    for (bad, field) in [
+        ("{}\n".to_owned(), "schema"),
+        (
+            text.replacen("\"args\": [0, 1, 2, 3]", "\"args\": [0, 1, 2, 9]", 1),
+            "args",
+        ),
+        (
+            text.replacen("\"static\": true", "\"static\": false", 1),
+            "method.static",
+        ),
+        (
+            text.replacen("\"rva\": 20480", "\"rva\": 20480, \"extra\": 1", 1),
+            "extra",
+        ),
+        (
+            text.replacen("\"rva\": 24576", "\"rva\": 24576, \"rva\": 1", 1),
+            "重复",
+        ),
+    ] {
+        let zip = with_actions_bytes(&signer, bad.as_bytes())
+            .to_zip()
+            .unwrap();
+        let game = fixture_game_dir();
+        let error = load(&PackageInput::Zip(zip), &signer.options(&game)).unwrap_err();
+        assert_eq!(step_of(&error), Step::DataFiles, "{field}");
+        assert!(error.to_string().contains(field), "{field}: {error}");
+    }
 }
 
 #[test]

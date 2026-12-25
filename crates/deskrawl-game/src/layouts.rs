@@ -11,6 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{GameError, io_error};
+use crate::executor_entries::{EntriesError, ExecutorEntries, discover_executor_entries};
 use crate::identify::{LogicalKey, LogicalTypes, identify};
 use crate::install::{GAME_ASSEMBLY, GLOBAL_METADATA, GameInstall};
 use crate::model::GameModel;
@@ -133,6 +134,22 @@ fn hash_stream(path: &Path) -> Result<String, GameError> {
 /// 从游戏目录生成布局。文件哈希、解析与识别都在同一时间窗口内完成：开始前与结束后两个文件的
 /// 大小与修改时间必须一致，否则报错，避免哈希与解析的内容不是同一版本。
 pub fn generate_layouts(game_dir: &Path) -> Result<Layouts, GameError> {
+    generate_with(game_dir, |_| ()).map(|(layouts, ())| layouts)
+}
+
+/// 同 [`generate_layouts`]，并在同一时间窗口内用同一份解析结果识别执行器入口
+/// （`docs/executor-spec.md` 第 5 节）。入口识别失败不影响布局：它作为内层结果返回，
+/// 由调用方决定是否输出 `actions.json`。
+pub fn generate_layouts_and_entries(
+    game_dir: &Path,
+) -> Result<(Layouts, Result<ExecutorEntries, EntriesError>), GameError> {
+    generate_with(game_dir, discover_executor_entries)
+}
+
+fn generate_with<T>(
+    game_dir: &Path,
+    extra: impl FnOnce(&GameModel) -> T,
+) -> Result<(Layouts, T), GameError> {
     let install = GameInstall::from_dir(game_dir)?;
     let files: [(&str, &PathBuf); 2] = [
         (GAME_ASSEMBLY, &install.game_assembly),
@@ -149,6 +166,7 @@ pub fn generate_layouts(game_dir: &Path) -> Result<Layouts, GameError> {
     let model = GameModel::load(&install)?;
     let logical = identify(&model)?;
     let layouts = build_layouts(&model, &logical)?;
+    let extra = extra(&model);
     for ((_, path), before) in files.iter().zip(stamps) {
         if stamp(path)? != before {
             return Err(GameError::FileChanged {
@@ -156,10 +174,13 @@ pub fn generate_layouts(game_dir: &Path) -> Result<Layouts, GameError> {
             });
         }
     }
-    Ok(Layouts {
-        game_files,
-        ..layouts
-    })
+    Ok((
+        Layouts {
+            game_files,
+            ..layouts
+        },
+        extra,
+    ))
 }
 
 /// 由已加载的模型与识别结果生成布局（不含文件哈希）。每个类型的字段偏移都必须通过自检。
@@ -282,6 +303,10 @@ mod tests {
         let dir = std::env::temp_dir();
         assert!(matches!(
             generate_layouts(&dir),
+            Err(GameError::InvalidGameDir { .. })
+        ));
+        assert!(matches!(
+            generate_layouts_and_entries(&dir),
             Err(GameError::InvalidGameDir { .. })
         ));
     }

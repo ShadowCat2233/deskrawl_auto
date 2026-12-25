@@ -1,5 +1,50 @@
 use super::*;
 
+/// 虚构的合法 `actions.json`（与集成测试共用同一个夹具文件）。
+pub(crate) fn fixture_actions() -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("data")
+        .join("actions.json");
+    std::fs::read(path).unwrap()
+}
+
+#[test]
+fn actions_are_typed_validated_and_round_trip() {
+    let mut files = sample().to_files().unwrap();
+    assert!(!files.contains_key(ACTIONS), "没有 actions 时不输出该文件");
+    files.insert(ACTIONS.to_owned(), fixture_actions());
+    let data = AdaptationData::parse(&files).unwrap();
+    let actions = data.actions.clone().unwrap();
+    assert_eq!(actions.executor.len(), 3);
+    let again = data.to_files().unwrap();
+    assert_eq!(AdaptationData::parse(&again).unwrap(), data);
+
+    for (bad, field) in [
+        (b"{\"lock\": {}}".to_vec(), "lock"),
+        (b"[]".to_vec(), "actions.json"),
+        (
+            String::from_utf8(fixture_actions())
+                .unwrap()
+                .replacen("\"code_sha256_16\": \"a0", "\"code_sha256_16\": \"A0", 1)
+                .into_bytes(),
+            "code_sha256_16",
+        ),
+    ] {
+        let mut broken = files.clone();
+        broken.insert(ACTIONS.to_owned(), bad);
+        let err = AdaptationData::parse(&broken).unwrap_err();
+        assert!(err.contains(field), "{field}: {err}");
+    }
+
+    let mut invalid = data;
+    if let Some(a) = invalid.actions.as_mut() {
+        a.executor.pop();
+    }
+    assert!(invalid.validate().unwrap_err().contains("executor"));
+}
+
 fn field(name: &str, offset: i32, type_name: &str, is_static: bool) -> FieldLayout {
     FieldLayout {
         name: name.to_owned(),
@@ -91,7 +136,7 @@ fn files_round_trip_and_validation() {
     let data = sample();
     let mut files = data.to_files().unwrap();
     assert_eq!(AdaptationData::parse(&files).unwrap(), data);
-    files.insert(ACTIONS.to_owned(), b"{\"lock\": {}}".to_vec());
+    files.insert(ACTIONS.to_owned(), fixture_actions());
     assert!(AdaptationData::parse(&files).unwrap().actions.is_some());
     files.insert(
         LAYOUTS.to_owned(),

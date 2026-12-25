@@ -25,6 +25,13 @@ pub const DIRECTORY_EXPORT: usize = 0;
 pub const DIRECTORY_IMPORT: usize = 1;
 /// 异常目录（`.pdata`）索引。
 pub const DIRECTORY_EXCEPTION: usize = 3;
+/// 基址重定位目录（`.reloc`）索引。
+pub const DIRECTORY_BASERELOC: usize = 5;
+
+const RELOC_BLOCK_HEADER: u64 = 8;
+const RELOC_PAGE: u64 = 0x1000;
+const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
 
 /// 一个节。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,6 +485,50 @@ impl PeImage {
         functions.sort_by_key(|f| f.begin);
         Ok(functions)
     }
+
+    /// `[rva, rva + len)` 中是否有字节会被基址重定位改写。加载器按实际基址修补这些字节，
+    /// 进程内读到的内容与磁盘文件不同，按固定窗口计算的代码摘要在两端就不可比较。
+    pub fn relocation_overlaps(&self, rva: u32, len: u32) -> Result<bool, GameError> {
+        let Some(dir) = self.data_directory(DIRECTORY_BASERELOC) else {
+            return Ok(false);
+        };
+        let raw = self.read_rva(dir.rva, u64::from(dir.size), "重定位目录")?;
+        let start = u64::from(rva);
+        let end = start + u64::from(len);
+        let total = raw.len() as u64;
+        let mut at = 0u64;
+        while at + RELOC_BLOCK_HEADER <= total {
+            let page = u64::from(u32_at(raw, at, "重定位块")?);
+            let size = u64::from(u32_at(raw, at + 4, "重定位块")?);
+            if page == 0 && size == 0 {
+                // 有的链接器用全 0 块结束目录。
+                break;
+            }
+            if size < RELOC_BLOCK_HEADER || size % 2 != 0 || at + size > total {
+                return Err(invalid(format!("重定位块大小 {size} 无效")));
+            }
+            // 一个块只描述一页；页内最后一项最多再跨出 8 字节，先按页范围粗筛。
+            if page < end && page + RELOC_PAGE + 8 > start {
+                let mut entry_at = at + RELOC_BLOCK_HEADER;
+                while entry_at < at + size {
+                    let entry = u16_at(raw, entry_at, "重定位项")?;
+                    entry_at += 2;
+                    let width = match entry >> 12 {
+                        IMAGE_REL_BASED_ABSOLUTE => continue,
+                        IMAGE_REL_BASED_HIGHLOW => 4,
+                        // DIR64 与未知类型都按 8 字节计：宁可多报，也不漏掉被改写的字节。
+                        _ => 8,
+                    };
+                    let spot = page + u64::from(entry & 0x0FFF);
+                    if spot < end && spot + width > start {
+                        return Ok(true);
+                    }
+                }
+            }
+            at += size;
+        }
+        Ok(false)
+    }
 }
 
 /// 在已排序的函数表中查找包含 `rva` 的函数。
@@ -741,5 +792,47 @@ pub(crate) mod tests {
         builder.directories = vec![(DIRECTORY_EXPORT, DATA_RVA, 0x40)];
         let pe = PeImage::parse(builder.build()).unwrap();
         assert!(pe.exports().is_err());
+    }
+
+    /// 虚构的重定位目录：页 0x1000 有一个 DIR64 项（偏移 0x80）与一个填充项，
+    /// 页 0x3000 有一个 HIGHLOW 项（偏移 0x10），随后是全 0 结束块。
+    fn relocated_image(block_size: u32) -> PeImage {
+        let mut d = Vec::new();
+        put_u32(&mut d, 0, 0x1000);
+        put_u32(&mut d, 4, block_size);
+        put_bytes(&mut d, 8, &((10u16 << 12) | 0x80).to_le_bytes());
+        put_bytes(&mut d, 10, &0u16.to_le_bytes());
+        put_u32(&mut d, 12, 0x3000);
+        put_u32(&mut d, 16, 10);
+        put_bytes(&mut d, 20, &((3u16 << 12) | 0x10).to_le_bytes());
+        put_u32(&mut d, 22, 0);
+        put_u32(&mut d, 26, 0);
+        let mut builder = PeBuilder::new();
+        builder.data = d;
+        builder.directories = vec![(DIRECTORY_BASERELOC, DATA_RVA, 30)];
+        PeImage::parse(builder.build()).unwrap()
+    }
+
+    #[test]
+    fn detects_relocations_inside_a_window() {
+        let pe = relocated_image(12);
+        assert!(pe.relocation_overlaps(0x1080, 64).unwrap());
+        // DIR64 项改写 0x1080..0x1088，窗口只要碰到其中一个字节就算。
+        assert!(pe.relocation_overlaps(0x1041, 64).unwrap());
+        assert!(pe.relocation_overlaps(0x1087, 1).unwrap());
+        assert!(!pe.relocation_overlaps(0x1040, 64).unwrap());
+        assert!(!pe.relocation_overlaps(0x1088, 64).unwrap());
+        assert!(pe.relocation_overlaps(0x3012, 4).unwrap());
+        assert!(!pe.relocation_overlaps(0x3014, 64).unwrap());
+        assert!(!pe.relocation_overlaps(0x2000, 0x1000).unwrap());
+
+        let none = PeImage::parse(PeBuilder::new().build()).unwrap();
+        assert!(!none.relocation_overlaps(0x1000, 64).unwrap());
+        assert!(relocated_image(7).relocation_overlaps(0x1080, 64).is_err());
+        assert!(
+            relocated_image(0x400)
+                .relocation_overlaps(0x1080, 64)
+                .is_err()
+        );
     }
 }
