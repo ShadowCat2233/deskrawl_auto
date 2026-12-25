@@ -196,7 +196,45 @@ cargo run -p deskrawl-executor --example hook_probe -- --pid <游戏进程编号
 - 回执：`BulkResult.receipt` 的编号写入轮次回执（只记录编号字符串，真实 `ExecReceipt` 在 M8c-4 由 app 写）。
 - 测试：模拟后端实现 `perform`，按 `executor-spike.md` 第 2.2 节规则建模三个批量方法（跳过锁定、受保护、开关范围、战斗自动化、仓库容量）；对“每一步 × 每类失败”（`NotStarted`、`Failed`、`Unknown`、`Refused`、返回值不符、核验发现锁定物品丢失、`perform` 返回错误）穷举断言状态与回执；`auto_execute=false`、执行器不可用、在线角色未允许、未确认拖拽各自走回 `AwaitingUser`；重启后恢复为 `Paused`。至少 30 个新测试；现有测试全部保持通过。
 
-## 7. 后续（开始前补写）
+## 7. M8c-4a：保存忙标志进组件，背包校验改为宿主侧（D-024）
 
-- **M8c-4**：`deskrawl-app` 加载组件 DLL 前核对其 SHA-256 等于随包清单；启用前核对 `executor-spike.md` 第 4.3 节五步；`perform` 的真实实现；`ExecReceipt` 入 store（schema 1）；每次 `apply` 前备份存档目录；执行时要求鼠标左键未按下（D-023）。
-- **M8c-6**：接口、界面开关、风险说明（转述 D-022）；实机完整验收，顺序按 D-023。
+M8c-2 的实机结果与偏离清单显示：生产运行时读不到存档系统“忙”标志、背包摘要与游戏状态，所有批量命令都会被拒绝。处理方式：
+
+- **保存忙标志必须由组件在主线程自己读**（分解与存入自己不检查，见预研第 2.2 节）。`actions.json` 增加顶层可选对象 `reads`：
+
+  ```text
+  "reads": { "save_busy": { "class": ClassRef, "static_field": "...", "field_offset": u32 } }
+  ```
+
+  含义：`class` 的静态字段 `static_field` 是存档系统单例，`field_offset` 是该对象上“忙”布尔字段的偏移（与 `deskrawl-game` 的 `write.rs` 中 `pick_busy` 的结构识别规则得到的是同一个字段）。`reads` 缺失时 `actions.json` 仍合法，但执行器不可用（`Arm` 拒绝，原因“缺少保存忙读取规则”）。`deny_unknown_fields` 与字段校验（非空、长度、无 NUL、`field_offset != 0` 且小于 65536）照旧；`schema` 保持 1，因为还没有发布过任何适配包。
+- **背包摘要改为宿主侧校验**：组件不读背包。请求里的 `expected_signature` 为 0 表示“组件不核对”，非 0 时组件仍按 M8c-2 的接口拒绝（`SignatureMismatch`，生产实现永远无法证明相等，所以宿主必须写 0）。宿主在投递前一刻只读核对背包摘要，响应回来后再读一次，以此判断与计划的一致性；两次读取之间只隔一次主线程消息处理，窗口足够小。
+- **游戏状态（游玩中、城镇、不在一局中）仍由宿主只读核对**；组件侧 `game_state_allows` 保持 `None` 表示不额外拒绝。
+- 回执中记录“背包校验由宿主完成”。
+
+交付：
+
+- `deskrawl-exec-proto`：`ActionsFile` 增加 `reads` 与校验，`ArmPayload` 带上它；测试补齐（缺失、重复、越界偏移、未知字段）。
+- `deskrawl-game`：生成器输出 `reads.save_busy`（复用现有结构识别，候选不是恰好一个就不输出 `reads`，并在 `generate` 的人类可读输出里说明）。
+- `deskrawl-adapt`：`verify` 把 `reads` 当作 `actions.json` 的一部分校验。
+- `deskrawl-executor`：`Arm` 时核对 `reads.save_busy`（类存在、静态字段存在、单例非空时偏移处可读）；生产运行时 `save_system_busy()` 经 IL2CPP 读取该字节：单例为空或读取失败返回 `None`（视为忙，拒绝）；`expected_signature == 0` 时跳过摘要核对。
+- 类型名格式问题：M8c-2 偏离项 9 指出组件用 `il2cpp_type_get_name` 得到的类型全名必须与生成器写入的格式一致。本轮补一个测试夹具说明两端的约定（例如嵌套类型分隔符、泛型写法），生成器与组件按同一约定。若无法在不运行游戏的情况下确定，则在实机验收（下一小节）中核对并按实际格式修正生成器，把约定写进 `docs/gap-spec.md`。
+- 实机验收（只读加探测）：重新 `generate` 到临时目录，`hook_probe` 增加子命令 `arm --actions <actions.json> --adapter-id <id>`：安装钩子、发 `Arm`、打印响应（含失败检查名）、`Unload`、卸载钩子。`Arm` 只核对，不调用任何游戏批量方法。若 `Arm` 失败，按失败检查名修正（生成器或组件），重复直到通过或确认需要维护者决定；不要发送任何批量命令。游戏需保持在城镇附近但此轮不要求。
+
+## 8. M8c-4b：`deskrawl-app` 集成
+
+- `deskrawl-app` 的 `sys.rs` 增加钩子安装与移除、共享内存创建与映射、投递消息、读取游戏窗口线程；结构沿用 `hook_probe` 的做法，但放进 `deskrawl-app` 并带完整错误类型。
+- 组件 DLL 随发布包放在程序旁（`deskrawl_executor.dll`），加载前核对其 SHA-256 等于随包的清单（发布脚本把它纳入 `SHA256SUMS` 与签名，`docs/release.md` 补充）；不允许从其他路径加载。
+- `ManagedBackend::executor_status`：检查设置、适配包与 `actions.json`、`GameAssembly.dll` 大小与修改时间、DLL 哈希、进程在城镇与不在一局中、窗口可见；不满足时返回具体原因。
+- `perform`：
+  1. 前置：`writes.allow_online`（在线）、`auto_execute`、首次 `apply` 限制（`bulk_applied_before`）、会话拖拽确认、鼠标左键未按下（`GetAsyncKeyState`）、模式；
+  2. 每次 `apply`（及 `test`）前备份存档目录（沿用 M7 的备份实现，不得批量删除旧备份）；
+  3. 安装钩子并 `Arm`；宿主只读核对背包摘要并写 0 到 `expected_signature`；投递命令；按 4.4 的超时轮询（2 秒未开始则撤销，10 秒未完成为 `unknown`）；
+  4. 读回背包，计算 `after`，生成 `ExecReceipt`（schema 1，写入 store 的 `receipts`，遵守现有回执命名与原子写入，不含地址、偏移、uid 只留摘要）；
+  5. 无论结果如何，随后发送 `Unload` 并移除钩子；
+  6. `dry_run` 只做 `Probe` 与前置检查；`test` 只允许存入且背包恰有一件未锁定物品。
+- 设置：`settings.managed.auto_execute`（M8c-5 已有）通过现有设置接口可读写；打开需要请求体带 `confirm_risk: true`（界面的二次确认在 M8c-6）。
+- 测试：用假执行器（可注入各类响应与超时的 `Executor` trait 实现）覆盖 `perform` 的全部分支与回执；共享内存与钩子的真实实现只做不触及游戏的单元测试（对本进程的假窗口线程）。
+
+## 9. M8c-6
+
+接口、界面开关、风险说明（转述 D-022）；实机完整验收，顺序按 D-023（存入、最低品质分解、只开一个品质开关的出售），每一步之前完整备份存档目录。
