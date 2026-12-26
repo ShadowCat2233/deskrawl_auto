@@ -39,6 +39,7 @@ pub use m14b::{
 };
 mod managed;
 mod native;
+pub(crate) mod parity;
 mod steam;
 mod storage;
 mod update;
@@ -281,6 +282,8 @@ pub struct App {
     m14_steam_gateway: Mutex<Option<Arc<dyn m14b::M14SteamApi>>>,
     /// M13 原生观察用枚举常量表与地图 5 秒 TTL 缓存（独立锁，避免被 `send` 阻塞）。
     native_meta: Mutex<native::NativeMetaCache>,
+    /// 物品流转台账与持续监控状态（M15）。
+    parity: Mutex<parity::ParityState>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -411,6 +414,11 @@ impl App {
                 .runtime_dir()
                 .join("map_efficiency.json"),
         );
+        let ledger_path = parts
+            .store
+            .data_dir()
+            .runtime_dir()
+            .join("item-ledger.jsonl");
         Ok(Arc::new(Self {
             store: parts.store,
             log,
@@ -466,6 +474,7 @@ impl App {
             m14b_cache: Mutex::new(m14b::M14bHostCache::default()),
             m14_steam_gateway: Mutex::new(None),
             native_meta: Mutex::new(native::NativeMetaCache::default()),
+            parity: Mutex::new(parity::ParityState::load(ledger_path)),
         }))
     }
 
@@ -567,6 +576,7 @@ impl App {
             "monitor": {
                 "enabled": inner.settings.monitor.enabled,
                 "interval_secs": inner.settings.monitor.interval_secs,
+                "auto_lock_new": inner.settings.monitor.auto_lock_new,
                 "error": inner.monitor_error,
             },
             "operation": inner.operation,
@@ -1046,8 +1056,10 @@ impl App {
                 let MonitorSettings {
                     enabled,
                     interval_secs,
+                    auto_lock_new,
                 } = app.inner().settings.monitor;
-                let wait = if enabled {
+                let active = enabled || auto_lock_new;
+                let wait = if active {
                     Duration::from_secs(u64::from(interval_secs))
                 } else {
                     MONITOR_IDLE
@@ -1057,12 +1069,15 @@ impl App {
                     () = app.monitor_wake.notified() => continue,
                     () = tokio::time::sleep(wait) => {}
                 }
-                if !enabled || app.connected_session().is_none() || app.require_idle().is_err() {
+                if !active || app.connected_session().is_none() || app.require_idle().is_err() {
                     continue;
                 }
-                if let Err(error) = app.refresh_snapshot().await {
-                    app.inner().monitor_error = Some(error.to_string());
-                    app.publish_state();
+                match app.refresh_snapshot().await {
+                    Ok(_) => app.parity_after_refresh().await,
+                    Err(error) => {
+                        app.inner().monitor_error = Some(error.to_string());
+                        app.publish_state();
+                    }
                 }
             }
         });
@@ -1078,13 +1093,20 @@ impl App {
             "settings",
             "monitor_changed",
             format!(
-                "监控{}，间隔 {} 秒",
+                "监控{}，间隔 {} 秒{}",
                 if monitor.enabled { "开启" } else { "关闭" },
-                monitor.interval_secs
+                monitor.interval_secs,
+                if monitor.auto_lock_new {
+                    "，持续监控新增装备自动锁定已开启"
+                } else {
+                    ""
+                }
             ),
-            json!({ "enabled": monitor.enabled, "interval_secs": monitor.interval_secs }),
+            json!({ "enabled": monitor.enabled, "interval_secs": monitor.interval_secs, "auto_lock_new": monitor.auto_lock_new }),
         );
-        Ok(json!({ "enabled": monitor.enabled, "interval_secs": monitor.interval_secs }))
+        Ok(
+            json!({ "enabled": monitor.enabled, "interval_secs": monitor.interval_secs, "auto_lock_new": monitor.auto_lock_new }),
+        )
     }
 
     // ---- 快照与预览 ----

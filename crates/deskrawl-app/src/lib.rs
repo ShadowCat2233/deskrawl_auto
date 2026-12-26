@@ -52,6 +52,7 @@ pub mod settings;
 mod sse;
 pub mod sys;
 
+pub use app::parity::Scope;
 pub use app::{
     AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, App, AppParts, BatchOutcome, BatchReceipt, CookieSource,
     CubePendingRecord, Event, FarmQuery, INVENTORY_TTL, ItemOutcome, LoginPoll,
@@ -74,7 +75,8 @@ pub use executor::{
 };
 pub use revision::DocStatus;
 pub use settings::{
-    HotkeySettings, MarketSettings, Settings, StorageSettings, UpdateSettings, WindowSettings,
+    HotkeySettings, MarketSettings, MonitorSettings, Settings, StorageSettings, UpdateSettings,
+    WindowSettings,
 };
 
 /// 组合键捕获的最长等待时间（`POST /api/v1/window/hotkey-capture`）。

@@ -291,12 +291,19 @@ export function slotLocked(slot) {
   return Boolean(slot?.item?.instance?.locked || slot?.item?.slot_locked);
 }
 
-// 背包格子筛选。`filter`：`{outcome: "all"|"match"|"unknown", rarity: 常量名|"", category: 品类名|"", text}`。
+// 背包格子筛选。`filter`：`{outcome, rarity, category, text, locked, minLevel, maxLevel, minUpgrade}`。
 export function filterSlots(slots, filter) {
   const outcome = filter?.outcome ?? "all";
   const rarity = filter?.rarity ?? "";
   const category = filter?.category ?? "";
   const text = (filter?.text ?? "").trim().toLowerCase();
+  const locked = filter?.locked ?? "all";
+  const hasMinLevel = filter?.minLevel !== "" && filter?.minLevel !== undefined && filter?.minLevel !== null;
+  const hasMaxLevel = filter?.maxLevel !== "" && filter?.maxLevel !== undefined && filter?.maxLevel !== null;
+  const minLevel = hasMinLevel ? Number(filter.minLevel) : null;
+  const maxLevel = hasMaxLevel ? Number(filter.maxLevel) : null;
+  const hasMinUpgrade = filter?.minUpgrade !== "" && filter?.minUpgrade !== undefined && filter?.minUpgrade !== null;
+  const minUpgrade = hasMinUpgrade ? Number(filter.minUpgrade) : null;
   return (slots ?? []).filter((slot) => {
     if (outcome !== "all" && slot.outcome !== outcome) {
       return false;
@@ -310,6 +317,23 @@ export function filterSlots(slots, filter) {
     if (text && !slotName(slot).toLowerCase().includes(text)) {
       return false;
     }
+    if (locked === "locked" && !slotLocked(slot)) {
+      return false;
+    }
+    if (locked === "unlocked" && slotLocked(slot)) {
+      return false;
+    }
+    const level = slot?.item?.instance?.item_level;
+    if (Number.isFinite(minLevel) && !(Number.isFinite(level) && level >= minLevel)) {
+      return false;
+    }
+    if (Number.isFinite(maxLevel) && !(Number.isFinite(level) && level <= maxLevel)) {
+      return false;
+    }
+    const upgrade = slot?.item?.instance?.upgrade_level ?? 0;
+    if (Number.isFinite(minUpgrade) && upgrade < minUpgrade) {
+      return false;
+    }
     return true;
   });
 }
@@ -319,8 +343,61 @@ export function filterActive(filter) {
     (filter?.outcome && filter.outcome !== "all") ||
       filter?.rarity ||
       filter?.category ||
-      (filter?.text ?? "").trim(),
+      (filter?.text ?? "").trim() ||
+      (filter?.locked && filter.locked !== "all") ||
+      (filter?.minLevel !== "" && filter?.minLevel !== undefined && filter?.minLevel !== null) ||
+      (filter?.maxLevel !== "" && filter?.maxLevel !== undefined && filter?.maxLevel !== null) ||
+      (filter?.minUpgrade !== "" && filter?.minUpgrade !== undefined && filter?.minUpgrade !== null),
   );
+}
+
+// 物品排序（位置在“更多筛选/排序”中启用后生效）。`sort` 取值见 SORT_OPTIONS。
+export const SORT_OPTIONS = [
+  { value: "", label: "默认（容器与格子位置）" },
+  { value: "index_asc", label: "格号从小到大" },
+  { value: "index_desc", label: "格号从大到小" },
+  { value: "level_desc", label: "物品等级从高到低" },
+  { value: "level_asc", label: "物品等级从低到高" },
+  { value: "upgrade_desc", label: "强化从高到低" },
+  { value: "upgrade_asc", label: "强化从低到高" },
+  { value: "count_desc", label: "数量从多到少" },
+  { value: "name_asc", label: "物品名称" },
+];
+
+export function sortSlots(slots, sort) {
+  const list = [...(slots ?? [])];
+  const byIndex = (a, b) => (a.index ?? 0) - (b.index ?? 0);
+  const byNumber = (pick, dir) => (a, b) => {
+    const va = pick(a);
+    const vb = pick(b);
+    const hasA = Number.isFinite(va);
+    const hasB = Number.isFinite(vb);
+    if (hasA !== hasB) return hasA ? -1 : 1;
+    if (hasA && va !== vb) return dir * (va - vb);
+    return byIndex(a, b);
+  };
+  switch (sort) {
+    case "index_asc":
+      return list.sort(byIndex);
+    case "index_desc":
+      return list.sort((a, b) => -byIndex(a, b));
+    case "level_desc":
+      return list.sort(byNumber((s) => s?.item?.instance?.item_level, -1));
+    case "level_asc":
+      return list.sort(byNumber((s) => s?.item?.instance?.item_level, 1));
+    case "upgrade_desc":
+      return list.sort(byNumber((s) => s?.item?.instance?.upgrade_level ?? 0, -1));
+    case "upgrade_asc":
+      return list.sort(byNumber((s) => s?.item?.instance?.upgrade_level ?? 0, 1));
+    case "count_desc":
+      return list.sort(byNumber((s) => s?.item?.count ?? 0, -1));
+    case "name_asc": {
+      const collator = new Intl.Collator("zh-Hans-CN");
+      return list.sort((a, b) => collator.compare(slotName(a), slotName(b)) || byIndex(a, b));
+    }
+    default:
+      return list.sort(byIndex);
+  }
 }
 
 // ---- 非装备细分类、图标与运行时配色（M10a） ----

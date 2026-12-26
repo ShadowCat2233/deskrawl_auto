@@ -1,9 +1,10 @@
 // 背包页：背包与仓库两个网格、筛选、格子详情。
 
-import { fetchIconDataUrl } from "./api.js";
-import { button, el, field, icon, replace, select } from "./dom.js";
+import { download, fetchIconDataUrl } from "./api.js";
+import { button, confirmDialog, el, field, icon, replace, select, toast } from "./dom.js";
 import {
   ITEM_CATEGORIES,
+  SORT_OPTIONS,
   actionText,
   buildRarityThemeCss,
   categoryText,
@@ -23,6 +24,7 @@ import {
   slotLocked,
   slotName,
   slotRarity,
+  sortSlots,
   verdictText,
   writeItem,
 } from "./logic.js";
@@ -33,7 +35,9 @@ const CONTAINER_TEXT = { inventory: "背包", storage: "仓库" };
 
 export function createInventory(ctx, root) {
   const { store } = ctx;
-  const filter = { outcome: "all", rarity: "", category: "", text: "" };
+  const filter = { outcome: "all", rarity: "", category: "", text: "", locked: "all", minLevel: "", maxLevel: "", minUpgrade: "" };
+  const sortState = { sort: "" };
+  let scope = "all";
   let selected = null;
   let themeSheet = null;
 
@@ -179,6 +183,49 @@ export function createInventory(ctx, root) {
       },
     },
   });
+  const lockedSelect = select(
+    [
+      { value: "all", label: "全部锁状态" },
+      { value: "locked", label: "已锁定" },
+      { value: "unlocked", label: "未锁定" },
+    ],
+    "all",
+    (value) => {
+      filter.locked = value;
+      renderGrids();
+    },
+  );
+  const levelInput = (key, placeholder) =>
+    el("input", {
+      type: "number",
+      class: "num-narrow",
+      placeholder,
+      attrs: { min: "0", step: "1" },
+      on: {
+        input: (e) => {
+          filter[key] = e.target.value;
+          renderGrids();
+        },
+      },
+    });
+  const minLevelInput = levelInput("minLevel", "最低等级");
+  const maxLevelInput = levelInput("maxLevel", "最高等级");
+  const minUpgradeInput = levelInput("minUpgrade", "最低强化");
+  const sortSelect = select(SORT_OPTIONS, "", (value) => {
+    sortState.sort = value;
+    renderGrids();
+  });
+  const scopeSelect = select(
+    [
+      { value: "all", label: "背包 + 仓库" },
+      { value: "inventory", label: "仅背包" },
+      { value: "storage", label: "仅仓库" },
+    ],
+    "all",
+    (value) => {
+      scope = value;
+    },
+  );
   const auto = el("input", {
     type: "checkbox",
     on: {
@@ -187,18 +234,74 @@ export function createInventory(ctx, root) {
           ctx.api.post("/monitor", {
             enabled: e.target.checked,
             interval_secs: store.state?.monitor?.interval_secs,
+            auto_lock_new: Boolean(store.state?.monitor?.auto_lock_new),
           }),
         ),
     },
   });
   const autoText = el("span");
+  const autoLock = el("input", {
+    type: "checkbox",
+    on: {
+      change: (e) =>
+        ctx.run(e.target, () =>
+          ctx.api.post("/monitor", {
+            enabled: Boolean(store.state?.monitor?.enabled),
+            interval_secs: store.state?.monitor?.interval_secs,
+            auto_lock_new: e.target.checked,
+          }),
+        ),
+    },
+  });
+  const autoLockText = el("span");
+  const unlockAllBtn = button(
+    "一键全部解锁",
+    (e) =>
+      ctx.run(e.currentTarget, () =>
+        previewThenApply(ctx, {
+          path: "/inventory/unlock-all",
+          body: { expected_snapshot: store.snapshot?.snapshot?.captured_at, scope },
+          title: "一键解锁全部已锁定格子",
+        }),
+      ),
+    { kind: "primary", title: "先预演，确认后解锁所选范围内的全部已锁定格子" },
+  );
+  async function exportItems(event, format) {
+    await ctx.run(event.currentTarget, async () => {
+      const blob = await download(`/inventory/export?scope=${encodeURIComponent(scope)}&format=${format}`);
+      const url = URL.createObjectURL(blob);
+      const name = `items.${format}`;
+      const link = el("a", { href: url, download: name });
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      toast(`已导出 ${name}。`, "ok");
+    });
+  }
+  const exportJsonBtn = button("导出清单 JSON", (e) => exportItems(e, "json"), { title: "导出当前范围内的物品清单" });
+  const exportCsvBtn = button("导出清单 CSV", (e) => exportItems(e, "csv"), { title: "导出当前范围内的物品清单" });
+  const batchBar = el("div", { class: "toolbar batch-bar" });
   replace(
     toolbar,
     field("结果", outcomeSelect),
     field("品类", categorySelect),
     field("品质", raritySelect),
     field("搜索", search),
+    field("锁状态", lockedSelect),
+    field("物品等级", el("span", { class: "range" }, minLevelInput, el("span", { class: "muted", text: "–" }), maxLevelInput)),
+    field("最低强化", minUpgradeInput),
+    field("排序", sortSelect),
     el("label", { class: "check" }, auto, autoText),
+    el("label", { class: "check" }, autoLock, autoLockText),
+    batchBar,
+  );
+  replace(
+    batchBar,
+    field("批量范围", scopeSelect),
+    unlockAllBtn,
+    exportJsonBtn,
+    exportCsvBtn,
   );
 
   function renderToolbar() {
@@ -230,6 +333,8 @@ export function createInventory(ctx, root) {
     const monitor = store.state?.monitor;
     auto.checked = Boolean(monitor?.enabled);
     autoText.textContent = `自动刷新（每 ${monitor?.interval_secs ?? 5} 秒）`;
+    autoLock.checked = Boolean(monitor?.auto_lock_new);
+    autoLockText.textContent = "持续监控：新装备命中规则自动锁定";
   }
 
   function renderSummary() {
@@ -360,7 +465,12 @@ export function createInventory(ctx, root) {
       return el("section", { class: "grid-block" }, heading, el("p", { class: "muted", text: "这个容器当前无法读取。" }));
     }
     const filtered = filterActive(filter);
-    const cells = filtered ? filterSlots(slots, filter) : layoutContainer(meta, slots);
+    const sorted = sortState.sort !== "";
+    const cells = filtered
+      ? sortSlots(filterSlots(slots, filter), sortState.sort)
+      : sorted
+        ? sortSlots(slots, sortState.sort)
+        : layoutContainer(meta, slots);
     heading.append(
       el("span", {
         class: "muted small",

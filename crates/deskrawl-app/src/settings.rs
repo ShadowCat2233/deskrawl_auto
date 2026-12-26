@@ -322,6 +322,8 @@ pub struct MonitorSettings {
     pub enabled: bool,
     /// 刷新间隔（秒）。
     pub interval_secs: u32,
+    /// 持续监控：新获得的装备命中已启用规则时自动锁定（默认关闭）。
+    pub auto_lock_new: bool,
 }
 
 /// 网络设置。
@@ -382,6 +384,7 @@ impl Default for MonitorSettings {
         Self {
             enabled: false,
             interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
+            auto_lock_new: false,
         }
     }
 }
@@ -526,7 +529,7 @@ mod tests {
             json!({
                 "schema": 1,
                 "language": null,
-                "monitor": {"enabled": false, "interval_secs": 5},
+                "monitor": {"enabled": false, "interval_secs": 5, "auto_lock_new": false},
                 "network": {"enabled": true},
                 "adapt": {"sources": []},
                 "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": false},

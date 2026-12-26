@@ -124,6 +124,7 @@ export function createSettings(ctx, root) {
     }
     const monitorOn = el("input", { type: "checkbox", checked: settings.monitor.enabled });
     const interval = el("input", { type: "number", min: MONITOR_MIN, max: MONITOR_MAX, step: 1, value: settings.monitor.interval_secs });
+    const autoLockNew = el("input", { type: "checkbox", checked: settings.monitor.auto_lock_new === true });
     const network = el("input", { type: "checkbox", checked: settings.network.enabled });
     const wasOnline = settings.writes?.allow_online === true;
     const allowOnline = el("input", {
@@ -199,7 +200,7 @@ export function createSettings(ctx, root) {
       const next = {
         ...settings,
         language: language.value || null,
-        monitor: { enabled: monitorOn.checked, interval_secs: seconds },
+        monitor: { enabled: monitorOn.checked, interval_secs: seconds, auto_lock_new: autoLockNew.checked },
         network: { enabled: network.checked },
         writes: { ...settings.writes, allow_online: allowOnline.checked },
         window: { ...settings.window, close_to_tray: closeToTray.checked },
@@ -234,7 +235,8 @@ export function createSettings(ctx, root) {
         : null,
       field("物品名称语言", language, languages().length ? "列表来自游戏的本地化表。" : "连接游戏并加载物品目录后可选择全部语言。"),
       el("label", { class: "check" }, monitorOn, el("span", { text: "自动刷新快照" })),
-      field("刷新间隔（秒）", interval, `${MONITOR_MIN}–${MONITOR_MAX} 秒`),
+      field("刷新间隔（秒）", interval, `${MONITOR_MIN}–${MONITOR_MAX} 秒；开启持续监控时也按此间隔刷新`),
+      el("label", { class: "check" }, autoLockNew, el("span", { text: "持续监控：新获得的装备命中已启用规则时自动锁定（默认关闭）" })),
       el("label", { class: "check" }, network, el("span", { text: "允许联网（关闭后禁止一切远程请求）" })),
       store.state?.offline && settings.network.enabled
         ? el("p", { class: "muted small", text: "本次以 --offline 启动，联网已被命令行禁止。" })

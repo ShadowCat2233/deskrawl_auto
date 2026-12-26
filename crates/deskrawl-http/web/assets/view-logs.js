@@ -17,6 +17,15 @@ const CATEGORIES = [
   { value: "shell", label: "托盘与热键" },
 ];
 const LEVEL_TEXT = { info: "信息", warn: "警告", error: "错误", debug: "调试" };
+const LEDGER_KINDS = [
+  { value: "", label: "全部物品流水" },
+  { value: "gain", label: "物品获取 / 数量增加" },
+  { value: "remove", label: "物品移除" },
+  { value: "consume", label: "数量减少 / 消耗" },
+  { value: "lock", label: "锁定" },
+  { value: "unlock", label: "解锁" },
+];
+const LEDGER_KIND_TEXT = { gain: "获取", remove: "移除", consume: "消耗", lock: "锁定", unlock: "解锁" };
 
 export function createLogs(ctx, root) {
   const { api } = ctx;
@@ -28,11 +37,31 @@ export function createLogs(ctx, root) {
   let entries = [];
   let hasMore = false;
 
+  const ledgerKind = select(LEDGER_KINDS, "", () => loadLedger());
+  const ledgerBody = el("tbody");
+  const ledgerStatus = el("p", { class: "muted small", attrs: { "aria-live": "polite" } });
+  const ledgerRefresh = button("刷新台账", () => loadLedger());
+
   const older = button("更早", () => go(entries.at(-1)?.ts));
   const newest = button("回到最新", () => reload());
 
   replace(
     root,
+    el(
+      "section",
+      { class: "ledger-block" },
+      el("h2", { text: "物品流转台账" }),
+      el("p", { class: "muted small", text: "连接后以首次清单为基线，记录之后观测到的新增、移除、数量变化与锁定状态变化；保存在本机，重启后仍可查看。" }),
+      el("div", { class: "toolbar" }, field("类别", ledgerKind), ledgerRefresh),
+      el(
+        "table",
+        { class: "table logs ledger" },
+        el("thead", {}, el("tr", {}, el("th", { text: "时间" }), el("th", { text: "类型" }), el("th", { text: "物品" }), el("th", { text: "数量" }), el("th", { text: "位置" }), el("th", { text: "结果" }))),
+        ledgerBody,
+      ),
+      ledgerStatus,
+    ),
+    el("h2", { text: "运行日志" }),
     el(
       "form",
       {
@@ -56,6 +85,35 @@ export function createLogs(ctx, root) {
     ),
     el("div", { class: "pager" }, newest, older, status),
   );
+
+  async function loadLedger() {
+    try {
+      const result = await api.get(`/ledger?limit=200${ledgerKind.value ? `&kind=${encodeURIComponent(ledgerKind.value)}` : ""}`);
+      const rows = result.entries ?? [];
+      replace(ledgerBody);
+      for (const entry of rows) {
+        const source = entry.source ?? {};
+        ledgerBody.append(
+          el(
+            "tr",
+            { data: { kind: entry.kind } },
+            el("td", { class: "nowrap", text: formatTime(entry.time) }),
+            el("td", { text: LEDGER_KIND_TEXT[entry.kind] ?? entry.kind }),
+            el("td", { text: entry.item ?? "" }),
+            el("td", { text: String(entry.count ?? "") }),
+            el("td", { text: `${source.container === "storage" ? "仓库" : "背包"} 第 ${Number(source.index ?? 0) + 1} 格` }),
+            el("td", { text: entry.result === "observed" ? "观测" : String(entry.result ?? "") }),
+          ),
+        );
+      }
+      if (!rows.length) {
+        ledgerBody.append(el("tr", {}, el("td", { attrs: { colspan: 6 }, class: "muted", text: "暂无物品流水记录。" })));
+      }
+      ledgerStatus.textContent = `共 ${result.total ?? rows.length} 条，显示最近 ${rows.length} 条`;
+    } catch (err) {
+      ctx.reportError(err);
+    }
+  }
 
   async function fetchPage(before) {
     const query = logQueryString({ category: category.value, query: search.value.trim(), before, limit: PAGE });
@@ -107,5 +165,5 @@ export function createLogs(ctx, root) {
     status.textContent = `第 ${pages.length + 1} 页，本页 ${entries.length} 条${skipped}`;
   }
 
-  return { show: reload };
+  return { show: () => { reload(); loadLedger(); } };
 }

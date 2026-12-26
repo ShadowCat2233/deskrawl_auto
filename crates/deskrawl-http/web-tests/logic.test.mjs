@@ -42,6 +42,7 @@ import {
   slotLocked,
   slotName,
   slotRarity,
+  sortSlots,
   batchOutcomeText,
   itemOutcomeText,
   lockPlan,
@@ -231,6 +232,33 @@ describe("格子筛选", () => {
     assert.equal(filterSlots(slots, {}).length, 3);
     assert.equal(filterActive({ outcome: "all", rarity: "", text: "  " }), false);
     assert.equal(filterActive({ outcome: "match" }), true);
+  });
+
+  it("按锁状态、物品等级、最低强化筛选并按多种键排序", () => {
+    const mk = (index, name, level, upgrade, locked) => ({
+      index,
+      name,
+      item: { count: 1, slot_locked: false, instance: { item_level: level, upgrade_level: upgrade, locked, rarity: { value: 1, name: "R" } } },
+    });
+    const list = [
+      mk(0, "丙", 30, 2, true),
+      mk(1, "甲", 10, 0, false),
+      mk(2, "乙", 20, 5, false),
+      { index: 3, name: "石", item: { count: 9, slot_locked: true, definition: { base_rarity: { value: 0, name: "P" } } } },
+    ];
+    assert.deepEqual(filterSlots(list, { locked: "locked" }).map((s) => s.index), [0, 3]);
+    assert.deepEqual(filterSlots(list, { locked: "unlocked" }).map((s) => s.index), [1, 2]);
+    assert.deepEqual(filterSlots(list, { minLevel: 15, maxLevel: 25 }).map((s) => s.index), [2]);
+    assert.deepEqual(filterSlots(list, { minUpgrade: 1 }).map((s) => s.index), [0, 2]);
+    assert.equal(filterActive({ locked: "all" }), false);
+    assert.equal(filterActive({ locked: "locked" }), true);
+    assert.equal(filterActive({ minLevel: "5" }), true);
+    assert.deepEqual(sortSlots(list, "level_desc").map((s) => s.index), [0, 2, 1, 3]);
+    assert.deepEqual(sortSlots(list, "level_asc").map((s) => s.index), [1, 2, 0, 3]);
+    assert.deepEqual(sortSlots(list, "upgrade_desc").map((s) => s.index), [2, 0, 1, 3]);
+    assert.deepEqual(sortSlots(list, "count_desc").map((s) => s.index), [3, 0, 1, 2]);
+    assert.deepEqual(sortSlots(list, "index_desc").map((s) => s.index), [3, 2, 1, 0]);
+    assert.deepEqual(sortSlots(list, "name_asc").map((s) => s.name), ["乙", "丙", "甲", "石"].sort((a, b) => new Intl.Collator("zh-Hans-CN").compare(a, b)));
   });
 
   it("品质、名称与锁定", () => {

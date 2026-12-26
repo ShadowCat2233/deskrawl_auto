@@ -86,6 +86,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/update/install", post(update_install))
         .route("/inventory/lock", post(inventory_lock))
         .route("/inventory/unlock", post(inventory_unlock))
+        .route("/inventory/unlock-all", post(inventory_unlock_all))
+        .route("/inventory/export", get(inventory_export))
+        .route("/ledger", get(ledger))
         .route("/rules/apply", post(rules_apply))
         .route("/receipts", get(receipts))
         .route("/receipts/{id}", get(receipt))
@@ -657,10 +660,19 @@ async fn monitor(State(app): AppState, body: Bytes) -> ApiResult {
     let enabled = boolean(&map, "enabled")?;
     let current = app.settings().monitor;
     let interval_secs = optional_u32(&map, "interval_secs")?.unwrap_or(current.interval_secs);
+    let auto_lock_new = map
+        .get("auto_lock_new")
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| AppError::InvalidRequest("auto_lock_new 应为布尔值".to_owned()))
+        })
+        .transpose()?
+        .unwrap_or(current.auto_lock_new);
     check_interval(interval_secs).map_err(AppError::InvalidRequest)?;
     let monitor = app.set_monitor(MonitorSettings {
         enabled,
         interval_secs,
+        auto_lock_new,
     })?;
     ok(&json!({ "monitor": monitor }))
 }
@@ -779,9 +791,81 @@ async fn rules_apply(State(app): AppState, body: Bytes) -> ApiResult {
     let map = object(&body)?;
     let mode = WriteMode::parse(string(&map, "mode")?)?;
     let expected = string(&map, "expected_snapshot")?;
-    let mut request = app.lock_plan(expected)?;
+    let scope = crate::app::parity::Scope::parse(map.get("scope").and_then(Value::as_str))?;
+    let mut request = app.lock_plan_scoped(expected, scope)?;
     request.mode = mode;
     write_accepted(&app.start_write(request).await?)
+}
+
+async fn inventory_unlock_all(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let mode = WriteMode::parse(string(&map, "mode")?)?;
+    let expected = string(&map, "expected_snapshot")?;
+    let scope = crate::app::parity::Scope::parse(map.get("scope").and_then(Value::as_str))?;
+    let mut request = app.unlock_all_plan(expected, scope)?;
+    request.mode = mode;
+    write_accepted(&app.start_write(request).await?)
+}
+
+async fn inventory_export(State(app): AppState, uri: Uri) -> ApiResult {
+    let mut scope = crate::app::parity::Scope::All;
+    let mut format = "json".to_owned();
+    for pair in uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        match decode_component(raw_key)?.as_str() {
+            "scope" => {
+                scope = crate::app::parity::Scope::parse(Some(&decode_component(raw_value)?))?
+            }
+            "format" => format = decode_component(raw_value)?,
+            _ => {}
+        }
+    }
+    let (content_type, body) = app.export_items(scope, &format)?;
+    let filename = if format == "csv" {
+        "items.csv"
+    } else {
+        "items.json"
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&content_type).map_err(|e| AppError::Internal(e.to_string()))?,
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(body))
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+async fn ledger(State(app): AppState, uri: Uri) -> ApiResult {
+    let mut kind: Option<String> = None;
+    let mut limit = 200usize;
+    for pair in uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        match decode_component(raw_key)?.as_str() {
+            "kind" => kind = Some(decode_component(raw_value)?),
+            "limit" => {
+                limit = decode_component(raw_value)?
+                    .parse()
+                    .map_err(|_| AppError::InvalidRequest("limit 应为正整数".to_owned()))?;
+            }
+            _ => {}
+        }
+    }
+    ok(&app.ledger_query(kind.as_deref(), limit))
 }
 
 async fn receipts(State(app): AppState, uri: Uri) -> ApiResult {
