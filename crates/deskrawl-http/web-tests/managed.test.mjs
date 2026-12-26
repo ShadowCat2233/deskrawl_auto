@@ -5,7 +5,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  DEEP_STATUS_LABELS,
+  STOP_TEXT,
   awaitRemainingMinutes,
+  deepRiskySettings,
   executorStatusText,
   isActive,
   itemText,
@@ -185,5 +188,248 @@ describe("texts", () => {
       "结果：达到轮数上限",
       "本次已完成 2 轮，累计 5 轮",
     ]);
+  });
+});
+
+const LEGACY_INPUTS = {
+  action: "deposit",
+  rarity: "",
+  auto_execute: false,
+  timeout: "10",
+  cycles: "0",
+  budget: "30",
+};
+
+function buildDeep(extraDeep = {}, extraTop = {}) {
+  const deep = {
+    enabled: false,
+    strategy: "single_map",
+    primary_map_id: "Map_Forest_01",
+    ...extraDeep,
+  };
+  return settingsFromInputs({ ...LEGACY_INPUTS, ...extraTop, deep });
+}
+
+describe("M13 deep statuses and actions", () => {
+  it("provides Chinese labels for all 9 new statuses", () => {
+    const expected = {
+      stabilizing: "切场稳定确认中",
+      entering_map: "进入目标关卡中",
+      in_combat: "刷图进行中",
+      advancing_mythic: "神话裂隙推进中",
+      recovering_death: "死亡恢复中",
+      returning_town: "主动回城中",
+      town_native_prep: "回城原生整理中",
+      unlocking_batch: "清理批次临时锁定中",
+      reconnecting: "断线自动重连中",
+    };
+    for (const [key, label] of Object.entries(expected)) {
+      assert.equal(DEEP_STATUS_LABELS[key], label);
+      assert.equal(managedStatusText(key), label);
+    }
+    assert.equal(STOP_TEXT.returned_to_town, "已回城整理后停止");
+    assert.ok(
+      stateLines({ stop: "returned_to_town", reason: null, cycles: 2, rounds: 3 }).includes("结果：已回城整理后停止"),
+    );
+  });
+
+  it("returns active action flags for all 9 new statuses", () => {
+    for (const status of Object.keys(DEEP_STATUS_LABELS)) {
+      assert.equal(isActive(status), true);
+      const a = managedActions({ status });
+      assert.deepEqual(
+        {
+          canRun: a.canRun,
+          canPause: a.canPause,
+          canStop: a.canStop,
+          canEdit: a.canEdit,
+          hotReload: a.hotReload,
+          canReset: a.canReset,
+        },
+        { canRun: false, canPause: true, canStop: true, canEdit: true, hotReload: true, canReset: false },
+      );
+    }
+  });
+});
+
+describe("M13 settingsFromInputs deep serialization", () => {
+  it("keeps legacy output unchanged when deep is not passed", () => {
+    const { settings, errors } = settingsFromInputs(LEGACY_INPUTS);
+    assert.deepEqual(errors, []);
+    assert.equal("deep" in settings, false);
+    assert.deepEqual(Object.keys(settings).sort(), [
+      "action",
+      "auto_execute",
+      "await_timeout_minutes",
+      "max_cycles",
+      "salvage_rarity",
+      "time_budget_minutes",
+    ]);
+  });
+
+  it("produces safe defaults when deep is empty", () => {
+    const { settings, errors } = buildDeep();
+    assert.deepEqual(errors, []);
+    const d = settings.deep;
+    assert.equal(d.enabled, false);
+    assert.equal(d.strategy, "single_map");
+    assert.equal(d.auto_open_chests, false);
+    assert.equal(d.auto_reconnect, false);
+    assert.equal(d.reconnect_mode, null);
+    assert.equal(d.reconnect_slot_index, null);
+    assert.equal(d.equip_upgrade.enabled, false);
+    assert.equal(d.equip_upgrade.min_power_gain, 1);
+    assert.deepEqual(d.equip_upgrade.skip_slots, []);
+    assert.equal(d.disposition.enabled, false);
+    assert.equal(d.disposition.common, "keep");
+    assert.equal(d.disposition.divine, "keep");
+    assert.equal(d.disposition.overflow_policy, "pause");
+    assert.equal(d.pickup_ground, true);
+    assert.equal(d.carriage_collect, true);
+  });
+
+  it("parses a complete valid deep configuration and trims map ids", () => {
+    const { settings, errors } = buildDeep(
+      {
+        enabled: true,
+        strategy: "dual_map",
+        primary_map_id: "  Map_A_1 ",
+        secondary_map_id: "Map_B-2",
+        target_difficulty: "Nightmare",
+        runs_per_difficulty: "4",
+        priority: "world_boss_first",
+        mythic_start_tier: "3",
+        mythic_max_tier: "12",
+        mythic_town_every_runs: "0",
+        death_policy: "retreat_town",
+        wave_stall_seconds: "0",
+        pickup_in_field: true,
+        auto_open_chests: true,
+        chest_interval_ms: "500",
+        equip_upgrade: {
+          enabled: true,
+          min_power_gain: "2.5",
+          skip_slots: "Ring2, Boots",
+          legendary_classes: ["Fighter"],
+          require_counted_affixes: false,
+        },
+        disposition: { enabled: true, common: "deposit", rare: "salvage", divine: "deposit", overflow_policy: "deposit_only" },
+        stop_after_return_town: true,
+        auto_reconnect: true,
+        reconnect_mode: "Local",
+        reconnect_slot_index: "2",
+      },
+      { auto_execute: true },
+    );
+    assert.deepEqual(errors, []);
+    const d = settings.deep;
+    assert.equal(d.primary_map_id, "Map_A_1");
+    assert.equal(d.secondary_map_id, "Map_B-2");
+    assert.equal(d.target_difficulty, "Nightmare");
+    assert.equal(d.runs_per_difficulty, 4);
+    assert.equal(d.mythic_start_tier, 3);
+    assert.equal(d.mythic_max_tier, 12);
+    assert.equal(d.wave_stall_seconds, 0);
+    assert.deepEqual(d.equip_upgrade.skip_slots, ["Ring2", "Boots"]);
+    assert.deepEqual(d.equip_upgrade.legendary_classes, ["Fighter"]);
+    assert.equal(d.equip_upgrade.min_power_gain, 2.5);
+    assert.equal(d.disposition.common, "deposit");
+    assert.equal(d.disposition.divine, "deposit");
+    assert.equal(d.reconnect_mode, "Local");
+    assert.equal(d.reconnect_slot_index, 2);
+    assert.equal(deepRiskySettings(settings), true);
+  });
+
+  it("deepRiskySettings only true when deep enabled and an auto feature on", () => {
+    assert.equal(deepRiskySettings(buildDeep().settings), false);
+    assert.equal(deepRiskySettings(buildDeep({ enabled: true }).settings), false);
+    assert.equal(
+      deepRiskySettings(buildDeep({ enabled: false, auto_open_chests: true }, { auto_execute: true }).settings),
+      false,
+    );
+    assert.equal(deepRiskySettings(buildDeep({ enabled: true }, { auto_execute: true }).settings), true);
+    assert.equal(deepRiskySettings(buildDeep({ enabled: true, auto_reconnect: true }).settings), true);
+    assert.equal(deepRiskySettings(buildDeep({ enabled: true, auto_open_chests: true }).settings), true);
+    assert.equal(
+      deepRiskySettings(buildDeep({ enabled: true, equip_upgrade: { enabled: true } }).settings),
+      true,
+    );
+    assert.equal(
+      deepRiskySettings(buildDeep({ enabled: true, disposition: { enabled: true } }).settings),
+      true,
+    );
+  });
+});
+
+describe("M13 deep validation rejections", () => {
+  it("rejects divine bucket sell or salvage", () => {
+    assert.ok(buildDeep({ disposition: { divine: "sell" } }).errors.some((e) => e.includes("神圣品质桶")));
+    assert.ok(buildDeep({ disposition: { divine: "salvage" } }).errors.some((e) => e.includes("神圣品质桶")));
+  });
+
+  it("rejects auto reconnect missing mode, missing slot, out of range slot or lowercase mode", () => {
+    const missingAll = buildDeep({ auto_reconnect: true }).errors.join("\n");
+    assert.match(missingAll, /角色模式/);
+    assert.match(missingAll, /槽位序号/);
+    assert.ok(buildDeep({ auto_reconnect: true, reconnect_mode: "Local" }).errors.some((e) => e.includes("槽位序号")));
+    assert.ok(
+      buildDeep({ auto_reconnect: true, reconnect_mode: "Local", reconnect_slot_index: "" }).errors.some((e) =>
+        e.includes("槽位序号"),
+      ),
+    );
+    assert.ok(
+      buildDeep({ auto_reconnect: true, reconnect_mode: "online", reconnect_slot_index: 0 }).errors.some((e) =>
+        e.includes("区分大小写"),
+      ),
+    );
+    assert.ok(
+      buildDeep({ auto_reconnect: true, reconnect_mode: "Online", reconnect_slot_index: 16 }).errors.some((e) =>
+        e.includes("0–15"),
+      ),
+    );
+  });
+
+  it("rejects dual_map same id or missing required ids when enabled", () => {
+    const same = buildDeep({ enabled: true, strategy: "dual_map", primary_map_id: "Same_1", secondary_map_id: "Same_1" });
+    assert.ok(same.errors.some((e) => e.includes("不能相同")));
+    const missingSecondary = buildDeep({
+      enabled: true,
+      strategy: "dual_map",
+      primary_map_id: "Map_A",
+      secondary_map_id: "",
+    });
+    assert.ok(missingSecondary.errors.some((e) => e.includes("副地图 ID")));
+    const missingPrimary = buildDeep({ enabled: true, strategy: "single_map", primary_map_id: "  " });
+    assert.ok(missingPrimary.errors.some((e) => e.includes("主地图 ID 必填")));
+    // 关闭总开关时不强制策略地图必填。
+    assert.deepEqual(buildDeep({ enabled: false, primary_map_id: "" }).errors, []);
+  });
+
+  it("rejects illegal map id characters", () => {
+    for (const bad of ["map.id", "map id", "../x", "中文图", "a/b"]) {
+      assert.ok(buildDeep({ primary_map_id: bad }).errors.some((e) => e.includes("地图 ID")), bad);
+    }
+    assert.ok(buildDeep({ primary_map_id: "x".repeat(65) }).errors.some((e) => e.includes("地图 ID")));
+  });
+
+  it("rejects min_power_gain NaN, Infinity, negative and over-limit", () => {
+    for (const bad of ["abc", "", "NaN", "Infinity", "-1", "100001"]) {
+      const { errors } = buildDeep({ equip_upgrade: { min_power_gain: bad } });
+      assert.ok(errors.some((e) => e.includes("最小提升战力")), `${bad} -> ${JSON.stringify(errors)}`);
+    }
+  });
+
+  it("rejects mythic max tier below start tier and invalid wave stall", () => {
+    assert.ok(buildDeep({ mythic_start_tier: 10, mythic_max_tier: 5 }).errors.some((e) => e.includes("上限层数")));
+    assert.ok(buildDeep({ mythic_start_tier: 0 }).errors.some((e) => e.includes("起始层数")));
+    assert.ok(buildDeep({ wave_stall_seconds: 15 }).errors.some((e) => e.includes("波次停滞")));
+  });
+
+  it("rejects NaN integers and duplicate skip slots", () => {
+    assert.ok(buildDeep({ runs_per_difficulty: "abc" }).errors.some((e) => e.includes("每难度局数")));
+    assert.ok(buildDeep({ stabilize_samples: 6 }).errors.some((e) => e.includes("稳定采样数")));
+    assert.ok(
+      buildDeep({ equip_upgrade: { skip_slots: "Ring1,Ring1" } }).errors.some((e) => e.includes("重复")),
+    );
   });
 });

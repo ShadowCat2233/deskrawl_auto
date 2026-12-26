@@ -581,6 +581,74 @@ impl FarmRuntime {
             }),
         }
     }
+
+    /// 只读当前激活地图的原生资产键：复用已验证/缓存的 `m_CachedPtr` SSO 名称偏移，
+    /// 并要求该名称属于当前全地图资产名集合（不属于时视为非有效地图资产键返回 `None`）。
+    pub(crate) fn active_map_asset_key(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        offsets: &RuntimeOffsets,
+    ) -> Result<Option<String>, GameError> {
+        let layout = self
+            .layout
+            .as_ref()
+            .map_err(|detail| aux(WHAT, detail.clone()))?;
+        let gm_obj = singleton_object(mem, offsets, &layout.gm, &layout.checks.gm)?;
+        let area_obj = singleton_object(mem, offsets, &layout.area, &layout.checks.area)?;
+        if gm_obj == 0 || area_obj == 0 {
+            return Ok(None);
+        }
+        let map_ptrs: Vec<u64> = match area_obj {
+            0 => Vec::new(),
+            _ => {
+                let arr_ptr = read_u64_at(mem, area_obj + layout.area_maps)?;
+                read_ref_array(mem, offsets, arr_ptr, MAX_MAPS)?
+                    .into_iter()
+                    .filter(|p| *p != 0)
+                    .collect()
+            }
+        };
+        if map_ptrs.is_empty() {
+            return Ok(None);
+        }
+        let mut name_off = *FarmCaches::lock(&self.caches.name_offset);
+        let mut map_names: HashMap<u64, Option<String>> = HashMap::new();
+        if let Some(off) = name_off {
+            for m in &map_ptrs {
+                if let Some(n) = map_native_name(mem, Some(off), layout.cached_ptr_offset, *m)? {
+                    map_names.insert(*m, Some(n));
+                }
+            }
+            if map_names.is_empty() {
+                FarmCaches::lock(&self.caches.name_offset).take();
+                name_off = None;
+            }
+        }
+        if name_off.is_none()
+            && let Some(off) = detect_name_offset(mem, offsets, layout, &map_ptrs, &self.caches)?
+        {
+            *FarmCaches::lock(&self.caches.name_offset) = Some(off);
+            name_off = Some(off);
+            for m in &map_ptrs {
+                if let Some(n) = map_native_name(mem, Some(off), layout.cached_ptr_offset, *m)? {
+                    map_names.insert(*m, Some(n));
+                }
+            }
+        }
+        let Some(name_off) = name_off else {
+            return Ok(None);
+        };
+        let active_obj = read_u64_at(mem, gm_obj + layout.gm_active_map)?;
+        let Some(active_name) =
+            map_native_name(mem, Some(name_off), layout.cached_ptr_offset, active_obj)?
+        else {
+            return Ok(None);
+        };
+        let in_set = map_names
+            .values()
+            .any(|n| n.as_deref() == Some(active_name.as_str()));
+        Ok(in_set.then_some(active_name))
+    }
 }
 
 fn reason_of(err: &GameError) -> String {

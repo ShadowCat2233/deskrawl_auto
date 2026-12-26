@@ -42,6 +42,7 @@ impl FakeExecutor {
             returned_b: b,
             main_thread_ok: true,
             armed: true,
+            managed_armed: false,
             callback_thread_id: 100,
             window_thread_id: 100,
             elapsed_us: 42,

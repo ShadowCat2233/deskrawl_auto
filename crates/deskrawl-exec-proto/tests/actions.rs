@@ -333,7 +333,7 @@ fn arm_payload_round_trips() {
     let payload = arm_payload();
     assert_eq!(payload.adapter_id, ADAPTER_ID);
     let json = payload.encode().unwrap();
-    assert!(json.len() <= 3068);
+    assert!(json.len() <= deskrawl_exec_proto::layout::PAYLOAD_MAX_JSON);
     assert_eq!(ArmPayload::decode(&json).unwrap(), payload);
 }
 
@@ -522,7 +522,10 @@ fn arm_payload_decode_rejects_unknown_fields_and_bad_entries() {
         Err(ProtoError::Actions(ActionsError::EntryCount(2)))
     ));
     assert!(matches!(
-        ArmPayload::decode(&vec![b' '; 3069]),
+        ArmPayload::decode(&vec![
+            b' ';
+            deskrawl_exec_proto::layout::PAYLOAD_MAX_JSON + 1
+        ]),
         Err(ProtoError::PayloadTooLarge { .. })
     ));
 }

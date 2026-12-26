@@ -9,7 +9,11 @@ use deskrawl_exec_proto::{
     component_respond,
 };
 
-use crate::arm::{ArmCheckError, check_entries, check_move_entries, check_payload, check_reads};
+use crate::arm::{
+    ArmCheckError, check_entries, check_managed_payload, check_move_entries, check_payload,
+    check_reads,
+};
+use crate::managed::run_native;
 use crate::runtime::{Arg, Il2cppRuntime, InvokeResult, Platform, ReturnKind, Value};
 use crate::state::{ExecutorState, ThreadRecord};
 
@@ -147,8 +151,9 @@ pub fn handle_request(
     let response = match executed {
         Ok(r) => r,
         Err(payload) => {
-            // 执行到一半的状态不可信：清除启用状态，之后必须重新 Arm。
+            // 执行到一半的状态不可信：清除全部启用状态，之后必须重新 Arm。
             guard.0.armed = None;
+            guard.0.managed = None;
             panic_response(&payload, guard.0.threads)
         }
     };
@@ -295,6 +300,23 @@ fn execute(
                 threads,
                 &mut response,
             ),
+            Command::ArmManaged(payload) => {
+                if !threads.ok {
+                    Outcome::Refused(RefusedReason::ThreadMismatch)
+                } else {
+                    // 原子替换：只有完整核对通过才替换 state.managed；失败保持原集合不变。
+                    match check_managed_payload(payload, request.adapter_digest, rt, platform) {
+                        Ok(set) => {
+                            state.managed = Some(set);
+                            Outcome::Ok
+                        }
+                        Err(e) => {
+                            response.exception = Some(e.to_string());
+                            Outcome::Refused(RefusedReason::ArmCheckFailed)
+                        }
+                    }
+                }
+            }
             // 卸载不调用游戏方法；状态由调用方在写响应前清除，映射在返回后释放。
             Command::Unload => Outcome::Ok,
             Command::MoveSlot {
@@ -311,10 +333,23 @@ fn execute(
                 threads,
                 &mut response,
             ),
+            Command::PickupGround { .. }
+            | Command::CarriageCollect { .. }
+            | Command::OpenNextChest { .. }
+            | Command::ReturnTown { .. }
+            | Command::EnterMap { .. }
+            | Command::SetDifficulty { .. }
+            | Command::EquipItem { .. }
+            | Command::MythicAdvance { .. }
+            | Command::RecoverDeath { .. }
+            | Command::ReconnectSlot { .. } => {
+                managed_native(&request.command, claimed, rt, state, threads, &mut response)
+            }
         }
     };
     response.outcome = outcome;
     response.armed = state.armed.is_some() && !matches!(request.command, Command::Unload);
+    response.managed_armed = state.managed.is_some() && !matches!(request.command, Command::Unload);
     let elapsed = platform.monotonic_us().saturating_sub(started);
     response.elapsed_us = u32::try_from(elapsed).unwrap_or(u32::MAX);
     response
@@ -328,6 +363,18 @@ fn probe(
 ) -> Outcome {
     if !threads.ok {
         return Outcome::Refused(RefusedReason::ThreadMismatch);
+    }
+    // 托管槽独立复核：存在时完整重核对，失败清除托管槽。
+    if let Some(m) = state.managed.as_ref() {
+        let payload = m.payload.clone();
+        let digest = m.adapter_digest;
+        match check_managed_payload(&payload, digest, rt, platform) {
+            Ok(set) => state.managed = Some(set),
+            Err(_) => {
+                state.managed = None;
+                return Outcome::Refused(RefusedReason::ArmCheckFailed);
+            }
+        }
     }
     let Some(armed) = &state.armed else {
         return Outcome::Ok;
@@ -554,4 +601,28 @@ fn count_outcome(n: i32) -> Outcome {
         n if n > 0 => Outcome::Ok,
         _ => Outcome::Unknown,
     }
+}
+
+/// M13 托管原生命令统一入口：未启用托管槽返回 `NotArmed`。
+fn managed_native(
+    command: &Command,
+    claimed: &Claimed,
+    rt: &mut dyn Il2cppRuntime,
+    state: &ExecutorState,
+    threads: ThreadCheck,
+    response: &mut Response,
+) -> Outcome {
+    let request = &claimed.request;
+    let Some(set) = state.managed.as_ref() else {
+        return Outcome::Refused(RefusedReason::NotArmed);
+    };
+    run_native(
+        command,
+        request.adapter_digest,
+        request.expected_signature,
+        rt,
+        set,
+        threads.ok,
+        response,
+    )
 }

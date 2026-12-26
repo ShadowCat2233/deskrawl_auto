@@ -31,6 +31,7 @@ use crate::settings::{MonitorSettings, Settings, WindowSettings};
 mod farm;
 pub use farm::FarmQuery;
 mod managed;
+mod native;
 mod steam;
 mod storage;
 mod update;
@@ -264,6 +265,10 @@ pub struct App {
     farm: Mutex<farm::FarmAppState>,
     /// 刷图后台采样循环是否已启动（保证只启动一次）。
     farm_sampler_started: AtomicBool,
+    /// M13 长驻原生执行器会话缓存（`App::begin("executor")` 串行化下复用）。
+    native_session: Mutex<native::NativeSessionCache>,
+    /// M13 原生观察用枚举常量表与地图 5 秒 TTL 缓存（独立锁，避免被 `send` 阻塞）。
+    native_meta: Mutex<native::NativeMetaCache>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -443,6 +448,8 @@ impl App {
             network_off,
             farm: Mutex::new(farm_state),
             farm_sampler_started: AtomicBool::new(false),
+            native_session: Mutex::new(native::NativeSessionCache::default()),
+            native_meta: Mutex::new(native::NativeMetaCache::default()),
         }))
     }
 

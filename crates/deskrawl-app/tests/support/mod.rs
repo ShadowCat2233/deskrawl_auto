@@ -300,6 +300,10 @@ pub struct FakeBackend {
     pub unknown_slot: AtomicBool,
     /// 当前区域；`None` 为城镇。
     pub area: Mutex<Option<String>>,
+    /// 覆盖 `game_state().portal_casting`（M13 原生入图忙检查测试用）。
+    pub portal_casting: Mutex<Option<bool>>,
+    /// 覆盖 `game_state().scene_switch_busy`（M13 原生入图忙检查测试用）。
+    pub scene_switch_busy: Mutex<Option<bool>>,
     /// 读取游戏状态失败的原因。
     pub state_error: Mutex<Option<String>>,
     /// 模拟用户在游戏中处理掉的背包格子（批量操作后不再出现在快照中）。
@@ -620,6 +624,8 @@ impl GameBackend for FakeBackend {
                     .clone()
                     .unwrap_or_else(|| "Town".to_owned()),
             ),
+            portal_casting: *self.portal_casting.lock().unwrap(),
+            scene_switch_busy: *self.scene_switch_busy.lock().unwrap(),
             ..GameStatus::default()
         })
     }

@@ -17,6 +17,9 @@ use crate::backend::{
     BulkMode, BulkOutcome, BulkRequest, BulkResult, ExecutorStatus, LockOutcome, LockRequest,
     LockResult, ManagedBackend, ManagedError, Now, Observation,
 };
+use crate::deep::types::{
+    EquippedSummary, MapCandidateLite, NativeAction, NativeRequest, NativeResult,
+};
 use crate::plan::{PLAYING_STATE, TOWN_AREA, inventory_signature};
 use crate::settings::BulkAction;
 
@@ -44,6 +47,8 @@ pub struct SimSlot {
     pub protected: bool,
     /// 分配给战斗自动化的消耗品（存入跳过）。
     pub combat: bool,
+    /// 物品装备部位（`EquipSlotType` 数值；默认 1，原生换装模拟可调整）。
+    pub equip_slot: i32,
 }
 
 impl SimSlot {
@@ -58,6 +63,7 @@ impl SimSlot {
             count: 1,
             protected: false,
             combat: false,
+            equip_slot: 1,
         }
     }
 
@@ -72,6 +78,7 @@ impl SimSlot {
             count,
             protected: false,
             combat: false,
+            equip_slot: 0,
         }
     }
 
@@ -86,6 +93,13 @@ impl SimSlot {
     #[must_use]
     pub fn combat(mut self) -> Self {
         self.combat = true;
+        self
+    }
+
+    /// 设置装备部位类型值（原生模拟测试用）。
+    #[must_use]
+    pub fn with_equip_slot(mut self, slot_type_value: i32) -> Self {
+        self.equip_slot = slot_type_value;
         self
     }
 }
@@ -233,6 +247,77 @@ pub struct SimGame {
     pub next_exec_fault: Option<ExecFault>,
     /// 自动执行记录。
     pub performs: Vec<SimPerform>,
+    /// M13 原生模拟模式开关（默认 false：旧测试的 `GameStatus` 形状完全不变）。
+    pub native_mode: bool,
+    /// 地图候选列表（供 `Observation.maps`）。
+    pub maps: Vec<MapCandidateLite>,
+    /// `WorldDifficulty` 常量表。
+    pub world_difficulties: Vec<(String, i64)>,
+    /// `EquipSlotId` 常量表。
+    pub equip_slot_ids: Vec<(String, i64)>,
+    /// `HeroClass` 常量表。
+    pub hero_classes: Vec<(String, i64)>,
+    /// `CharacterMode` 常量表。
+    pub character_modes: Vec<(String, i64)>,
+    /// 当前地图资产键。
+    pub sim_active_map_key: Option<String>,
+    /// 剩余传送读条毫秒数（>0 时 `portal_casting` 为 true）。
+    pub portal_casting_ms_remaining: u64,
+    /// `ReturnTown` 正常回城是否产生一段读条（毫秒，默认 0 立即到城镇）。
+    pub return_town_casting_ms: u64,
+    /// 切图忙标志。
+    pub scene_switch_busy: bool,
+    /// 云请求未决标志。
+    pub cloud_pending: bool,
+    /// 当前选中难度常量名。
+    pub selected_difficulty: String,
+    /// 难度上限常量名。
+    pub max_difficulty: String,
+    /// 神话目标层数。
+    pub mythic_target_tier: i32,
+    /// 在线会话就绪标志。
+    pub cloud_session_ready: bool,
+    /// 普通图完成标志 backing 字段（区别于 `completion_shown`）。
+    pub map_completion_shown: bool,
+    /// 结算完成面板显示（映射到 `GameStatus.completion_shown`）。
+    pub completion_shown_sim: bool,
+    /// 地面掉落数。
+    pub ground_drops_sim: i64,
+    /// 马车真实载货数。
+    pub carriage_items_sim: i64,
+    /// 玩家是否死亡。
+    pub player_dead: bool,
+    /// 模拟可开宝箱数。
+    pub chests_available: i32,
+    /// 当前已穿戴装备摘要。
+    pub equipped: EquippedSummary,
+    /// 原生动作投递记录（按时间顺序）。
+    pub native_calls: Vec<NativeAction>,
+    /// 原生动作结果记录。
+    pub native_results: Vec<NativeResult>,
+    /// 下一次原生投递覆盖结果（一次性故障注入）。
+    pub next_native_result: Option<NativeResult>,
+    /// 按动作 `kind_tag` 排队的连续结果覆盖队列。
+    pub native_faults: BTreeMap<String, std::collections::VecDeque<NativeResult>>,
+    /// 指定地图 `EnterMap` 总是返回特定拒绝标签（直到测试移除该条目）。
+    pub refuse_enter_map_ids: BTreeMap<String, String>,
+    /// 背包满时地面拾取无进展开关。
+    pub ground_pickup_blocked: bool,
+    /// 重连后停留在主菜单不进入游戏（模拟加载未完成超时）。
+    pub reconnect_never_playing: bool,
+    /// 有效角色槽位下标范围（默认 0..4）。
+    pub valid_slot_count: u32,
+}
+
+fn default_equip_slot_ids() -> Vec<(String, i64)> {
+    [
+        "Weapon", "Helm", "Chest", "Pants", "Boots", "Belt", "Ring1", "Ring2", "Necklace",
+        "Shoulder", "Gloves", "Back", "Minion",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, n)| (n.to_owned(), i as i64))
+    .collect()
 }
 
 /// 模拟的枚举目录。
@@ -262,6 +347,60 @@ pub fn sim_catalog() -> EnumCatalog {
     );
     catalog.insert(EnumKind::Stat, list(&[("StatMight", 1)]));
     catalog.insert(EnumKind::ModifierKind, list(&[("ModFlat", 0)]));
+    catalog
+}
+
+/// M13 原生模拟专用枚举目录（采用游戏真实风格的未混淆常量名，且 `ModifierKind` 为 `Flat` 以支持参考分计算）。
+pub fn sim_native_catalog() -> EnumCatalog {
+    let mut catalog = EnumCatalog::new();
+    let list = |items: &[(&str, i64)]| -> Vec<(String, i64)> {
+        items.iter().map(|(n, v)| ((*n).to_owned(), *v)).collect()
+    };
+    catalog.insert(
+        EnumKind::ItemType,
+        list(&[("Equipment", 1), ("Consumable", 2), ("RandomEquipment", 4)]),
+    );
+    catalog.insert(
+        EnumKind::EquipSlot,
+        list(&[
+            ("None", 0),
+            ("Weapon", 1),
+            ("Helm", 2),
+            ("Chest", 3),
+            ("Pants", 4),
+            ("Boots", 5),
+            ("Belt", 6),
+            ("Ring", 7),
+            ("Necklace", 8),
+            ("Gloves", 9),
+            ("Shoulder", 10),
+            ("Back", 11),
+            ("Minion", 12),
+        ]),
+    );
+    catalog.insert(
+        EnumKind::Rarity,
+        list(&[
+            ("Common", 0),
+            ("Uncommon", 1),
+            ("Rare", 2),
+            ("Legendary", 3),
+            ("Divine", 4),
+        ]),
+    );
+    catalog.insert(
+        EnumKind::HeroClass,
+        list(&[
+            ("None", 0),
+            ("Barbarian", 1),
+            ("Mage", 2),
+            ("Hunter", 4),
+            ("Monk", 8),
+            ("All", 15),
+        ]),
+    );
+    catalog.insert(EnumKind::Stat, list(&[("WeaponDamage", 1)]));
+    catalog.insert(EnumKind::ModifierKind, list(&[("Flat", 0)]));
     catalog
 }
 
@@ -319,6 +458,50 @@ impl Default for SimGame {
             bulk_applied_before: true,
             next_exec_fault: None,
             performs: Vec::new(),
+            native_mode: false,
+            maps: Vec::new(),
+            world_difficulties: vec![
+                ("Normal".to_owned(), 0),
+                ("Nightmare".to_owned(), 1),
+                ("Inferno1".to_owned(), 2),
+            ],
+            equip_slot_ids: default_equip_slot_ids(),
+            hero_classes: vec![
+                ("None".to_owned(), 0),
+                ("Barbarian".to_owned(), 1),
+                ("Mage".to_owned(), 2),
+                ("Hunter".to_owned(), 4),
+                ("Monk".to_owned(), 8),
+                ("All".to_owned(), 15),
+            ],
+            character_modes: vec![("Local".to_owned(), 0), ("Online".to_owned(), 1)],
+            sim_active_map_key: None,
+            portal_casting_ms_remaining: 0,
+            return_town_casting_ms: 0,
+            scene_switch_busy: false,
+            cloud_pending: false,
+            selected_difficulty: "Normal".to_owned(),
+            max_difficulty: "Inferno1".to_owned(),
+            mythic_target_tier: 0,
+            cloud_session_ready: true,
+            map_completion_shown: false,
+            completion_shown_sim: false,
+            ground_drops_sim: 0,
+            carriage_items_sim: 0,
+            player_dead: false,
+            chests_available: 0,
+            equipped: EquippedSummary {
+                slots: Vec::new(),
+                hero_class: Some(1),
+            },
+            native_calls: Vec::new(),
+            native_results: Vec::new(),
+            next_native_result: None,
+            native_faults: BTreeMap::new(),
+            refuse_enter_map_ids: BTreeMap::new(),
+            ground_pickup_blocked: false,
+            reconnect_never_playing: false,
+            valid_slot_count: 4,
         }
     }
 }
@@ -429,7 +612,7 @@ impl SimGame {
                 item: Some(ItemDef {
                     asset: Some(s.asset.clone()),
                     item_type: if s.uid.is_some() { 1 } else { 2 },
-                    equip_slot: i32::from(s.uid.is_some()),
+                    equip_slot: s.equip_slot,
                     base_rarity: s.rarity,
                     class_mask: 1,
                     max_stack: if s.uid.is_some() { 1 } else { 99 },
@@ -634,6 +817,11 @@ impl ManagedBackend for SimGame {
 
     fn observe(&mut self) -> Result<Observation, ManagedError> {
         self.clock_ms += self.step_ms;
+        if self.portal_casting_ms_remaining > 0 {
+            self.portal_casting_ms_remaining = self
+                .portal_casting_ms_remaining
+                .saturating_sub(self.step_ms);
+        }
         if let Some(error) = self.next_observe_error.take() {
             return Err(error);
         }
@@ -649,20 +837,53 @@ impl ManagedBackend for SimGame {
                 saving: self.saving,
                 dirty: Some(false),
             }),
-            status: GameStatus {
-                game_state: Some(self.game_state.clone()),
-                area: Some(self.area.clone()),
-                ..GameStatus::default()
+            status: {
+                let mut gs = GameStatus {
+                    game_state: Some(self.game_state.clone()),
+                    area: Some(self.area.clone()),
+                    ..GameStatus::default()
+                };
+                if self.native_mode {
+                    gs.active_map_key = self.sim_active_map_key.clone();
+                    gs.portal_casting = Some(self.portal_casting_ms_remaining > 0);
+                    gs.scene_switch_busy = Some(self.scene_switch_busy);
+                    gs.cloud_pending = Some(self.cloud_pending);
+                    gs.selected_difficulty = Some(self.selected_difficulty.clone());
+                    gs.max_difficulty = Some(self.max_difficulty.clone());
+                    gs.mythic_target_tier = Some(self.mythic_target_tier);
+                    gs.cloud_session_ready = Some(self.cloud_session_ready);
+                    gs.map_completion_shown = Some(self.map_completion_shown);
+                    gs.completion_shown = Some(self.completion_shown_sim);
+                    gs.ground_drops = Some(self.ground_drops_sim);
+                    gs.carriage_items = Some(self.carriage_items_sim);
+                    gs.player = Some(if self.player_dead { "Dead" } else { "Running" }.to_owned());
+                    gs.run_active = Some(self.area != TOWN_AREA);
+                }
+                gs
             },
             snapshot: match &self.snapshot_error {
                 Some(reason) => Err(reason.clone()),
                 None => Ok(self.snapshot()),
             },
             rules: self.rules.clone(),
-            catalog: sim_catalog(),
+            catalog: if self.native_mode {
+                sim_native_catalog()
+            } else {
+                sim_catalog()
+            },
             item_catalog: None,
             write_refusal: self.write_refusal(),
             applied_before: self.applied_before,
+            equipment: if self.native_mode {
+                Some(self.equipped.clone())
+            } else {
+                None
+            },
+            maps: self.maps.clone(),
+            world_difficulties: self.world_difficulties.clone(),
+            equip_slot_ids: self.equip_slot_ids.clone(),
+            hero_classes: self.hero_classes.clone(),
+            character_modes: self.character_modes.clone(),
         })
     }
 
@@ -764,6 +985,27 @@ impl ManagedBackend for SimGame {
 
     fn bulk_applied_before(&self) -> bool {
         self.bulk_applied_before
+    }
+
+    fn perform_native(&mut self, request: &NativeRequest) -> Result<NativeResult, ManagedError> {
+        self.native_calls.push(request.action.clone());
+        if let Some(r) = self.next_native_result.take() {
+            self.native_results.push(r.clone());
+            return Ok(r);
+        }
+        if let Some(q) = self.native_faults.get_mut(request.action.kind_tag())
+            && let Some(r) = q.pop_front()
+        {
+            self.native_results.push(r.clone());
+            return Ok(r);
+        }
+        let r = self.simulate_native(&request.action);
+        self.native_results.push(r.clone());
+        Ok(r)
+    }
+
+    fn equipment_summary(&mut self) -> Result<Option<EquippedSummary>, ManagedError> {
+        Ok(Some(self.equipped.clone()))
     }
 }
 
@@ -873,5 +1115,233 @@ impl Fault {
         game.write_blocker = None;
         game.next_lock_fault = None;
         game.next_observe_error = None;
+    }
+}
+
+impl SimGame {
+    fn sim_r(&self, outcome: crate::BulkOutcome, returned: Option<(i32, i32)>) -> NativeResult {
+        let _ = self;
+        NativeResult {
+            outcome,
+            returned,
+            receipt: format!("sim-native-{}", self.native_results.len() + 1),
+            ..NativeResult::default()
+        }
+    }
+
+    fn simulate_native(&mut self, action: &NativeAction) -> NativeResult {
+        use crate::deep::types::EquippedSummarySlot;
+        let clock = self.clock_ms;
+        let mut r = match action {
+            NativeAction::ReturnTown { cancel } => {
+                if *cancel {
+                    self.portal_casting_ms_remaining = 0;
+                    let mut rr = self.sim_r(crate::BulkOutcome::Ok, Some((1, 0)));
+                    rr.receipt = format!("sim-native-{clock}");
+                    rr
+                } else if self.area == TOWN_AREA && self.portal_casting_ms_remaining == 0 {
+                    self.sim_r(crate::BulkOutcome::NoOp, Some((0, 0)))
+                } else {
+                    self.area = TOWN_AREA.to_owned();
+                    self.portal_casting_ms_remaining = self.return_town_casting_ms;
+                    self.sim_r(crate::BulkOutcome::Ok, Some((0, 1)))
+                }
+            }
+            NativeAction::EnterMap {
+                map_id,
+                mythic_tier,
+                require_town,
+            } => {
+                if *require_town && self.area != TOWN_AREA {
+                    NativeResult::refused("not_in_town", "当前不在城镇")
+                } else if let Some(kind) = self.refuse_enter_map_ids.get(map_id) {
+                    NativeResult::refused(kind, "目标关卡入场条件不满足或模拟拒绝")
+                } else {
+                    self.game_state = PLAYING_STATE.to_owned();
+                    self.area = "Combat".to_owned();
+                    self.sim_active_map_key = Some(map_id.clone());
+                    self.map_completion_shown = false;
+                    self.completion_shown_sim = false;
+                    self.mythic_target_tier = *mythic_tier as i32;
+                    self.player_dead = false;
+                    self.sim_r(crate::BulkOutcome::Ok, Some((*mythic_tier as i32, 1)))
+                }
+            }
+            NativeAction::SetDifficulty { difficulty } => {
+                let name = self
+                    .world_difficulties
+                    .iter()
+                    .find(|(_, v)| *v == i64::from(*difficulty))
+                    .map(|(n, _)| n.clone());
+                let cur_v = self
+                    .world_difficulties
+                    .iter()
+                    .find(|(n, _)| *n == self.selected_difficulty)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0);
+                let max_v = self
+                    .world_difficulties
+                    .iter()
+                    .find(|(n, _)| *n == self.max_difficulty)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(i64::MAX);
+                match name {
+                    None => NativeResult::refused("difficulty_locked", "目标难度常量不存在"),
+                    Some(_n) if i64::from(*difficulty) > max_v => {
+                        NativeResult::refused("difficulty_locked", "目标难度超出当前可用上限")
+                    }
+                    Some(_n) if i64::from(*difficulty) == cur_v => {
+                        self.sim_r(crate::BulkOutcome::NoOp, Some((*difficulty as i32, 0)))
+                    }
+                    Some(n) => {
+                        self.selected_difficulty = n;
+                        self.sim_r(crate::BulkOutcome::Ok, Some((*difficulty as i32, 1)))
+                    }
+                }
+            }
+            NativeAction::PickupGround { max_pickups } => {
+                if self.ground_drops_sim <= 0 {
+                    self.sim_r(crate::BulkOutcome::NoOp, Some((0, 0)))
+                } else {
+                    let n = self.ground_drops_sim.min(i64::from(*max_pickups));
+                    if !self.ground_pickup_blocked {
+                        self.ground_drops_sim -= n;
+                    }
+                    self.sim_r(crate::BulkOutcome::Ok, Some((n as i32, 0)))
+                }
+            }
+            NativeAction::CarriageCollect { max_collect } => {
+                if self.carriage_items_sim <= 0 {
+                    self.sim_r(crate::BulkOutcome::NoOp, Some((0, 0)))
+                } else {
+                    let n = self.carriage_items_sim.min(i64::from(*max_collect));
+                    if !self.ground_pickup_blocked {
+                        self.carriage_items_sim -= n;
+                    }
+                    self.sim_r(crate::BulkOutcome::Ok, Some((n as i32, 0)))
+                }
+            }
+            NativeAction::OpenNextChest { .. } => {
+                if self.chests_available <= 0 {
+                    self.sim_r(crate::BulkOutcome::NoOp, Some((0, 0)))
+                } else {
+                    self.chests_available -= 1;
+                    let idx = (0..self.inventory_size).find(|i| !self.inventory.contains_key(i));
+                    if let Some(idx) = idx {
+                        let mut s =
+                            SimSlot::gear(&format!("sim-loot-{clock}"), PLAIN, Some(3.0), false);
+                        s.asset = "sim_chest_gear".to_owned();
+                        self.inventory.insert(idx, s);
+                        self.sim_r(crate::BulkOutcome::Ok, Some((idx as i32, 1)))
+                    } else {
+                        self.chests_available += 1;
+                        self.sim_r(crate::BulkOutcome::NoOp, Some((0, 0)))
+                    }
+                }
+            }
+            NativeAction::MythicAdvance { next_tier } => {
+                self.map_completion_shown = false;
+                self.completion_shown_sim = false;
+                if *next_tier {
+                    self.mythic_target_tier += 1;
+                }
+                self.sim_r(crate::BulkOutcome::Ok, Some((self.mythic_target_tier, 1)))
+            }
+            NativeAction::RecoverDeath { retreat } => {
+                if !self.player_dead {
+                    NativeResult::refused("not_dead", "玩家当前未死亡")
+                } else {
+                    self.player_dead = false;
+                    if *retreat {
+                        self.area = TOWN_AREA.to_owned();
+                    } else {
+                        self.area = "Combat".to_owned();
+                        self.map_completion_shown = false;
+                        self.completion_shown_sim = false;
+                    }
+                    self.sim_r(crate::BulkOutcome::Ok, Some((i32::from(*retreat), 1)))
+                }
+            }
+            NativeAction::EquipItem {
+                equip_slot_id,
+                src_index,
+            } => {
+                let div = 4i32;
+                match self.inventory.get(src_index).cloned() {
+                    None => NativeResult::refused("item_not_found", "源背包格为空"),
+                    Some(s) if s.locked || s.count != 1 => {
+                        NativeResult::refused("locked_or_protected", "源格锁定或数量不为 1")
+                    }
+                    Some(s) if s.rarity == div && self.sell_rarities.len() > 2 => {
+                        NativeResult::refused("locked_or_protected", "神圣品质硬排除")
+                    }
+                    Some(s) => {
+                        let old = self
+                            .equipped
+                            .slots
+                            .iter()
+                            .find(|es| es.slot_value == *equip_slot_id as i32)
+                            .cloned();
+                        self.inventory.remove(src_index);
+                        // 构造新穿戴摘要。
+                        let new_es = EquippedSummarySlot {
+                            slot_value: *equip_slot_id as i32,
+                            slot_name: format!("slot-{equip_slot_id}"),
+                            uid: s.uid.clone(),
+                            affixes: vec![deskrawl_core::Affix {
+                                stat: 1,
+                                kind: 0,
+                                value: s.might,
+                            }],
+                        };
+                        if let Some(existing) = self
+                            .equipped
+                            .slots
+                            .iter_mut()
+                            .find(|es| es.slot_value == *equip_slot_id as i32)
+                        {
+                            *existing = new_es;
+                        } else {
+                            self.equipped.slots.push(new_es);
+                        }
+                        if let Some(old_item) = old {
+                            // 旧装放回背包刚清出的源格位置。
+                            let mut old_sim = SimSlot::gear(
+                                old_item.uid.as_deref().unwrap_or("old-item"),
+                                GRAND,
+                                Some(1.0),
+                                false,
+                            );
+                            old_sim.might = old_item.affixes.first().and_then(|a| a.value);
+                            self.inventory.insert(*src_index, old_sim);
+                        }
+                        self.sim_r(crate::BulkOutcome::Ok, Some((*equip_slot_id as i32, 1)))
+                    }
+                }
+            }
+            NativeAction::ReconnectSlot { mode, slot_index } => {
+                if self.game_state != "MainMenu" {
+                    NativeResult::refused("not_main_menu", "当前不在主菜单")
+                } else if *slot_index >= self.valid_slot_count {
+                    NativeResult::refused("item_not_found", "目标角色槽位不存在")
+                } else {
+                    if !self.reconnect_never_playing {
+                        self.game_state = PLAYING_STATE.to_owned();
+                        self.area = TOWN_AREA.to_owned();
+                        let online_val = self
+                            .character_modes
+                            .iter()
+                            .find(|(n, _)| n == "Online")
+                            .map(|(_, v)| *v as i32)
+                            .unwrap_or(1);
+                        self.online = *mode == online_val;
+                        self.player_dead = false;
+                    }
+                    self.sim_r(crate::BulkOutcome::Ok, Some((1, 1)))
+                }
+            }
+        };
+        r.receipt = format!("sim-native-{clock}-{}", self.native_results.len());
+        r
     }
 }

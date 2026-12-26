@@ -10,6 +10,7 @@
 
 mod backend;
 mod bulk;
+mod deep;
 mod machine;
 mod plan;
 mod protection;
@@ -39,4 +40,21 @@ pub use settings::{
     AWAIT_TIMEOUT_RANGE, BulkAction, DEFAULT_AWAIT_TIMEOUT_MINUTES, MANAGED_SCHEMA,
     MAX_CYCLES_LIMIT, MAX_LOCKS_PER_ROUND, MAX_TIME_BUDGET_MINUTES, ManagedDocument,
     ManagedSettings,
+};
+
+pub use deep::disposition::{
+    DEEP_BUCKET_MAX_LOCKS, make_disposition_plan, unlocked_outside_affected,
+};
+pub use deep::equip::{plan_equip_upgrades, relocate_candidate_index};
+pub use deep::settings::{
+    DeathPolicy, DeepSettings, DispositionAction, DispositionSettings, EquipUpgradeSettings,
+    FarmPriority, FarmStrategy, GameEnumTables, OverflowPolicy,
+};
+pub use deep::target::{
+    DIFFICULTY_RETRY_COOLDOWN_MS, PRIORITY_RETRY_COOLDOWN_MS, choose_next_target,
+};
+pub use deep::types::{
+    DeepRuntime, EquipCandidate, EquippedSummary, EquippedSummarySlot, MapCandidateLite,
+    NativeAction, NativeRequest, NativeResult, PendingNative, PendingTarget, TargetDecision,
+    TownAfterIntent,
 };

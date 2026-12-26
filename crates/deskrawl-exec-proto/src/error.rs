@@ -3,7 +3,7 @@ use crate::State;
 /// 共享内存编解码与状态转换的错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtoError {
-    /// 魔数不是 `DKEXEC01`。
+    /// 魔数不是 `DKEXEC02`。
     #[error("魔数不符")]
     BadMagic,
     /// 协议版本不受支持。
@@ -37,6 +37,22 @@ pub enum ProtoError {
         /// 原始值。
         value: u32,
     },
+    /// 命令参数区（`p0..p3`）取值超出该命令允许范围或禁用的参数非 0。
+    #[error("命令种类 {kind} 的参数字段 {field} 值 {value} 不合法")]
+    InvalidParam {
+        /// 命令种类原始值。
+        kind: u32,
+        /// 参数字段名。
+        field: &'static str,
+        /// 原始值。
+        value: u32,
+    },
+    /// `map_id` 长度、字符集或尾部填充不符合规则。
+    #[error("map_id 不合法：{0}")]
+    InvalidMapId(String),
+    /// `ActionsFile` 缺少 `managed` 段，无法构造 `ManagedArmPayload`。
+    #[error("actions.json 缺少 managed 段")]
+    MissingManagedActions,
     /// 状态与命令种类的组合不合法（例如空闲时有命令，或非空闲时没有命令）。
     #[error("状态 {state} 与命令种类 {kind} 的组合不合法")]
     InvalidState {
@@ -215,6 +231,14 @@ pub enum ActionsError {
         /// 简体中文说明。
         message: String,
     },
+    /// `managed` 段校验不合格。
+    #[error("{field}：{message}")]
+    Managed {
+        /// 字段路径，如 `managed.methods[3].method.params`。
+        field: String,
+        /// 简体中文说明。
+        message: String,
+    },
     /// `reads` 中的字段不合格。
     #[error("{field}：{message}")]
     Reads {
@@ -237,6 +261,7 @@ impl ActionsError {
             Self::MoveField { field, .. } => field,
             Self::DuplicateKey { .. } => "key",
             Self::Field { field, .. } | Self::Reads { field, .. } => field,
+            Self::Managed { field, .. } => field.as_str(),
         }
     }
 }

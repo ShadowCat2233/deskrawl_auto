@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
+use crate::deep::settings::DeepSettings;
 use crate::machine::MachineState;
 
 /// `managed` 文档当前 schema。
@@ -60,6 +61,9 @@ pub struct ManagedSettings {
     /// 是否由进程内执行器自动执行批量动作（D-022）。默认 `false`：发布版必须由用户自己打开；
     /// 旧文档没有该字段时按 `false` 读入（`serde(default)`），无需迁移 schema。
     pub auto_execute: bool,
+    /// M13 深度托管扩展设置（默认关闭，旧文档缺失时按默认安全值读入）。
+    #[serde(default)]
+    pub deep: DeepSettings,
 }
 
 impl Default for ManagedSettings {
@@ -71,6 +75,7 @@ impl Default for ManagedSettings {
             max_cycles: 0,
             time_budget_minutes: 0,
             auto_execute: false,
+            deep: DeepSettings::default(),
         }
     }
 }
@@ -102,6 +107,9 @@ impl ManagedSettings {
                 errors.push("action 为 salvage 时必须选择 salvage_rarity".to_owned());
             }
             _ => {}
+        }
+        if let Err(deep_errors) = self.deep.validate() {
+            errors.extend(deep_errors);
         }
         if errors.is_empty() {
             Ok(())

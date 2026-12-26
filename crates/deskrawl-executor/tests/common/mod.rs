@@ -9,6 +9,8 @@
     missing_docs
 )]
 
+pub mod managed_sim;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -133,6 +135,7 @@ pub fn actions() -> ActionsFile {
             },
         ],
         moves: None,
+        managed: None,
         reads: Some(Reads {
             save_busy: SaveBusyRead {
                 class: class_ref("Fixture", "Archivist"),
@@ -249,6 +252,8 @@ pub struct FakeRuntime {
     pub invocations: Vec<(MethodHandle, Option<ObjectHandle>, Vec<Arg>, ReturnKind)>,
     pub panic_on_invoke: bool,
     pub panic_on_resolve: bool,
+    /// M13 托管测试虚拟对象表（仅 M13 测试设置为 Some，不影响旧测试路径）。
+    pub managed: Option<Box<managed_sim::ManagedSim>>,
 }
 
 impl FakeRuntime {
@@ -333,6 +338,7 @@ impl FakeRuntime {
             invocations: Vec::new(),
             panic_on_invoke: false,
             panic_on_resolve: false,
+            managed: None,
         }
     }
 
@@ -389,6 +395,9 @@ impl Il2cppRuntime for FakeRuntime {
         args: &[Arg],
         ret: ReturnKind,
     ) -> InvokeResult {
+        if let Some(sim) = self.managed.as_mut() {
+            return sim.invoke(method, receiver, args, ret);
+        }
         self.invocations
             .push((method.handle, receiver, args.to_vec(), ret));
         if self.panic_on_invoke {
@@ -433,11 +442,101 @@ impl Il2cppRuntime for FakeRuntime {
     }
 
     fn inventory_digest(&mut self) -> Option<u64> {
+        if let Some(sim) = self.managed.as_ref() {
+            return sim.digest;
+        }
         if self.invocations.is_empty() {
             self.inventory_before
         } else {
             self.inventory_after
         }
+    }
+
+    fn find_field_at_offset(
+        &mut self,
+        class: ClassHandle,
+        offset: u32,
+        is_static: bool,
+    ) -> Option<FieldHandle> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.find_field_at_offset(class, offset, is_static))
+    }
+
+    fn field_type_name(&mut self, field: FieldHandle) -> Option<String> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.field_type_name(field))
+    }
+
+    fn field_is_static(&mut self, field: FieldHandle) -> bool {
+        self.managed
+            .as_mut()
+            .is_some_and(|sim| sim.field_is_static(field))
+    }
+
+    fn param_is_reference(&mut self, method: MethodHandle, index: u32) -> bool {
+        self.managed
+            .as_mut()
+            .is_some_and(|sim| sim.param_is_reference(method, index))
+    }
+
+    fn object_alive(&mut self, object: ObjectHandle) -> bool {
+        self.managed
+            .as_ref()
+            .is_some_and(|sim| sim.object_alive(object))
+    }
+
+    fn read_bool(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<bool> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.read_bool(object, field))
+    }
+
+    fn read_i32(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<i32> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.read_i32(object, field))
+    }
+
+    fn read_ref(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<ObjectHandle> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.read_ref(object, field))
+    }
+
+    fn read_static_bool(&mut self, field: FieldHandle) -> Option<bool> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.read_static_bool(field))
+    }
+
+    fn read_static_i32(&mut self, field: FieldHandle) -> Option<i32> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.read_static_i32(field))
+    }
+
+    fn array_len(&mut self, array: ObjectHandle) -> Option<u32> {
+        self.managed.as_mut().and_then(|sim| sim.array_len(array))
+    }
+
+    fn array_ref_at(&mut self, array: ObjectHandle, index: u32) -> Option<ObjectHandle> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.array_ref_at(array, index))
+    }
+
+    fn list_snapshot(&mut self, list: ObjectHandle) -> Option<(ObjectHandle, u32)> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.list_snapshot(list))
+    }
+
+    fn string_new_ascii(&mut self, text: &str) -> Option<ObjectHandle> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.string_new_ascii(text))
     }
 }
 
@@ -522,6 +621,7 @@ impl World {
     pub fn request(&self, command: Command) -> Request {
         let digest = match &command {
             Command::Arm(p) => adapter_digest(&p.adapter_id),
+            Command::ArmManaged(p) => adapter_digest(&p.adapter_id),
             _ => adapter_digest(ADAPTER_ID),
         };
         Request {

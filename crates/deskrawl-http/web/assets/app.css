@@ -1777,3 +1777,33 @@ details.card > summary {
   font-weight: 600;
   margin: 0.5rem 0;
 }
+
+.deep-details {
+  margin: 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.deep-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.deep-fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0.5rem 0 0;
+  min-inline-size: 0;
+}
+
+.deep-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.25rem 0.75rem;
+}
+
+.deep-subtitle {
+  margin: 0.75rem 0 0.25rem;
+  font-size: 0.95rem;
+}

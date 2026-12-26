@@ -70,6 +70,11 @@ pub trait GameBackend: Send + Sync {
         Err(AppError::Game("当前后端不支持刷图统计读取".to_owned()))
     }
 
+    /// M13 地图候选列表与世界首领配额（纯只读；不支持的后端返回错误）。
+    fn map_candidates(&self) -> Result<Vec<deskrawl_game::MapCandidate>, AppError> {
+        Err(AppError::Game("当前后端不支持地图候选读取".to_owned()))
+    }
+
     /// 游戏本地化管理器的本地化表（M12b，用于地图显示名富化，由 app 缓存 60 秒）。
     fn localization_table(&self) -> Result<LocalizationTable, AppError> {
         Err(AppError::Game("当前后端不支持本地化表读取".to_owned()))
@@ -225,6 +230,10 @@ impl GameBackend for GameReader {
 
     fn farm_sample(&self) -> Result<FarmSample, AppError> {
         self.with_connection(GameConnection::farm_sample)
+    }
+
+    fn map_candidates(&self) -> Result<Vec<deskrawl_game::MapCandidate>, AppError> {
+        self.with_connection(GameConnection::map_candidates)
     }
 
     fn localization_table(&self) -> Result<LocalizationTable, AppError> {

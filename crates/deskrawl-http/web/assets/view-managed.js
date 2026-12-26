@@ -10,6 +10,7 @@ import {
   MAX_CYCLES,
   MAX_TIME_BUDGET,
   awaitRemainingMinutes,
+  deepRiskySettings,
   executorStatusText,
   itemText,
   managedActions,
@@ -141,6 +142,10 @@ export function createManaged(ctx, root) {
             text: "本数据目录首次自动执行成功前只允许“全部存入”，分解与出售保持人工步骤（D-023）。",
           }),
       ...stateLines(state).map((text) => el("p", { class: "muted small", text })),
+      ...deepSummaryLines(view.settings?.deep, state.deep).map((text) => el("p", { class: "muted small", text })),
+      state.status === "stopped" && state.stop === "returned_to_town"
+        ? el("p", { class: "banner banner-warn small", text: "已完成回城整理后停止。重置后可再次开始。" })
+        : null,
       el(
         "div",
         { class: "button-row" },
@@ -150,6 +155,21 @@ export function createManaged(ctx, root) {
         }),
         button("暂停", (e) => command(e.currentTarget, "pause"), { disabled: !actions.canPause }),
         button("停止", (e) => command(e.currentTarget, "stop", { rollback: false }), { disabled: !actions.canStop }),
+        button(
+          "回城整理后停止",
+          async (e) => {
+            const ok = await confirmDialog({
+              title: "回城整理后停止",
+              body: ["将请求角色回城并完成一次城镇整理（拾取/收取/已开启的整理项）后停止，不再进入下一张地图。"],
+              confirmText: "回城整理后停止",
+            });
+            if (ok) await command(e.currentTarget, "return-stop");
+          },
+          {
+            kind: "ghost",
+            disabled: !view.settings?.deep?.enabled || state.status === "stopped" || state.status === "rolling_back",
+          },
+        ),
         rollback,
         button("重置", (e) => command(e.currentTarget, "reset"), { kind: "ghost", disabled: !actions.canReset }),
       ),
@@ -193,11 +213,16 @@ export function createManaged(ctx, root) {
     const autoExec = el("input", { type: "checkbox" });
     autoExec.checked = Boolean(settings.auto_execute);
     const errors = el("div", { attrs: { "aria-live": "polite" } });
+    const submitBtn = el("button", { type: "submit", class: "btn btn-primary", text: "保存设置", disabled: !editable });
+    const deepPanel = buildDeepPanel(settings.deep ?? {}, editable, (reconnectMissing) => {
+      submitBtn.disabled = !editable || reconnectMissing;
+    });
     function syncRarity() {
       // `.field` 的 display 会覆盖 hidden 属性。
       rarityField.style.display = action.value === "salvage" ? "" : "none";
     }
     syncRarity();
+    deepPanel.syncSubmit();
     const form = el(
       "form",
       {
@@ -211,24 +236,41 @@ export function createManaged(ctx, root) {
               timeout: timeout.value,
               cycles: cycles.value,
               budget: budget.value,
+              deep: deepPanel.readRaw(),
             });
             replace(errors, ...result.errors.map((text) => el("p", { class: "banner banner-warn small", text })));
             if (result.errors.length) return;
             const enablingAuto = !settings.auto_execute && result.settings.auto_execute;
+            const deepRisky = deepRiskySettings(result.settings);
             let confirmRisk = false;
-            if (enablingAuto) {
-              const ok = await confirmDialog({
-                title: "开启自动执行风险确认（D-022）",
-                body: [
+            if (enablingAuto || deepRisky) {
+              const bodyLines = [];
+              if (enablingAuto) {
+                bodyLines.push(
                   "开启后，托管会在游戏主线程加载进程内组件并调用游戏批量按钮对应的方法（不做界面模拟输入）。",
-                  "进程内调用可能违反游戏服务条款并存在账号或存档风险；你确认已了解上述风险并自行承担。",
-                  "发布版默认关闭自动执行；每次实际执行前均会备份存档目录并写出执行回执，首次成功前仅允许“全部存入”。",
-                ],
+                  "发布版默认关闭自动执行；首次成功前仅允许“全部存入”（D-023）。",
+                );
+              }
+              if (deepRisky) {
+                bodyLines.push(
+                  "开启深度托管后将自动调用游戏函数执行拾取、回城入图、开箱、换装、按品质处置或重连等操作。",
+                  "每次真实写入前会自动完整备份存档目录并生成回执；换装与开箱请先在城镇小步验证。",
+                );
+                if (result.settings.deep?.auto_reconnect) {
+                  bodyLines.push(
+                    `已开启自动重连：角色模式 ${result.settings.deep.reconnect_mode}，槽位序号 ${result.settings.deep.reconnect_slot_index}（从 0 起）。`,
+                  );
+                }
+              }
+              bodyLines.push("进程内调用可能违反游戏服务条款并存在账号或存档风险；你确认已了解上述风险并自行承担。");
+              const ok = await confirmDialog({
+                title: deepRisky ? "深度托管原生动作风险确认（M13）" : "开启自动执行风险确认（D-022）",
+                body: bodyLines,
                 confirmText: "我了解风险并开启",
                 danger: true,
               });
               if (!ok) {
-                autoExec.checked = false;
+                if (enablingAuto) autoExec.checked = false;
                 return;
               }
               confirmRisk = true;
@@ -250,8 +292,9 @@ export function createManaged(ctx, root) {
       field("等待超时（分钟）", timeout, "提示按按钮后，超过这段时间背包没有变化就暂停"),
       field("最多轮数", cycles, "0 表示不限"),
       field("运行时间上限（分钟）", budget, "0 表示不限"),
+      deepPanel.details,
       errors,
-      el("button", { type: "submit", class: "btn btn-primary", text: "保存设置", disabled: !editable }),
+      submitBtn,
       hotReload
         ? el("p", { class: "muted small", text: "运行中修改将立即落盘，待当前动作核验完成后自动切换并保留轮次与统计。" })
         : null,
@@ -370,4 +413,315 @@ export function createManaged(ctx, root) {
   });
   render();
   return { show: load };
+}
+
+// 深度托管只读进度摘要（供状态卡展示当前地图、目标难度、神话层数、本图死亡与重连计数）。
+export function deepSummaryLines(deepSettings, deepState) {
+  if (!deepSettings?.enabled || !deepState) return [];
+  const lines = [
+    `深度托管进度：当前地图 ${deepState.current_map_id || "未指定"}；目标难度 ${
+      deepState.diff_target_diff ?? deepSettings.target_difficulty ?? "默认"
+    }；神话目标层数 ${deepState.mythic_target_tier ?? deepSettings.mythic_start_tier ?? 1}`,
+    `本图死亡次数 ${deepState.deaths_in_map ?? 0}；重连尝试次数 ${deepState.reconnect_attempts ?? 0}；本轮稳定计数 ${
+      deepState.stable_count ?? 0
+    }`,
+  ];
+  if (deepState.dispo_buckets?.length) {
+    lines.push(`品质桶进度：${Math.min((deepState.dispo_index ?? 0) + 1, deepState.dispo_buckets.length)}/${deepState.dispo_buckets.length}`);
+  }
+  if (deepState.pending_after_diff_map) {
+    lines.push(`切难度后待进地图：${deepState.pending_after_diff_map}`);
+  }
+  if (deepState.stop_after_town_intent) {
+    lines.push("已记录回城整理后停止意图：本次回城整理完成后停止。");
+  }
+  return lines;
+}
+
+// “深度托管（M13）”折叠设置分区：所有原生控件默认安全值，自动项均默认关闭。
+function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
+  const d = initial ?? {};
+  const eq = d.equip_upgrade ?? {};
+  const dp = d.disposition ?? {};
+  const checkbox = (val) => {
+    const node = el("input", { type: "checkbox" });
+    node.checked = Boolean(val);
+    return node;
+  };
+  const num = (val, min, max, step = 1) =>
+    el("input", { type: "number", min, max, step, value: val === null || val === undefined ? "" : String(val) });
+  const text = (val, placeholder = "") => el("input", { type: "text", value: val ?? "", placeholder });
+  const sel = (options, value, onChange) => select(options, String(value ?? ""), onChange);
+
+  const enabled = checkbox(d.enabled);
+  const strategy = sel(
+    [
+      { value: "single_map", label: "单图重刷" },
+      { value: "dual_map", label: "双图轮刷" },
+      { value: "push_map", label: "自动推图" },
+      { value: "cross_difficulty", label: "跨难度推进" },
+    ],
+    d.strategy ?? "single_map",
+  );
+  const primaryMap = text(d.primary_map_id, "例如关卡资产 key");
+  const secondaryMap = text(d.secondary_map_id);
+  const targetDiff = text(d.target_difficulty, "留空表示不限制封顶难度（填难度常量名）");
+  const runsPerDiff = num(d.runs_per_difficulty ?? 1, 1, 1000);
+  const priority = sel(
+    [
+      { value: "none", label: "无优先（只按基础策略）" },
+      { value: "world_boss_first", label: "世界首领优先" },
+      { value: "mythic_first", label: "神话裂隙优先" },
+    ],
+    d.priority ?? "none",
+  );
+  const wbMap = text(d.world_boss_map_id, "留空自动选首个世界首领图");
+  const myMap = text(d.mythic_map_id, "留空自动选首个神话图");
+  const mythicStart = num(d.mythic_start_tier ?? 1, 1, 100);
+  const mythicMax = num(d.mythic_max_tier ?? 1, 1, 100);
+  const mythicTownEvery = num(d.mythic_town_every_runs ?? 5, 0, 1000);
+
+  const deathPolicy = sel(
+    [
+      { value: "revive_in_place", label: "尽量原地复活" },
+      { value: "retreat_town", label: "一律回城恢复" },
+      { value: "revive_then_town", label: "先原地复活，超限回城（默认）" },
+    ],
+    d.death_policy ?? "revive_then_town",
+  );
+  const maxDeaths = num(d.max_deaths_per_map ?? 3, 1, 20);
+  const mapTimeout = num(d.map_timeout_minutes ?? 15, 0, 720);
+  const waveStall = num(d.wave_stall_seconds ?? 180, 0, 3600);
+  const returnTimeout = num(d.return_town_timeout_seconds ?? 30, 5, 300);
+  const stabilizeSamples = num(d.stabilize_samples ?? 2, 2, 5);
+
+  const pickupGround = checkbox(d.pickup_ground ?? true);
+  const pickupInField = checkbox(d.pickup_in_field);
+  const fieldThreshold = num(d.field_pickup_threshold ?? 10, 1, 500);
+  const fieldMaxRounds = num(d.field_pickup_max_rounds ?? 4, 1, 16);
+  const carriageCollect = checkbox(d.carriage_collect ?? true);
+
+  const autoChests = checkbox(d.auto_open_chests);
+  const maxChests = num(d.max_chests_per_trip ?? 20, 1, 200);
+  const chestInterval = num(d.chest_interval_ms ?? 800, 200, 5000);
+  const maxChestFailures = num(d.max_chest_failures ?? 5, 1, 50);
+
+  const equipEnabled = checkbox(eq.enabled);
+  const minPowerGain = num(eq.min_power_gain ?? 1, 0, 100000, "any");
+  const skipSlots = text(Array.isArray(eq.skip_slots) ? eq.skip_slots.join(", ") : "", "逗号分隔部位常量名，可留空");
+  const legendaryClasses = text(
+    Array.isArray(eq.legendary_classes) ? eq.legendary_classes.join(", ") : "",
+    "逗号分隔职业常量名，留空表示不限职业",
+  );
+  const requireCounted = checkbox(eq.require_counted_affixes ?? true);
+
+  const dispEnabled = checkbox(dp.enabled);
+  const dispOpts = [
+    { value: "keep", label: "保留（不处理）" },
+    { value: "sell", label: "出售" },
+    { value: "salvage", label: "分解" },
+    { value: "deposit", label: "存入仓库" },
+  ];
+  const dispCommon = sel(dispOpts, dp.common ?? "keep");
+  const dispUncommon = sel(dispOpts, dp.uncommon ?? "keep");
+  const dispRare = sel(dispOpts, dp.rare ?? "keep");
+  const dispLegendary = sel(dispOpts, dp.legendary ?? "keep");
+  const dispDivine = sel(
+    [
+      { value: "keep", label: "保留（默认）" },
+      { value: "deposit", label: "存入仓库" },
+    ],
+    dp.divine === "deposit" ? "deposit" : "keep",
+  );
+  const overflowPolicy = sel(
+    [
+      { value: "pause", label: "满仓暂停（默认）" },
+      { value: "deposit_only", label: "只完成入库桶，出售/分解桶暂停" },
+    ],
+    dp.overflow_policy ?? "pause",
+  );
+
+  const stopAfterTown = checkbox(d.stop_after_return_town);
+  const autoReconnect = checkbox(d.auto_reconnect);
+  const reconnectMode = sel(
+    [
+      { value: "", label: "未指定（必须选择）" },
+      { value: "Local", label: "Local（本地角色）" },
+      { value: "Online", label: "Online（在线角色）" },
+    ],
+    d.reconnect_mode ?? "",
+  );
+  const reconnectSlot = num(d.reconnect_slot_index ?? "", 0, 15);
+  const maxReconnectAttempts = num(d.max_reconnect_attempts ?? 5, 1, 20);
+  const reconnectBaseDelay = num(d.reconnect_base_delay_seconds ?? 5, 5, 120);
+  const reconnectRequiredHint = el("p", { class: "banner banner-warn small", text: "" });
+
+  function reconnectMissing() {
+    if (!autoReconnect.checked) return false;
+    return reconnectMode.value === "" || reconnectSlot.value.trim() === "";
+  }
+  function syncReconnect() {
+    const missing = reconnectMissing();
+    reconnectRequiredHint.textContent = autoReconnect.checked
+      ? missing
+        ? "已开启自动重连：请必填角色模式（Local/Online）与角色槽位序号（0–15）后才能保存设置。"
+        : "重连提示：需填写角色模式（Local/Online）与角色槽位序号（从 0 起），在线模式还需开启“允许在线角色写入”。"
+      : "自动重连默认关闭。开启后需填写角色模式（Local/Online）与角色槽位序号（从 0 起），在线模式还需开启允许在线角色写入。";
+    reconnectRequiredHint.className = missing ? "banner banner-warn small" : "hint";
+    if (onSubmitDisabledChange) onSubmitDisabledChange(missing);
+  }
+  for (const node of [autoReconnect, reconnectMode, reconnectSlot]) {
+    node.addEventListener("change", syncReconnect);
+    node.addEventListener("input", syncReconnect);
+  }
+
+  const fieldset = el(
+    "fieldset",
+    { class: "deep-fieldset", disabled: !editable },
+    field("开启深度托管（M13）", enabled, "默认关闭。关闭时托管流程与旧版完全一致；开启需填写对应策略地图 ID 并确认原生写入风险"),
+    el(
+      "div",
+      { class: "deep-grid" },
+      field("刷图策略", strategy),
+      field("主地图 ID", primaryMap, "支持字母、数字、下划线、连字符（1–64 位）"),
+      field("副地图 ID", secondaryMap, "双图轮刷策略必填，且不能与主地图相同"),
+      field("封顶难度常量名", targetDiff),
+      field("每难度局数", runsPerDiff),
+      field("优先玩法", priority),
+      field("世界首领地图 ID", wbMap),
+      field("神话地图 ID", myMap),
+      field("神话起始层数", mythicStart),
+      field("神话上限层数", mythicMax, "不能小于起始层数（1–100）"),
+      field("神话几次后回城整理", mythicTownEvery, "0 表示不主动回城"),
+    ),
+    el("h4", { class: "deep-subtitle", text: "死亡与切场保护" }),
+    el(
+      "div",
+      { class: "deep-grid" },
+      field("死亡策略", deathPolicy),
+      field("单图最大死亡恢复次数", maxDeaths),
+      field("单图超时（分钟）", mapTimeout, "0 表示关闭单图超时回退"),
+      field("波次停滞秒数", waveStall, "0 表示关闭，或填 30–3600"),
+      field("回城/传送超时（秒）", returnTimeout),
+      field("稳定采样数", stabilizeSamples, "相邻两次采样至少间隔 500ms"),
+    ),
+    el("h4", { class: "deep-subtitle", text: "拾取与马车" }),
+    field("回城地面拾取", pickupGround),
+    field("场中拾取（达到地面掉落阈值先原地拾取）", pickupInField),
+    el(
+      "div",
+      { class: "deep-grid" },
+      field("场中拾取阈值", fieldThreshold),
+      field("单局场中拾取轮数上限", fieldMaxRounds),
+    ),
+    field("马车收取", carriageCollect, "只收取真实载货列表并用原生剪枝清理空引用，绝不清空或丢弃马车货物"),
+    el("h4", { class: "deep-subtitle", text: "自动开箱" }),
+    field("自动单步开箱", autoChests, "默认关闭。组件双层跳过锁定箱，宿主按冷却间隔逐步驱动，不绕过游戏冷却"),
+    el(
+      "div",
+      { class: "deep-grid" },
+      field("每次回城最多开箱数", maxChests),
+      field("开箱间隔（毫秒）", chestInterval),
+      field("开箱冷却失败上限", maxChestFailures),
+    ),
+    el("h4", { class: "deep-subtitle", text: "自动换装" }),
+    field("启用自动换装", equipEnabled, "默认关闭。只换非神圣、未锁定且参考战力提升达门槛的装备；发生换装不完整立即暂停"),
+    el(
+      "div",
+      { class: "deep-grid" },
+      field("最小参考战力提升", minPowerGain),
+      field("跳过部位", skipSlots),
+      field("暗金可用职业白名单", legendaryClasses),
+    ),
+    field("要求词条全部可计分", requireCounted),
+    el("h4", { class: "deep-subtitle", text: "未命中装备 5 档品质处置" }),
+    field("启用按品质分桶处置", dispEnabled, "默认关闭（沿用上方“批量操作”）。仅处理未命中规则的品质桶，命中/未知规则与硬保护物品始终保留"),
+    el(
+      "div",
+      { class: "deep-grid" },
+      field("普通品质桶", dispCommon),
+      field("高级品质桶", dispUncommon),
+      field("稀有品质桶", dispRare),
+      field("传说品质桶", dispLegendary),
+      field("神圣品质桶", dispDivine, "神圣品质只允许保留或存入仓库，禁止出售/分解"),
+      field("满仓策略", overflowPolicy),
+    ),
+    field("每次回城整理后停止", stopAfterTown, "每刷完一局回到城镇整理一次即停止"),
+    el("h4", { class: "deep-subtitle", text: "断线自动重连" }),
+    field("开启断线自动重连", autoReconnect),
+    reconnectRequiredHint,
+    el(
+      "div",
+      { class: "deep-grid" },
+      field("重连角色模式", reconnectMode, "精确为 Local 或 Online，区分大小写；必须与断线前角色模式一致"),
+      field("重连角色槽位序号", reconnectSlot, "从 0 开始的角色槽位序号（0–15）；固定以 newCharacter=false 加载已有角色"),
+      field("最大重连尝试次数", maxReconnectAttempts),
+      field("重连基础退避秒数", reconnectBaseDelay, "失败后指数退避"),
+    ),
+  );
+
+  return {
+    details: el(
+      "details",
+      { class: "deep-details" },
+      el("summary", { text: "深度托管（M13）" }),
+      el(
+        "p",
+        { class: "muted small", text: "所有原生自动项（总开关、自动执行、自动换装、自动开箱、品质分桶、自动重连）默认关闭。每次真实写入前强制完整备份存档。" },
+      ),
+      fieldset,
+    ),
+    readRaw: () => ({
+      enabled: enabled.checked,
+      strategy: strategy.value,
+      primary_map_id: primaryMap.value,
+      secondary_map_id: secondaryMap.value,
+      target_difficulty: targetDiff.value,
+      runs_per_difficulty: runsPerDiff.value,
+      priority: priority.value,
+      world_boss_map_id: wbMap.value,
+      mythic_map_id: myMap.value,
+      mythic_start_tier: mythicStart.value,
+      mythic_max_tier: mythicMax.value,
+      mythic_town_every_runs: mythicTownEvery.value,
+      death_policy: deathPolicy.value,
+      max_deaths_per_map: maxDeaths.value,
+      map_timeout_minutes: mapTimeout.value,
+      wave_stall_seconds: waveStall.value,
+      return_town_timeout_seconds: returnTimeout.value,
+      stabilize_samples: stabilizeSamples.value,
+      pickup_ground: pickupGround.checked,
+      pickup_in_field: pickupInField.checked,
+      field_pickup_threshold: fieldThreshold.value,
+      field_pickup_max_rounds: fieldMaxRounds.value,
+      carriage_collect: carriageCollect.checked,
+      auto_open_chests: autoChests.checked,
+      max_chests_per_trip: maxChests.value,
+      chest_interval_ms: chestInterval.value,
+      max_chest_failures: maxChestFailures.value,
+      equip_upgrade: {
+        enabled: equipEnabled.checked,
+        min_power_gain: minPowerGain.value,
+        skip_slots: skipSlots.value,
+        legendary_classes: legendaryClasses.value,
+        require_counted_affixes: requireCounted.checked,
+      },
+      disposition: {
+        enabled: dispEnabled.checked,
+        common: dispCommon.value,
+        uncommon: dispUncommon.value,
+        rare: dispRare.value,
+        legendary: dispLegendary.value,
+        divine: dispDivine.value,
+        overflow_policy: overflowPolicy.value,
+      },
+      stop_after_return_town: stopAfterTown.checked,
+      auto_reconnect: autoReconnect.checked,
+      reconnect_mode: reconnectMode.value,
+      reconnect_slot_index: reconnectSlot.value,
+      max_reconnect_attempts: maxReconnectAttempts.value,
+      reconnect_base_delay_seconds: reconnectBaseDelay.value,
+    }),
+    syncSubmit: syncReconnect,
+  };
 }

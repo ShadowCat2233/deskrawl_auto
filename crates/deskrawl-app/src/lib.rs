@@ -67,7 +67,8 @@ pub use error::AppError;
 pub use executor::{
     CLAIM_TIMEOUT, CloseReport, DONE_TIMEOUT, EXEC_RECEIPT_SCHEMA, EXECUTOR_DLL, EXECUTOR_SHA256,
     ExecBackupInfo, ExecCheck, ExecError, ExecGameInfo, ExecReceipt, ExecSession, Executor,
-    SendOutcome, Win32Executor, verify_dll_sha256,
+    NativeReceipt, SendOutcome, Win32Executor, native_action_command, refusal_kind_tag,
+    refused_reason_text, verify_dll_sha256,
 };
 pub use revision::DocStatus;
 pub use settings::{

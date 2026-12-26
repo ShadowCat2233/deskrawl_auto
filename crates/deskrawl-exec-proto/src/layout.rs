@@ -1,17 +1,17 @@
-//! 共享内存布局（`docs/executor-spec.md` 第 3.2 节）。
+//! 共享内存布局（`docs/executor-spec.md` 第 3.2 节、`docs/m13-spec.md` 第 1 节）。
 //!
 //! 布局由本模块的偏移常量唯一定义，所有整数小端。读写只经本模块的安全函数完成，
 //! 不使用任何结构体与字节之间的 `unsafe` 转换。常量是权威来源：规范表格与本模块不一致时以本模块为准，
 //! 并由编译期断言与单元测试保证各段首尾相接、不重叠、总长等于 [`SHM_SIZE`]。
 
-/// 共享内存总长（字节）。
-pub const SHM_SIZE: usize = 4096;
+/// 共享内存总长（字节）：协议 v3 起为 32 KiB（页对齐的 8 页）。
+pub const SHM_SIZE: usize = 32768;
 
 /// 魔数，位于偏移 0。
-pub const MAGIC: [u8; 8] = *b"DKEXEC01";
+pub const MAGIC: [u8; 8] = *b"DKEXEC02";
 
-/// 协议版本（2：搬运命令参数）。
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 协议版本（3：M13 深度托管原生动作命令与通用参数/`map_id` 区）。
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// 偏移 0，长 8：魔数 [`MAGIC`]。
 pub const OFF_MAGIC: usize = 0;
@@ -27,30 +27,49 @@ pub const OFF_DONE_SEQ: usize = 24;
 pub const OFF_STATE: usize = 32;
 /// 偏移 36，长 4：命令种类，见 [`crate::CommandKind`]；空闲时为 0。
 pub const OFF_KIND: usize = 36;
-/// 偏移 40，长 4：命令参数（分解的品质值，其余命令为 0）。
+/// 偏移 40，长 4：命令主参数 `arg`。
 pub const OFF_ARG: usize = 40;
 /// 偏移 44，长 4：保留，必须为 0。
 pub const OFF_RESERVED_44: usize = 44;
 /// 偏移 48，长 32：适配包标识摘要（SHA-256，见 [`crate::adapter_digest`]）。
 pub const OFF_ADAPTER_DIGEST: usize = 48;
-/// 偏移 80，长 8：请求中的背包摘要（[`crate::inventory_signature`] 的结果）。
+/// 偏移 80，长 8：请求中的背包摘要（`0` 表示组件不核对，非 `0` 由组件核对）。
 pub const OFF_EXPECTED_SIGNATURE: usize = 80;
 /// 偏移 88，长 8：截止时间（毫秒，单调时钟，宿主写，仅供组件拒绝过期请求）。
 pub const OFF_DEADLINE_MS: usize = 88;
-/// 偏移 96，长 4：搬运方向（[`crate::MoveDirection`] 的编码；仅 `MoveSlot` 使用，其余为 0）。
-pub const OFF_MOVE_DIR: usize = 96;
-/// 偏移 100，长 4：搬运源格子下标（仅 `MoveSlot`）。
-pub const OFF_MOVE_FROM: usize = 100;
-/// 偏移 104，长 4：搬运目标格子下标（仅 `MoveSlot`）。
-pub const OFF_MOVE_TO: usize = 104;
-/// 偏移 108，长 4：搬运数量（仅 `MoveSlot`，必须大于 0）。
-pub const OFF_MOVE_COUNT: usize = 108;
-/// 偏移 112，长 144：保留，必须为 0。
-pub const OFF_RESERVED_112: usize = 112;
-/// 保留区 `OFF_RESERVED_112` 的长度。
-pub const LEN_RESERVED_112: usize = 144;
-/// 搬运参数区长度（方向、源、目标、数量）。
+
+/// 偏移 96，长 4：通用参数 `p0`。
+pub const OFF_PARAM_0: usize = 96;
+/// 偏移 100，长 4：通用参数 `p1`。
+pub const OFF_PARAM_1: usize = 100;
+/// 偏移 104，长 4：通用参数 `p2`。
+pub const OFF_PARAM_2: usize = 104;
+/// 偏移 108，长 4：通用参数 `p3`。
+pub const OFF_PARAM_3: usize = 108;
+
+/// 搬运方向（`p0` 别名，仅 `MoveSlot` 使用且必须等于 `arg`）。
+pub const OFF_MOVE_DIR: usize = OFF_PARAM_0;
+/// 搬运源格子下标（`p1` 别名，仅 `MoveSlot`）。
+pub const OFF_MOVE_FROM: usize = OFF_PARAM_1;
+/// 搬运目标格子下标（`p2` 别名，仅 `MoveSlot`）。
+pub const OFF_MOVE_TO: usize = OFF_PARAM_2;
+/// 搬运数量（`p3` 别名，仅 `MoveSlot`，必须大于 0）。
+pub const OFF_MOVE_COUNT: usize = OFF_PARAM_3;
+/// 搬运参数区长度（`p0..p3` 四个 32 位整数）。
 pub const LEN_MOVE_FIELDS: usize = 16;
+/// 通用参数区长度（`p0..p3`）。
+pub const LEN_PARAM_WORDS: usize = 16;
+
+/// 偏移 112，长 4：`map_id` 有效字节长度（0 或 1..=64）。
+pub const OFF_MAP_ID_LEN: usize = 112;
+/// `map_id` 缓冲容量（字节）。
+pub const MAP_ID_CAPACITY: usize = 64;
+/// 偏移 116，长 64：固定 64 字节 ASCII `map_id` 缓冲，有效尾部必须为 0。
+pub const OFF_MAP_ID: usize = 116;
+/// 偏移 180，长 76：保留区，必须为 0。
+pub const OFF_RESERVED_180: usize = 180;
+/// 保留区 `OFF_RESERVED_180` 的长度。
+pub const LEN_RESERVED_180: usize = 76;
 
 /// 偏移 256：响应区起点。
 pub const OFF_RESPONSE: usize = 256;
@@ -58,9 +77,9 @@ pub const OFF_RESPONSE: usize = 256;
 pub const OFF_OUTCOME: usize = 256;
 /// 偏移 260，长 4：响应原因码（结果为拒绝或失败时有意义，否则 0）。
 pub const OFF_REASON: usize = 260;
-/// 偏移 264，长 4：`returned_a`（分解件数或存入格数，没有则 0）。
+/// 偏移 264，长 4：`returned_a`。
 pub const OFF_RETURNED_A: usize = 264;
-/// 偏移 268，长 4：`returned_b`（存入时未放入的格数，没有则 0）。
+/// 偏移 268，长 4：`returned_b`。
 pub const OFF_RETURNED_B: usize = 268;
 /// 偏移 272，长 4：响应标志，见 [`FLAG_MAIN_THREAD_OK`] 等。
 pub const OFF_FLAGS: usize = 272;
@@ -89,10 +108,10 @@ pub const LEN_RESERVED_568: usize = 456;
 /// 响应区终点（不含）。
 pub const RESPONSE_END: usize = 1024;
 
-/// 偏移 1024：载荷区起点；前 4 字节为 JSON 长度，其后为 UTF-8 JSON（仅 `Arm` 使用）。
+/// 偏移 1024：载荷区起点；前 4 字节为 JSON 长度，其后为 UTF-8 JSON（仅 `Arm` 与 `ArmManaged` 使用）。
 pub const OFF_PAYLOAD: usize = 1024;
 /// 载荷区总长（含 4 字节长度前缀）。
-pub const PAYLOAD_CAPACITY: usize = 3072;
+pub const PAYLOAD_CAPACITY: usize = SHM_SIZE - OFF_PAYLOAD;
 /// 载荷 JSON 的最大字节数（载荷区减去长度前缀）。
 pub const PAYLOAD_MAX_JSON: usize = PAYLOAD_CAPACITY - 4;
 
@@ -100,10 +119,13 @@ pub const PAYLOAD_MAX_JSON: usize = PAYLOAD_CAPACITY - 4;
 pub const FLAG_MAIN_THREAD_OK: u32 = 1 << 0;
 /// 响应标志位 1：存在异常文本。
 pub const FLAG_EXCEPTION_PRESENT: u32 = 1 << 1;
-/// 响应标志位 2：组件已启用（`Arm` 成功且未卸载）。
+/// 响应标志位 2：原批量组件槽已启用（`Arm` 成功且未卸载）。
 pub const FLAG_ARMED: u32 = 1 << 2;
+/// 响应标志位 3：M13 托管原生动作槽已启用（`ArmManaged` 成功且未卸载）。
+pub const FLAG_MANAGED_ARMED: u32 = 1 << 3;
 /// 全部已定义的标志位；其余位必须为 0。
-pub const FLAGS_KNOWN: u32 = FLAG_MAIN_THREAD_OK | FLAG_EXCEPTION_PRESENT | FLAG_ARMED;
+pub const FLAGS_KNOWN: u32 =
+    FLAG_MAIN_THREAD_OK | FLAG_EXCEPTION_PRESENT | FLAG_ARMED | FLAG_MANAGED_ARMED;
 
 // 编译期核对各段首尾相接：任何偏移被误改都会在编译时失败，而不是在共享内存里悄悄错位。
 const _: () = {
@@ -118,13 +140,15 @@ const _: () = {
     assert!(OFF_ADAPTER_DIGEST == OFF_RESERVED_44 + 4);
     assert!(OFF_EXPECTED_SIGNATURE == OFF_ADAPTER_DIGEST + 32);
     assert!(OFF_DEADLINE_MS == OFF_EXPECTED_SIGNATURE + 8);
-    assert!(OFF_MOVE_DIR == OFF_DEADLINE_MS + 8);
-    assert!(OFF_MOVE_FROM == OFF_MOVE_DIR + 4);
-    assert!(OFF_MOVE_TO == OFF_MOVE_FROM + 4);
-    assert!(OFF_MOVE_COUNT == OFF_MOVE_TO + 4);
-    assert!(OFF_MOVE_COUNT + 4 == OFF_MOVE_DIR + LEN_MOVE_FIELDS);
-    assert!(OFF_RESERVED_112 == OFF_MOVE_COUNT + 4);
-    assert!(OFF_RESPONSE == OFF_RESERVED_112 + LEN_RESERVED_112);
+    assert!(OFF_PARAM_0 == OFF_DEADLINE_MS + 8);
+    assert!(OFF_PARAM_1 == OFF_PARAM_0 + 4);
+    assert!(OFF_PARAM_2 == OFF_PARAM_1 + 4);
+    assert!(OFF_PARAM_3 == OFF_PARAM_2 + 4);
+    assert!(OFF_PARAM_0 + LEN_PARAM_WORDS == OFF_MAP_ID_LEN);
+    assert!(LEN_PARAM_WORDS == LEN_MOVE_FIELDS);
+    assert!(OFF_MAP_ID == OFF_MAP_ID_LEN + 4);
+    assert!(OFF_RESERVED_180 == OFF_MAP_ID + MAP_ID_CAPACITY);
+    assert!(OFF_RESPONSE == OFF_RESERVED_180 + LEN_RESERVED_180);
     assert!(OFF_OUTCOME == OFF_RESPONSE);
     assert!(OFF_REASON == OFF_OUTCOME + 4);
     assert!(OFF_RETURNED_A == OFF_REASON + 4);

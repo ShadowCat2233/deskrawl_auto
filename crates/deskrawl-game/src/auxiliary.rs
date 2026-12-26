@@ -300,15 +300,25 @@ impl AuxiliaryRuntime {
         mem: &(impl MemoryReader + ?Sized),
         rt: &RuntimeTypes,
     ) -> Result<u64, GameError> {
+        self.singleton_opt(mem, rt)?
+            .ok_or_else(|| aux(self.ty.what, "单例为空（游戏可能尚未进入角色）"))
+    }
+
+    /// 同 [`Self::singleton`]，但单例字段当前为 `0`（空引用）时返回 `Ok(None)` 而不是错误。
+    pub(crate) fn singleton_opt(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        rt: &RuntimeTypes,
+    ) -> Result<Option<u64>, GameError> {
         let what = self.ty.what;
         let object = self.static_value(mem, rt, &self.ty.static_field)?;
         if object == 0 {
-            return Err(aux(what, "单例为空（游戏可能尚未进入角色）"));
+            return Ok(None);
         }
         if read_u64(mem, object + rt.offsets().object_class)? != self.class(mem, rt)? {
             return Err(aux(what, "单例对象的类型不符"));
         }
-        Ok(object)
+        Ok(Some(object))
     }
 
     /// 核对额外使用的实例字段：运行时类中同名字段的偏移必须与 metadata 一致。

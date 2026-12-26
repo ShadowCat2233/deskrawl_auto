@@ -52,6 +52,24 @@ pub enum Status {
     RollingBack,
     /// 本次运行结束。
     Stopped,
+    /// 切场稳定确认中（M13）。
+    Stabilizing,
+    /// 进入目标关卡中（M13）。
+    EnteringMap,
+    /// 刷图进行中（M13）。
+    InCombat,
+    /// 神话裂隙推进中（M13）。
+    AdvancingMythic,
+    /// 死亡恢复中（M13）。
+    RecoveringDeath,
+    /// 主动回城中（M13）。
+    ReturningTown,
+    /// 回城原生整理中（M13）。
+    TownNativePrep,
+    /// 清理批次临时锁定中（M13）。
+    UnlockingBatch,
+    /// 断线自动重连中（M13）。
+    Reconnecting,
 }
 
 impl Status {
@@ -74,6 +92,15 @@ impl Status {
             Self::Paused => "已暂停",
             Self::RollingBack => "回滚中",
             Self::Stopped => "已停止",
+            Self::Stabilizing => "切场稳定确认中",
+            Self::EnteringMap => "进入目标关卡中",
+            Self::InCombat => "刷图进行中",
+            Self::AdvancingMythic => "神话裂隙推进中",
+            Self::RecoveringDeath => "死亡恢复中",
+            Self::ReturningTown => "主动回城中",
+            Self::TownNativePrep => "回城原生整理中",
+            Self::UnlockingBatch => "清理批次临时锁定中",
+            Self::Reconnecting => "断线自动重连中",
         }
     }
 }
@@ -104,6 +131,8 @@ pub enum StopOutcome {
     ExecutorRefused,
     /// 自动执行结果未知：需要用户在游戏中检查。
     ExecutorUnknown,
+    /// 已回城并完成整理后停止（M13）。
+    ReturnedToTown,
 }
 
 /// 持久化的状态机状态。
@@ -150,12 +179,30 @@ pub struct MachineState {
     pub pending_replan: bool,
     /// 最近一次改变的时间。
     pub updated_at: Option<String>,
+    /// M13 深度托管运行时状态（仅 `settings.deep.enabled` 时使用）。
+    #[serde(default)]
+    pub deep: crate::deep::types::DeepRuntime,
 }
 
 /// 程序启动时恢复状态：运行中或暂停一律恢复为 `Paused`，其余为 `Idle`；不会自动继续。
 pub fn restore_state(mut state: MachineState, now: &str) -> MachineState {
     state.waiting = None;
     state.waiting_since_ms = None;
+    state.deep.pending_native = None;
+    if crate::deep::is_deep_status(state.status) || state.deep.bucket.is_some() {
+        state.deep.bucket = None;
+        state.deep.stable_count = 0;
+        state.deep.stabilizing_since_ms = None;
+        state.deep.return_town_issued = false;
+        state.deep.enter_map_issued = false;
+        state.deep.equip_queue.clear();
+        state.deep.equip_initialized = false;
+        state.deep.equip_index = 0;
+        state.status = Status::Paused;
+        state.reason = Some("应用重启，已安全暂停，请确认游戏状态后点击继续".to_owned());
+        state.updated_at = Some(now.to_owned());
+        return state;
+    }
     if state.status.is_active() || state.status == Status::Paused {
         // 重启前可能正在执行（`perform` 已返回但状态未保存）：继续时 `ExecutingBulk` 会先比对背包，
         // 背包已变化就直接核验，不会再次调用执行器。
@@ -201,6 +248,8 @@ pub enum Command {
     },
     /// 回到 `Idle`。
     Reset,
+    /// 回城并完成整理后停止（M13）。
+    ReturnTownAndStop,
 }
 
 /// 命令被拒绝。
@@ -235,7 +284,7 @@ pub struct Report {
 }
 
 impl Report {
-    fn note(&mut self, event: &'static str, message: String) {
+    pub(crate) fn note(&mut self, event: &'static str, message: String) {
         self.notes.push(LogNote { event, message });
     }
 }
@@ -345,7 +394,7 @@ impl Machine {
 
     // ---- 状态转换的公共部分 ----
 
-    fn set(&mut self, status: Status, now: &Now, report: &mut Report) {
+    pub(crate) fn set(&mut self, status: Status, now: &Now, report: &mut Report) {
         if self.state.status != status {
             report.note(
                 "transition",
@@ -376,13 +425,13 @@ impl Machine {
         })
     }
 
-    fn emit_receipt(&self, now: &Now, report: &mut Report) {
+    pub(crate) fn emit_receipt(&self, now: &Now, report: &mut Report) {
         if let Some(receipt) = self.receipt(now) {
             report.receipts.push(receipt);
         }
     }
 
-    fn pause(&mut self, reason: String, now: &Now, report: &mut Report) {
+    pub(crate) fn pause(&mut self, reason: String, now: &Now, report: &mut Report) {
         self.set(Status::Paused, now, report);
         report.note("pause", format!("暂停：{reason}"));
         if let Some(round) = &mut self.state.round {
@@ -395,7 +444,7 @@ impl Machine {
         self.emit_receipt(now, report);
     }
 
-    fn stop(
+    pub(crate) fn stop(
         &mut self,
         outcome: StopOutcome,
         round_outcome: RoundOutcome,
@@ -483,6 +532,14 @@ impl Machine {
 
     /// 执行命令。命令总在两次 [`Machine::tick`] 之间执行。
     pub fn command(&mut self, command: Command, now: &Now) -> Result<Report, CommandError> {
+        if command == Command::ReturnTownAndStop && !self.settings.deep.enabled {
+            return Err(CommandError::Conflict(
+                "深度托管未开启，无法使用回城整理后停止".to_owned(),
+            ));
+        }
+        if self.settings.deep.enabled {
+            return crate::deep::command_deep(self, command, now);
+        }
         let mut report = Report::default();
         let status = self.state.status;
         match command {
@@ -590,6 +647,7 @@ impl Machine {
                 self.state.baseline = None;
                 self.set(Status::Idle, now, &mut report);
             }
+            Command::ReturnTownAndStop => {}
         }
         Ok(report)
     }
@@ -598,6 +656,9 @@ impl Machine {
 
     /// 推进一步：读取一次观察，至多写入一项。不在运行时什么也不做。
     pub fn tick(&mut self, backend: &mut dyn ManagedBackend) -> Report {
+        if self.settings.deep.enabled {
+            return crate::deep::tick_deep(self, backend);
+        }
         let mut report = Report::default();
         let status = self.state.status;
         if !status.is_active() {
@@ -660,11 +721,12 @@ impl Machine {
             Status::Verifying => self.verify(&obs, &now, &mut report),
             Status::RollingBack => self.roll_back(&obs, backend, &now, &mut report),
             Status::Idle | Status::Paused | Status::Stopped => {}
+            _ => {}
         }
         report
     }
 
-    fn over_budget(&self, now: &Now) -> bool {
+    pub(crate) fn over_budget(&self, now: &Now) -> bool {
         let budget = u64::from(self.settings.time_budget_minutes) * 60_000;
         budget > 0
             && self

@@ -503,6 +503,152 @@ impl ExecReceipt {
     }
 }
 
+/// 深度托管原生动作单次回执（`docs/m13-spec.md` 7.3）。
+///
+/// `kind: "executor_native"` 与批量回执 `"executor"` 及 M7 写入回执区分；不含内存地址、偏移或 uid 明文。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeReceipt {
+    /// 固定为 1。
+    pub schema: u32,
+    /// 回执 ID（与 `new_receipt_id` 同格式）。
+    pub id: String,
+    /// 固定为 `"executor_native"`。
+    pub kind: &'static str,
+    /// 固定为 `"executor"`（不触发 M7 `applied_before` 统计）。
+    pub source: &'static str,
+    /// `NativeAction` 标签（snake_case 逻辑名，如 `enter_map`）。
+    pub action: String,
+    /// 中文摘要（不含内存地址或偏移）。
+    pub summary: String,
+    /// 托管轮次 ID（可空）。
+    pub round_id: Option<String>,
+    /// 执行模式。
+    pub mode: BulkMode,
+    /// 执行前完整存档备份（门禁拒绝时不备份）。
+    pub backup: Option<ExecBackupInfo>,
+    /// 执行前背包摘要。
+    pub before_signature: Option<String>,
+    /// 执行后背包摘要。
+    pub after_signature: Option<String>,
+    /// 组件返回的两个整数。
+    pub returned: Option<(i32, i32)>,
+    /// 执行结果。
+    pub outcome: BulkOutcome,
+    /// 托管异常文本。
+    pub exception: Option<String>,
+    /// 中文说明或拒绝原因。
+    pub detail: Option<String>,
+    /// `outcome == Unknown` 或 `PartialEquip` 时为 true。
+    pub check_game: bool,
+    /// 开始时间（RFC 3339）。
+    pub started_at: String,
+    /// 结束时间（RFC 3339）。
+    pub finished_at: String,
+    /// 是否允许对在线角色写入。
+    pub allow_online: bool,
+}
+
+impl NativeReceipt {
+    /// 转为 JSON。
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// 将 `NativeAction` 纯映射为协议 `Command`（不含 `ArmManaged`，后者由会话管理发送）。
+pub fn native_action_command(action: &deskrawl_managed::NativeAction) -> Command {
+    use deskrawl_managed::NativeAction as NA;
+    match action {
+        NA::PickupGround { max_pickups } => Command::PickupGround {
+            max_pickups: *max_pickups,
+        },
+        NA::CarriageCollect { max_collect } => Command::CarriageCollect {
+            max_collect: *max_collect,
+        },
+        NA::OpenNextChest { min_slot_plus_one } => Command::OpenNextChest {
+            min_slot_plus_one: *min_slot_plus_one,
+        },
+        NA::ReturnTown { cancel } => Command::ReturnTown {
+            mode: u32::from(*cancel),
+        },
+        NA::EnterMap {
+            map_id,
+            mythic_tier,
+            require_town,
+        } => Command::EnterMap {
+            map_id: map_id.clone(),
+            mythic_tier: *mythic_tier,
+            require_town: *require_town,
+        },
+        NA::SetDifficulty { difficulty } => Command::SetDifficulty {
+            difficulty: *difficulty,
+        },
+        NA::EquipItem {
+            equip_slot_id,
+            src_index,
+        } => Command::EquipItem {
+            equip_slot_id: *equip_slot_id,
+            src_index: *src_index,
+        },
+        NA::MythicAdvance { next_tier } => Command::MythicAdvance {
+            next_tier: *next_tier,
+        },
+        NA::RecoverDeath { retreat } => Command::RecoverDeath { retreat: *retreat },
+        NA::ReconnectSlot { mode, slot_index } => Command::ReconnectSlot {
+            mode: u32::try_from(*mode).unwrap_or(u32::MAX),
+            slot_index: *slot_index,
+        },
+    }
+}
+
+/// `RefusedReason` → 稳定结构化短标签（`NativeResult.refusal_kind`）。
+pub fn refusal_kind_tag(r: deskrawl_exec_proto::RefusedReason) -> &'static str {
+    use deskrawl_exec_proto::RefusedReason as R;
+    match r {
+        R::NotArmed => "not_armed",
+        R::ThreadMismatch => "thread_mismatch",
+        R::SaveBusy => "save_busy",
+        R::ReceiverMissing => "receiver_missing",
+        R::SignatureMismatch => "signature_mismatch",
+        R::ArmCheckFailed => "arm_check_failed",
+        R::Expired => "expired",
+        R::Reentrant => "reentrant",
+        R::UnknownCommand => "unknown_command",
+        R::DifficultyLocked => "difficulty_locked",
+        R::WrongGameStateOrArea => "wrong_game_state_or_area",
+        R::SceneBusy => "scene_busy",
+        R::UnclaimedLoot => "unclaimed_loot",
+        R::EntryRequirementsFailed => "entry_requirements_failed",
+        R::LockedOrProtected => "locked_or_protected",
+        R::ItemNotFound => "item_not_found",
+        R::CooldownOrNotReady => "cooldown_or_not_ready",
+    }
+}
+
+/// `RefusedReason`（1–17）全量中文原因说明。
+pub fn refused_reason_text(r: deskrawl_exec_proto::RefusedReason) -> &'static str {
+    use deskrawl_exec_proto::RefusedReason as R;
+    match r {
+        R::NotArmed => "执行器尚未装载托管动作规则（NotArmed）",
+        R::ThreadMismatch => "回调线程核对未通过",
+        R::SaveBusy => "存档系统正在保存，请稍后重试",
+        R::ReceiverMissing => "目标接收对象为空或已销毁",
+        R::SignatureMismatch => "背包摘要与提交前不一致",
+        R::ArmCheckFailed => "进程内方法或字段核对失败",
+        R::Expired => "请求已超过截止时间",
+        R::Reentrant => "上一次调用尚未完成（重入保护）",
+        R::UnknownCommand => "命令不在托管白名单内或参数不在允许范围",
+        R::DifficultyLocked => "目标难度超出当前可用上限或难度配置不存在",
+        R::WrongGameStateOrArea => "当前游戏状态或区域不满足该动作要求",
+        R::SceneBusy => "切图忙、云请求未决或已有传送读条中",
+        R::UnclaimedLoot => "地面存在未拾取掉落物，请先拾取",
+        R::EntryRequirementsFailed => "地图不可用、前置/材料/首领配额/层数解锁未通过",
+        R::LockedOrProtected => "物品锁定、神圣保护或穿戴条件不满足",
+        R::ItemNotFound => "目标物品、地图或角色槽位不存在",
+        R::CooldownOrNotReady => "冷却中或当前时机未就绪（未产生效果）",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -575,6 +721,7 @@ mod tests {
             returned_b: 0,
             main_thread_ok: true,
             armed: false,
+            managed_armed: false,
             callback_thread_id: 1,
             window_thread_id: 1,
             elapsed_us: 1,

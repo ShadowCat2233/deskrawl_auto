@@ -37,7 +37,11 @@ pub struct ItemRef {
 }
 
 impl ItemRef {
-    fn of(slot: &Slot, obs: &Observation, names: &dyn Fn(&str) -> Option<String>) -> Self {
+    pub(crate) fn of(
+        slot: &Slot,
+        obs: &Observation,
+        names: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
         let asset = slot.item.as_ref().and_then(|d| d.asset.clone());
         Self {
             index: slot.index,
@@ -158,6 +162,9 @@ pub struct Plan {
     /// 批量动作如何执行：提交点时写入（自动执行，或保持人工步骤的原因）。
     #[serde(default)]
     pub execution: Option<String>,
+    /// 生成计划时的背包内容摘要：用于锁定执行期间检测新入包或格子变化。
+    #[serde(default)]
+    pub plan_signature: String,
 }
 
 impl Plan {
@@ -414,6 +421,7 @@ pub fn make_plan(
         affected,
         write_refusal: obs.write_refusal.clone(),
         execution: None,
+        plan_signature: inventory_signature(inventory),
     })
 }
 

@@ -32,6 +32,8 @@ pub mod il2cpp;
 pub mod install;
 pub mod item_catalog;
 pub mod layouts;
+pub mod managed_entries;
+pub mod map_target;
 pub mod metadata;
 pub mod model;
 pub mod obscured;
@@ -65,6 +67,8 @@ pub use install::{GameInstall, steam_app_id, steam_build_id};
 pub use layouts::{
     Layouts, build_layouts, generate_layouts, generate_layouts_and_entries, sha256_file,
 };
+pub use managed_entries::{ManagedEntriesError, discover_managed_actions};
+pub use map_target::MapCandidate;
 pub use metadata::Metadata;
 pub use model::{
     EnumConstant, FieldInfo, GameModel, MethodInfo, ParameterInfo, TypeInfo, TypeNameFormat,

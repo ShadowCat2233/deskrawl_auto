@@ -77,6 +77,16 @@ pub struct Slot {
     pub issues: Vec<String>,
 }
 
+impl Slot {
+    /// 格子是否锁定：有装备实例时取实例的锁定标志，否则取格子的锁定标志。
+    pub fn is_locked(&self) -> bool {
+        match &self.instance {
+            InstanceState::Present(instance) => instance.locked,
+            _ => self.slot_locked,
+        }
+    }
+}
+
 /// 物品定义（枚举字段均为游戏枚举的数值）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemDef {

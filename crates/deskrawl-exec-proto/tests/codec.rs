@@ -26,6 +26,7 @@ fn full_response() -> Response {
         returned_b: -3,
         main_thread_ok: true,
         armed: true,
+        managed_armed: true,
         callback_thread_id: 0x1111,
         window_thread_id: 0x2222,
         elapsed_us: 345,
@@ -60,7 +61,13 @@ fn layout_offsets_match_spec_table() {
         (OFF_MOVE_FROM, 100),
         (OFF_MOVE_TO, 104),
         (OFF_MOVE_COUNT, 108),
-        (OFF_RESERVED_112, 112),
+        (OFF_PARAM_0, 96),
+        (OFF_PARAM_1, 100),
+        (OFF_PARAM_2, 104),
+        (OFF_PARAM_3, 108),
+        (OFF_MAP_ID_LEN, 112),
+        (OFF_MAP_ID, 116),
+        (OFF_RESERVED_180, 180),
         (OFF_OUTCOME, 256),
         (OFF_REASON, 260),
         (OFF_RETURNED_A, 264),
@@ -80,15 +87,16 @@ fn layout_offsets_match_spec_table() {
     for (actual, expected) in table {
         assert_eq!(actual, expected);
     }
-    assert_eq!(SHM_SIZE, 4096);
-    assert_eq!(LEN_RESERVED_112, 144);
+    assert_eq!(SHM_SIZE, 32768);
+    assert_eq!(LEN_RESERVED_180, 76);
+    assert_eq!(MAP_ID_CAPACITY, 64);
     assert_eq!(LEN_MOVE_FIELDS, 16);
     assert_eq!(LEN_RESERVED_568, 456);
-    assert_eq!(PAYLOAD_CAPACITY, 3072);
-    assert_eq!(PAYLOAD_MAX_JSON, 3068);
+    assert_eq!(PAYLOAD_CAPACITY, 31744);
+    assert_eq!(PAYLOAD_MAX_JSON, 31740);
     assert_eq!(EXCEPTION_MAX_UNITS, 128);
-    assert_eq!(&MAGIC, b"DKEXEC01");
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(&MAGIC, b"DKEXEC02");
+    assert_eq!(PROTOCOL_VERSION, 3);
 }
 
 #[test]
@@ -137,7 +145,10 @@ fn salvage_writes_rarity_into_arg() {
 
 #[test]
 fn non_arm_commands_leave_payload_zero() {
-    for command in all_commands().into_iter().skip(1) {
+    for command in all_commands()
+        .into_iter()
+        .filter(|c| !matches!(c, Command::Arm(_) | Command::ArmManaged(_)))
+    {
         let buf = requested(command);
         assert!(buf[OFF_PAYLOAD..].iter().all(|&b| b == 0));
     }
@@ -152,8 +163,10 @@ fn every_outcome_round_trips() {
         Outcome::Unknown,
         Outcome::Failed(FailureReason::ManagedException),
         Outcome::Failed(FailureReason::Internal),
+        Outcome::Failed(FailureReason::NativeRejected),
+        Outcome::Failed(FailureReason::PartialEquip),
     ];
-    for code in 1..=9 {
+    for code in 1..=17 {
         outcomes.push(Outcome::Refused(RefusedReason::from_code(code).unwrap()));
     }
     for outcome in outcomes {
@@ -175,7 +188,7 @@ fn full_response_round_trips() {
     let buf = done_with(&response);
     assert_eq!(Response::decode(&buf).unwrap(), response);
     assert_eq!(read(&buf, OFF_COMPONENT_VERSION), (1 << 16) | (2 << 8) | 3);
-    assert_eq!(read(&buf, OFF_FLAGS), 0b111);
+    assert_eq!(read(&buf, OFF_FLAGS), 0b1111);
 }
 
 #[test]
@@ -250,14 +263,16 @@ fn unsupported_version_is_rejected() {
     let mut buf = requested(Command::Probe);
     put_u32(&mut buf, OFF_VERSION, 1);
     assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(1)));
-    put_u32(&mut buf, OFF_VERSION, 3);
-    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(3)));
+    put_u32(&mut buf, OFF_VERSION, 4);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(4)));
+    put_u32(&mut buf, OFF_VERSION, 2);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(2)));
 }
 
 #[test]
 fn every_reserved_byte_must_be_zero() {
     let header = (OFF_RESERVED_44..OFF_RESERVED_44 + 4)
-        .chain(OFF_RESERVED_112..OFF_RESERVED_112 + LEN_RESERVED_112);
+        .chain(OFF_RESERVED_180..OFF_RESERVED_180 + LEN_RESERVED_180);
     for off in header {
         let mut buf = requested(Command::Probe);
         buf[off] = 1;
@@ -266,14 +281,14 @@ fn every_reserved_byte_must_be_zero() {
             Err(ProtoError::NonZeroReserved { offset: off })
         );
     }
-    // 非搬运命令的搬运参数区也必须为 0（逐字段报告第一个非零字节）。
-    for off in OFF_MOVE_DIR..OFF_MOVE_DIR + LEN_MOVE_FIELDS {
+    // 非搬运命令的通用参数区也必须为 0（报告 InvalidParam）。
+    for off in OFF_PARAM_0..OFF_PARAM_0 + LEN_PARAM_WORDS {
         let mut buf = requested(Command::Probe);
         buf[off] = 1;
-        assert_eq!(
+        assert!(matches!(
             Block::decode(&buf),
-            Err(ProtoError::NonZeroReserved { offset: off })
-        );
+            Err(ProtoError::InvalidParam { .. })
+        ));
     }
     for off in OFF_RESERVED_568..OFF_RESERVED_568 + LEN_RESERVED_568 {
         let mut buf = done_with(&Response::with_outcome(Outcome::Ok));
@@ -287,7 +302,7 @@ fn every_reserved_byte_must_be_zero() {
 
 #[test]
 fn unknown_kind_is_rejected() {
-    for kind in [8u32, 255, u32::MAX] {
+    for kind in [19u32, 255, u32::MAX] {
         let mut buf = requested(Command::Probe);
         put_u32(&mut buf, OFF_KIND, kind);
         assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownKind(kind)));
@@ -366,14 +381,38 @@ fn move_slot_fields_round_trip_and_zero_count_is_rejected() {
         let block = Block::decode(&buf).unwrap();
         assert_eq!(block.request.unwrap().command, command);
     }
-    let buf = requested(Command::MoveSlot {
+    let mut zero_buf = [0u8; SHM_SIZE];
+    host_init(&mut zero_buf, HOST_PID);
+    let zero_req = Request {
+        command: Command::MoveSlot {
+            direction: MoveDirection::StorageToInventory,
+            from: 1,
+            to: 2,
+            count: 0,
+        },
+        adapter_digest: [0u8; 32],
+        expected_signature: 0,
+        deadline_ms: 1000,
+    };
+    assert_eq!(
+        deskrawl_exec_proto::host_begin(&mut zero_buf, &zero_req),
+        Err(ProtoError::InvalidMoveValue {
+            field: "count",
+            value: 0
+        })
+    );
+    // 编码被拒绝时缓冲区仍处于合法空闲态，不会被卡死。
+    assert!(Block::decode(&zero_buf).is_ok());
+
+    let mut tampered = requested(Command::MoveSlot {
         direction: MoveDirection::StorageToInventory,
         from: 1,
         to: 2,
-        count: 0,
+        count: 1,
     });
+    put_u32(&mut tampered, OFF_MOVE_COUNT, 0);
     assert_eq!(
-        Block::decode(&buf),
+        Block::decode(&tampered),
         Err(ProtoError::InvalidMoveValue {
             field: "count",
             value: 0
@@ -445,9 +484,9 @@ fn unknown_outcome_and_bad_reasons_are_rejected() {
         (2, 1),
         (4, 9),
         (5, 0),
-        (5, 10),
+        (5, 18),
         (3, 0),
-        (3, 3),
+        (3, 5),
     ] {
         let mut buf = base.clone();
         put_u32(&mut buf, OFF_OUTCOME, outcome);
@@ -462,8 +501,8 @@ fn unknown_outcome_and_bad_reasons_are_rejected() {
 #[test]
 fn unknown_flag_bits_are_rejected() {
     let mut buf = done_with(&Response::with_outcome(Outcome::Ok));
-    put_u32(&mut buf, OFF_FLAGS, 1 << 3);
-    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownFlags(8)));
+    put_u32(&mut buf, OFF_FLAGS, 1 << 4);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownFlags(16)));
 }
 
 #[test]
@@ -491,28 +530,35 @@ fn exception_area_consistency() {
 
 #[test]
 fn oversized_arm_payload_is_rejected_on_encode() {
-    let mut payload = arm_payload();
+    let mut payload = common::managed_arm_payload();
     let long = "N".repeat(256);
-    for e in &mut payload.entries {
+    for e in &mut payload.managed.methods {
+        e.class.image = long.clone();
         e.class.namespace = long.clone();
-        e.class.name = long.clone();
-        if e.key == "salvage_all_by_rarity" {
-            e.method.params = vec![long.clone()];
-        }
         if let Some(r) = &mut e.receiver {
+            r.class.image = long.clone();
             r.class.namespace = long.clone();
-            r.class.name = long.clone();
-            r.static_field = long.clone();
         }
     }
-    let req = request(Command::Arm(payload));
+    for s in &mut payload.managed.singletons {
+        s.class.image = long.clone();
+        s.class.namespace = long.clone();
+    }
+    for f in &mut payload.managed.fields {
+        f.class.image = long.clone();
+        f.class.namespace = long.clone();
+        f.value_type = long.clone();
+    }
+    // 所有字符串仍 <= 256 且签名合法，只触发载荷字节数超限。
+    payload.validate().unwrap();
+    let req = request(Command::ArmManaged(payload));
     let mut buf = [0u8; SHM_SIZE];
     host_init(&mut buf, HOST_PID);
     let before = buf;
     match req.encode(&mut buf) {
         Err(ProtoError::PayloadTooLarge { len, max }) => {
             assert!(len > max);
-            assert_eq!(max, 3068);
+            assert_eq!(max, PAYLOAD_MAX_JSON);
         }
         other => panic!("应为 PayloadTooLarge：{other:?}"),
     }
@@ -522,12 +568,12 @@ fn oversized_arm_payload_is_rejected_on_encode() {
 #[test]
 fn declared_payload_length_is_bounded() {
     let mut buf = requested(Command::Arm(arm_payload()));
-    put_u32(&mut buf, OFF_PAYLOAD, 3069);
+    put_u32(&mut buf, OFF_PAYLOAD, (PAYLOAD_MAX_JSON + 1) as u32);
     assert_eq!(
         Block::decode(&buf),
         Err(ProtoError::PayloadTooLarge {
-            len: 3069,
-            max: 3068
+            len: PAYLOAD_MAX_JSON + 1,
+            max: PAYLOAD_MAX_JSON
         })
     );
     put_u32(&mut buf, OFF_PAYLOAD, u32::MAX);

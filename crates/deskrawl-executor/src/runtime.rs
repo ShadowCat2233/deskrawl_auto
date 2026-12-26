@@ -58,11 +58,15 @@ pub struct StaticFieldRead {
     pub object: Option<ManagedObject>,
 }
 
-/// 调用参数。白名单里只有分解需要一个品质值。
+/// 调用参数。仅允许白名单原语使用的标量与对象引用，绝不暴露任意指针数值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arg {
     /// 32 位整数（品质枚举按其底层整数传入）。
     Int32(i32),
+    /// 布尔参数（`Bool` 槽按 `u8` 传递）。
+    Bool(bool),
+    /// 引用类型参数（指向存放该对象指针变量的地址槽，对象句柄本身不手工取地址）。
+    Ref(ObjectHandle),
 }
 
 /// 期望的返回值形状，由条目的逻辑名决定。
@@ -76,6 +80,8 @@ pub enum ReturnKind {
     Int32Pair,
     /// 装箱的 `Boolean`（搬运是否成功）。
     Bool,
+    /// 引用类型返回值（不拆箱，直接包装对象指针；null 为 `ObjectHandle(0)`）。
+    Object,
 }
 
 /// 调用返回的值。
@@ -89,6 +95,8 @@ pub enum Value {
     Int32Pair(i32, i32),
     /// 布尔值。
     Bool(bool),
+    /// 引用类型对象句柄（`0` 表示 null）。
+    Object(ObjectHandle),
 }
 
 /// 一次调用的结果。原生错误无法捕获，不在此列。
@@ -158,6 +166,60 @@ pub trait Il2cppRuntime {
         class: ClassHandle,
         field: FieldHandle,
     ) -> Option<bool>;
+    /// 核对 `sub` 是否与 `sup` 相同或是其子类（默认返回 `true`，生产运行时查 IL2CPP 继承关系）。
+    fn is_subclass_or_same(&mut self, _sub: ClassHandle, _sup: ClassHandle) -> bool {
+        true
+    }
+    /// 核对方法第 `index` 个参数是否为 32 位整数或 32 位底层枚举（默认返回 `true`，生产运行时查 IL2CPP 类型）。
+    fn param_is_i32_or_enum(&mut self, _method: MethodHandle, _index: u32) -> bool {
+        true
+    }
+    /// 在类（仅自身声明字段表）中查找静态属性匹配且运行时偏移等于 `offset` 的字段句柄。
+    /// 静态字段的 `il2cpp_field_get_offset` 是静态块相对偏移，会与实例字段偏移数值重叠，必须按 `is_static` 过滤。
+    fn find_field_at_offset(
+        &mut self,
+        class: ClassHandle,
+        offset: u32,
+        is_static: bool,
+    ) -> Option<FieldHandle>;
+    /// 字段类型全名（`il2cpp_type_get_name`）。
+    fn field_type_name(&mut self, field: FieldHandle) -> Option<String>;
+    /// 字段是否为静态字段（`FieldAttributes.Static`）。
+    fn field_is_static(&mut self, field: FieldHandle) -> bool;
+    /// 方法第 `index` 个参数是否为引用类型（非值类型）；默认保守返回 `false`。
+    fn param_is_reference(&mut self, _method: MethodHandle, _index: u32) -> bool {
+        false
+    }
+    /// 静态字段元数据核对：返回 `(self_typed, is_static)`，不要求单例对象当前非空。
+    /// 默认实现借助 `static_field_object`（对象为空时同样能给出 `self_typed`）。
+    fn field_static_info(
+        &mut self,
+        class: ClassHandle,
+        static_field: &str,
+    ) -> Option<(bool, bool)> {
+        let read = self.static_field_object(class, static_field)?;
+        Some((read.self_typed, true))
+    }
+    /// 对象是否有效存活：非空句柄；若为 `UnityEngine.Object` 子类还要求 `m_CachedPtr != 0`。
+    fn object_alive(&mut self, object: ObjectHandle) -> bool;
+    /// 读取实例布尔字段（`object` 必须非空存活，`field` 非静态）；读取失败或字节非 0/1 返回 `None`。
+    fn read_bool(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<bool>;
+    /// 读取实例 `Int32`/枚举字段（4 字节）。
+    fn read_i32(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<i32>;
+    /// 读取实例引用字段；`Some(ObjectHandle(0))` 表示 null 引用，`None` 表示读取失败。
+    fn read_ref(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<ObjectHandle>;
+    /// 读取静态布尔字段（`field` 必须静态）。
+    fn read_static_bool(&mut self, field: FieldHandle) -> Option<bool>;
+    /// 读取静态 `Int32`/枚举字段（`field` 必须静态）。
+    fn read_static_i32(&mut self, field: FieldHandle) -> Option<i32>;
+    /// 引用类型数组长度；非数组或读取失败返回 `None`。
+    fn array_len(&mut self, array: ObjectHandle) -> Option<u32>;
+    /// 读取引用类型数组第 `index` 个元素（越界返回 `None`；该元素为 null 时返回 `ObjectHandle(0)`）。
+    fn array_ref_at(&mut self, array: ObjectHandle, index: u32) -> Option<ObjectHandle>;
+    /// 读取 `List<T>` 的底层数组与元素数（严格核对 `0 <= size <= array_len <= 65536`）。
+    fn list_snapshot(&mut self, list: ObjectHandle) -> Option<(ObjectHandle, u32)>;
+    /// 构造托管 `System.String`（仅允许 `[A-Za-z0-9_-]`，长度 `1..=64`）。
+    fn string_new_ascii(&mut self, text: &str) -> Option<ObjectHandle>;
     /// 调用方法，`ret` 决定如何解释返回的对象。
     fn invoke(
         &mut self,

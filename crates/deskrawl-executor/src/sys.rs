@@ -455,6 +455,7 @@ fn game_assembly_handle() -> Option<HMODULE> {
 macro_rules! il2cpp_exports {
     ($( $name:ident : fn($($arg:ty),*) -> $ret:ty; )*) => {
         #[allow(non_snake_case)]
+        #[derive(Clone, Copy)]
         struct Exports {
             $( $name: Option<unsafe extern "C" fn($($arg),*) -> $ret>, )*
         }
@@ -492,8 +493,11 @@ il2cpp_exports! {
     il2cpp_class_from_name: fn(CPtr, *const c_char, *const c_char) -> Ptr;
     il2cpp_class_get_methods: fn(Ptr, *mut Ptr) -> CPtr;
     il2cpp_class_is_valuetype: fn(CPtr) -> u8;
+    il2cpp_class_is_enum: fn(CPtr) -> u8;
+    il2cpp_class_enum_basetype: fn(CPtr) -> CPtr;
     il2cpp_class_is_subclass_of: fn(Ptr, Ptr, u8) -> u8;
     il2cpp_class_from_type: fn(CPtr) -> Ptr;
+    il2cpp_method_get_class: fn(CPtr) -> Ptr;
     il2cpp_method_get_token: fn(CPtr) -> u32;
     il2cpp_method_get_param_count: fn(CPtr) -> u32;
     il2cpp_method_get_param: fn(CPtr, u32) -> CPtr;
@@ -515,6 +519,10 @@ il2cpp_exports! {
     il2cpp_format_exception: fn(CPtr, *mut c_char, i32) -> ();
     il2cpp_is_vm_thread: fn(Ptr) -> u8;
     il2cpp_thread_current: fn() -> Ptr;
+    il2cpp_string_new: fn(*const c_char) -> Ptr;
+    il2cpp_array_length: fn(Ptr) -> u32;
+    il2cpp_offset_of_array_length_in_array_object_header: fn() -> u32;
+    il2cpp_array_element_size: fn(CPtr) -> i32;
 }
 
 /// ECMA-335 `MethodAttributes.Static`。
@@ -523,6 +531,19 @@ const METHOD_ATTRIBUTE_STATIC: u32 = 0x0010;
 const FIELD_ATTRIBUTE_STATIC: i32 = 0x0010;
 /// ECMA-335 `ELEMENT_TYPE_BOOLEAN`（`il2cpp_type_get_type` 的返回值）。
 const ELEMENT_TYPE_BOOLEAN: i32 = 0x02;
+/// ECMA-335 `ELEMENT_TYPE_I4`。
+const ELEMENT_TYPE_I4: i32 = 0x08;
+/// `List<T>` 长度与数组元素读取的安全上限。
+const MAX_ARRAY_LEN: u32 = 65_536;
+/// 类字段迭代的安全上限，防止损坏的元数据造成死循环。
+const MAX_CLASS_FIELDS: usize = 512;
+/// `ArmManaged` 参数槽：先全部填充到定容 Vec 再生成参数指针数组，避免重分配导致指针悬空。
+enum ParamSlot {
+    I32(i32),
+    Bool(u8),
+}
+/// ECMA-335 `ELEMENT_TYPE_U4`。
+const ELEMENT_TYPE_U4: i32 = 0x09;
 /// Unity 引擎对象所在的映像、命名空间、类型与原生指针字段（Unity 公开 API 结构，不是游戏数据）。
 const UNITY_OBJECT: (&str, &str, &str) = ("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
 const UNITY_NATIVE_PTR_FIELD: &str = "m_CachedPtr";
@@ -620,6 +641,88 @@ impl ProcessRuntime {
         };
         native != 0
     }
+
+    fn field_flags_of(&mut self, field: Ptr) -> Option<i32> {
+        if field.is_null() {
+            return None;
+        }
+        let f = self.exports()?.il2cpp_field_get_flags?;
+        // SAFETY: field 非空且来自 IL2CPP 字段查询导出。
+        Some(unsafe { f(field) })
+    }
+
+    fn field_type_name_of(&mut self, field: Ptr) -> Option<String> {
+        if field.is_null() {
+            return None;
+        }
+        let ty = self.exports()?.il2cpp_field_get_type?;
+        // SAFETY: field 非空；返回的类型指针非空时交 type_name 处理。
+        let t = unsafe { ty(field) };
+        self.type_name(t)
+    }
+
+    fn field_is_valuetype_ptr(&mut self, field: Ptr) -> bool {
+        let Some(ex) = self.exports() else {
+            return true;
+        };
+        let (Some(get_type), Some(from_type), Some(is_vt)) = (
+            ex.il2cpp_field_get_type,
+            ex.il2cpp_class_from_type,
+            ex.il2cpp_class_is_valuetype,
+        ) else {
+            return true;
+        };
+        // SAFETY: field 非空来自运行时；依次查询字段类型与底层类。
+        unsafe {
+            let ty = get_type(field);
+            if ty.is_null() {
+                return true;
+            }
+            let cls = from_type(ty);
+            !cls.is_null() && is_vt(cls) != 0
+        }
+    }
+
+    /// 按类迭代自身声明字段，收集满足谓词的字段（最多 MAX_CLASS_FIELDS 个）。
+    fn find_fields_where(&mut self, class: Ptr, mut pred: impl FnMut(Ptr) -> bool) -> Vec<Ptr> {
+        let ex = match self.exports() {
+            Some(e) => *e,
+            None => return Vec::new(),
+        };
+        find_fields_where_raw(&ex, class, &mut pred)
+    }
+}
+
+fn find_fields_where_raw(ex: &Exports, class: Ptr, pred: &mut dyn FnMut(Ptr) -> bool) -> Vec<Ptr> {
+    let mut out = Vec::new();
+    if class.is_null() {
+        return out;
+    }
+    let Some(get_fields) = ex.il2cpp_class_get_fields else {
+        return out;
+    };
+    let mut iter: Ptr = ptr::null_mut();
+    // SAFETY: class 非空为运行时类指针；返回字段指针只传给运行时查询导出。
+    unsafe {
+        for _ in 0..MAX_CLASS_FIELDS {
+            let f = get_fields(class, &mut iter);
+            if f.is_null() {
+                break;
+            }
+            if pred(f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+fn self_field_is_static_raw(ex: &Exports, field: Ptr) -> bool {
+    let Some(flags_fn) = ex.il2cpp_field_get_flags else {
+        return true;
+    };
+    // SAFETY: field 来自运行时字段迭代器，非空有效。
+    unsafe { flags_fn(field) & FIELD_ATTRIBUTE_STATIC != 0 }
 }
 
 impl Il2cppRuntime for ProcessRuntime {
@@ -811,6 +914,60 @@ impl Il2cppRuntime for ProcessRuntime {
         Some(StaticFieldRead { self_typed, object })
     }
 
+    fn is_subclass_or_same(&mut self, sub: ClassHandle, sup: ClassHandle) -> bool {
+        if sub == sup {
+            return true;
+        }
+        let Some(ex) = self.exports() else {
+            return false;
+        };
+        let Some(is_sub) = ex.il2cpp_class_is_subclass_of else {
+            return false;
+        };
+        // SAFETY: sub 与 sup 均为 resolve_class 返回的运行时类指针。
+        unsafe { is_sub(sub.0 as Ptr, sup.0 as Ptr, 0) != 0 }
+    }
+
+    fn param_is_i32_or_enum(&mut self, method: MethodHandle, index: u32) -> bool {
+        let Some(ex) = self.exports() else {
+            return false;
+        };
+        let (Some(get_param), Some(type_kind), Some(class_from_type)) = (
+            ex.il2cpp_method_get_param,
+            ex.il2cpp_type_get_type,
+            ex.il2cpp_class_from_type,
+        ) else {
+            return false;
+        };
+        // SAFETY: method 为 Arm 时核对的 MethodInfo 指针，index 在参数数量范围内。
+        let ty = unsafe { get_param(method.0 as CPtr, index) };
+        if ty.is_null() {
+            return false;
+        }
+        // SAFETY: ty 非空且由 IL2CPP 运行时返回。
+        let kind = unsafe { type_kind(ty) };
+        if kind == ELEMENT_TYPE_I4 || kind == ELEMENT_TYPE_U4 {
+            return true;
+        }
+        let (Some(is_enum), Some(enum_base)) =
+            (ex.il2cpp_class_is_enum, ex.il2cpp_class_enum_basetype)
+        else {
+            return false;
+        };
+        // SAFETY: ty 非空，依次查询其类、是否枚举以及枚举底层类型。
+        unsafe {
+            let cls = class_from_type(ty);
+            if cls.is_null() || is_enum(cls) == 0 {
+                return false;
+            }
+            let base = enum_base(cls);
+            if base.is_null() {
+                return false;
+            }
+            matches!(type_kind(base), ELEMENT_TYPE_I4 | ELEMENT_TYPE_U4)
+        }
+    }
+
     fn invoke(
         &mut self,
         method: &MethodInfo,
@@ -824,24 +981,74 @@ impl Il2cppRuntime for ProcessRuntime {
         let (Some(invoke), Some(unbox)) = (ex.il2cpp_runtime_invoke, ex.il2cpp_object_unbox) else {
             return InvokeResult::ManagedException("调用所需的 IL2CPP 导出缺失".to_owned());
         };
+        let this = receiver.map_or(ptr::null_mut(), |o| o.0 as Ptr);
+        if !this.is_null() {
+            let (Some(method_class), Some(obj_class), Some(is_sub)) = (
+                ex.il2cpp_method_get_class,
+                ex.il2cpp_object_get_class,
+                ex.il2cpp_class_is_subclass_of,
+            ) else {
+                return InvokeResult::ManagedException("缺少类型核对所需的 IL2CPP 导出".to_owned());
+            };
+            // SAFETY: method 与 this 均已核对非空，调用前验证 this 的实际类等于或继承自声明类。
+            let compatible = unsafe {
+                let decl = method_class(method.handle.0 as CPtr);
+                let actual = obj_class(this);
+                !decl.is_null()
+                    && !actual.is_null()
+                    && (actual == decl || is_sub(actual, decl, 0) != 0)
+            };
+            if !compatible {
+                return InvokeResult::ManagedException(
+                    "接收对象的运行时类型与方法声明类不匹配，已拒绝调用".to_owned(),
+                );
+            }
+        }
+        if args.len() != method.param_count as usize {
+            return InvokeResult::ManagedException("参数个数不匹配".to_owned());
+        }
+        if !method.is_static && this.is_null() {
+            return InvokeResult::ManagedException("实例方法缺少非空接收对象".to_owned());
+        }
         let format = ex.il2cpp_format_exception;
-        let mut ints: Vec<i32> = args
-            .iter()
-            .map(|a| match a {
-                Arg::Int32(v) => *v,
-            })
-            .collect();
-        // 值类型参数按“指向值的指针”传入，这是 il2cpp_runtime_invoke 的约定。
-        let mut params: Vec<Ptr> = ints
-            .iter_mut()
-            .map(|v| (v as *mut i32).cast::<c_void>())
-            .collect();
+        let mut slots: Vec<ParamSlot> = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                Arg::Int32(v) => slots.push(ParamSlot::I32(*v)),
+                Arg::Bool(b) => slots.push(ParamSlot::Bool(u8::from(*b))),
+                Arg::Ref(_) => {}
+            }
+        }
+        // IL2CPP RuntimeInvoker 反汇编核对（m13 实机崩溃定位证据）：
+        // 值类型参数槽是“指向值字节缓冲的指针”（invoker 内 mov eax,[reg] 解引用一次）；
+        // 引用类型参数槽直接就是 Il2CppObject* 对象指针本身（invoker 内 mov rdx,[params+8*i] 直接送进方法参数寄存器，不再解引用）。
+        // 若给引用槽传 &obj_ptr，方法会把栈上地址当成托管对象指针解引用导致跳转到空函数指针。
+        let mut params: Vec<Ptr> = Vec::with_capacity(args.len());
+        let mut slot_idx = 0usize;
+        for a in args {
+            match a {
+                Arg::Int32(_) => {
+                    params.push(match &mut slots[slot_idx] {
+                        ParamSlot::I32(v) => (v as *mut i32).cast::<c_void>(),
+                        ParamSlot::Bool(_) => unreachable!(),
+                    });
+                    slot_idx += 1;
+                }
+                Arg::Bool(_) => {
+                    params.push(match &mut slots[slot_idx] {
+                        ParamSlot::Bool(v) => (v as *mut u8).cast::<c_void>(),
+                        ParamSlot::I32(_) => unreachable!(),
+                    });
+                    slot_idx += 1;
+                }
+                Arg::Ref(h) => params.push(h.0 as Ptr),
+            }
+        }
         let params_ptr = if params.is_empty() {
             ptr::null_mut()
         } else {
             params.as_mut_ptr()
         };
-        let this = receiver.map_or(ptr::null_mut(), |o| o.0 as Ptr);
         let mut exc: Ptr = ptr::null_mut();
         // SAFETY: method 是 Arm 时核对过签名的方法信息；参数个数与类型由核对保证；
         // receiver 是本次回调内刚读取、非空且存活的对象（静态方法为空）；托管异常经 exc 返回。
@@ -853,6 +1060,11 @@ impl Il2cppRuntime for ProcessRuntime {
         let is_valuetype = ex.il2cpp_class_is_valuetype;
         let value = match ret {
             ReturnKind::Void => Value::Void,
+            ReturnKind::Object => Value::Object(ObjectHandle(if result.is_null() {
+                0
+            } else {
+                result as usize
+            })),
             _ if result.is_null() => Value::Void,
             ReturnKind::Int32 => {
                 if !is_boxed_valuetype(get_class, is_valuetype, result) {
@@ -996,6 +1208,370 @@ impl Il2cppRuntime for ProcessRuntime {
             1 => Some(true),
             _ => None,
         }
+    }
+
+    fn find_field_at_offset(
+        &mut self,
+        class: ClassHandle,
+        offset: u32,
+        is_static: bool,
+    ) -> Option<FieldHandle> {
+        let ex = self.exports()?;
+        let get_offset = ex.il2cpp_field_get_offset?;
+        let get_flags = ex.il2cpp_field_get_flags?;
+        let matches = self.find_fields_where(class.0 as Ptr, |f| {
+            // SAFETY: f 来自该类字段迭代器；先核静态标志避免静态块偏移与实例偏移数值碰撞。
+            let fl = unsafe { get_flags(f) };
+            if (fl & FIELD_ATTRIBUTE_STATIC != 0) != is_static {
+                return false;
+            }
+            // SAFETY: f 为上方同一字段迭代器给出的有效句柄，get_offset 只读偏移。
+            unsafe { get_offset(f) == offset as usize }
+        });
+        match matches.as_slice() {
+            [one] => Some(FieldHandle(*one as usize)),
+            _ => None,
+        }
+    }
+
+    fn field_type_name(&mut self, field: FieldHandle) -> Option<String> {
+        self.field_type_name_of(field.0 as Ptr)
+    }
+
+    fn field_is_static(&mut self, field: FieldHandle) -> bool {
+        self.field_flags_of(field.0 as Ptr)
+            .is_some_and(|fl| fl & FIELD_ATTRIBUTE_STATIC != 0)
+    }
+
+    fn param_is_reference(&mut self, method: MethodHandle, index: u32) -> bool {
+        let Some(ex) = self.exports() else {
+            return false;
+        };
+        let (Some(get_param), Some(type_kind), Some(from_type), Some(is_vt), Some(is_enum)) = (
+            ex.il2cpp_method_get_param,
+            ex.il2cpp_type_get_type,
+            ex.il2cpp_class_from_type,
+            ex.il2cpp_class_is_valuetype,
+            ex.il2cpp_class_is_enum,
+        ) else {
+            return false;
+        };
+        // SAFETY: method 为已解析的 MethodInfo 句柄；仅查询类型元数据。
+        unsafe {
+            let ty = get_param(method.0 as CPtr, index);
+            if ty.is_null() {
+                return false;
+            }
+            let kind = type_kind(ty);
+            if matches!(
+                kind,
+                ELEMENT_TYPE_BOOLEAN | ELEMENT_TYPE_I4 | ELEMENT_TYPE_U4
+            ) {
+                return false;
+            }
+            let cls = from_type(ty);
+            if cls.is_null() {
+                return false;
+            }
+            !(is_vt(cls) != 0 || is_enum(cls) != 0)
+        }
+    }
+
+    fn field_static_info(
+        &mut self,
+        class: ClassHandle,
+        static_field: &str,
+    ) -> Option<(bool, bool)> {
+        let fname = CString::new(static_field).ok()?;
+        let ex = self.exports()?;
+        let get_field = ex.il2cpp_class_get_field_from_name?;
+        let class_ptr = class.0 as Ptr;
+        // SAFETY: class_ptr 来自 resolve_class，fname 以 NUL 结尾。
+        let f = unsafe { get_field(class_ptr, fname.as_ptr()) };
+        if f.is_null() {
+            return None;
+        }
+        let flags = self.field_flags_of(f)?;
+        let is_static = flags & FIELD_ATTRIBUTE_STATIC != 0;
+        let ex = self.exports()?;
+        let (Some(get_type), Some(from_type), Some(is_vt)) = (
+            ex.il2cpp_field_get_type,
+            ex.il2cpp_class_from_type,
+            ex.il2cpp_class_is_valuetype,
+        ) else {
+            return None;
+        };
+        // SAFETY: f 非空字段指针；仅做类型元数据核对，不读取字段值（单例对象为 null 同样通过）。
+        let self_typed = unsafe {
+            let ty = get_type(f);
+            if ty.is_null() {
+                false
+            } else {
+                let fclass = from_type(ty);
+                fclass == class_ptr && is_vt(class_ptr) == 0
+            }
+        };
+        Some((self_typed, is_static))
+    }
+
+    fn object_alive(&mut self, object: ObjectHandle) -> bool {
+        if object.0 == 0 {
+            return false;
+        }
+        let Some(ex) = self.exports() else {
+            return false;
+        };
+        let Some(get_class) = ex.il2cpp_object_get_class else {
+            return false;
+        };
+        let ptr = object.0 as Ptr;
+        // SAFETY: ptr 非空托管对象句柄；只查询其运行时类与原生指针存活状态。
+        let cls = unsafe { get_class(ptr) };
+        if cls.is_null() {
+            return false;
+        }
+        self.alive(cls, ptr)
+    }
+
+    fn read_bool(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<bool> {
+        if !self.object_alive(object) || self.field_is_static(field) {
+            return None;
+        }
+        let f = field.0 as Ptr;
+        let ex = self.exports()?;
+        let type_kind = ex.il2cpp_type_get_type?;
+        let get_type = ex.il2cpp_field_get_type?;
+        // SAFETY: f 非空字段指针。
+        let kind = unsafe {
+            let ty = get_type(f);
+            if ty.is_null() { -1 } else { type_kind(ty) }
+        };
+        if kind != ELEMENT_TYPE_BOOLEAN {
+            return None;
+        }
+        let get_value = ex.il2cpp_field_get_value?;
+        let mut byte: u8 = 0xFF;
+        // SAFETY: object 非空存活、field 为非静态布尔字段；运行时写入 1 字节。
+        unsafe { get_value(object.0 as Ptr, f, (&mut byte as *mut u8).cast::<c_void>()) };
+        match byte {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn read_i32(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<i32> {
+        if !self.object_alive(object) || self.field_is_static(field) {
+            return None;
+        }
+        let get_value = self.exports()?.il2cpp_field_get_value?;
+        let mut v: i32 = 0;
+        // SAFETY: object 非空存活、field 为非静态字段（ArmManaged 已核对类型全名）；写入 4 字节。
+        unsafe {
+            get_value(
+                object.0 as Ptr,
+                field.0 as Ptr,
+                (&mut v as *mut i32).cast::<c_void>(),
+            )
+        };
+        Some(v)
+    }
+
+    fn read_ref(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<ObjectHandle> {
+        if !self.object_alive(object)
+            || self.field_is_static(field)
+            || self.field_is_valuetype_ptr(field.0 as Ptr)
+        {
+            return None;
+        }
+        let get_value = self.exports()?.il2cpp_field_get_value?;
+        let mut v: usize = 0;
+        // SAFETY: 已排除值类型字段与非静态字段；引用字段占指针宽度。
+        unsafe {
+            get_value(
+                object.0 as Ptr,
+                field.0 as Ptr,
+                (&mut v as *mut usize).cast::<c_void>(),
+            )
+        };
+        Some(ObjectHandle(v))
+    }
+
+    fn read_static_bool(&mut self, field: FieldHandle) -> Option<bool> {
+        if !self.field_is_static(field) {
+            return None;
+        }
+        let f = field.0 as Ptr;
+        let ex = self.exports()?;
+        let (type_kind, get_type, static_get) = (
+            ex.il2cpp_type_get_type?,
+            ex.il2cpp_field_get_type?,
+            ex.il2cpp_field_static_get_value?,
+        );
+        // SAFETY: f 非空静态字段指针。
+        let kind = unsafe {
+            let ty = get_type(f);
+            if ty.is_null() { -1 } else { type_kind(ty) }
+        };
+        if kind != ELEMENT_TYPE_BOOLEAN {
+            return None;
+        }
+        let mut byte: u8 = 0xFF;
+        // SAFETY: f 为静态布尔字段，运行时写入 1 字节。
+        unsafe { static_get(f, (&mut byte as *mut u8).cast::<c_void>()) };
+        match byte {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn read_static_i32(&mut self, field: FieldHandle) -> Option<i32> {
+        if !self.field_is_static(field) {
+            return None;
+        }
+        let static_get = self.exports()?.il2cpp_field_static_get_value?;
+        let mut v: i32 = 0;
+        // SAFETY: 静态值类型字段（枚举底层为 Int32）；写入 4 字节。
+        unsafe { static_get(field.0 as Ptr, (&mut v as *mut i32).cast::<c_void>()) };
+        Some(v)
+    }
+
+    fn array_len(&mut self, array: ObjectHandle) -> Option<u32> {
+        if array.0 == 0 {
+            return None;
+        }
+        let f = self.exports()?.il2cpp_array_length?;
+        // SAFETY: array 为数组对象句柄（调用方只传数组类型字段或 List 内部数组字段）；只读长度字段。
+        Some(unsafe { f(array.0 as Ptr) })
+    }
+
+    fn array_ref_at(&mut self, array: ObjectHandle, index: u32) -> Option<ObjectHandle> {
+        let len = self.array_len(array)?;
+        if index >= len || len > MAX_ARRAY_LEN {
+            return None;
+        }
+        let ex = self.exports()?;
+        let get_class = ex.il2cpp_object_get_class?;
+        let elem_size_fn = ex.il2cpp_array_element_size?;
+        let len_off_fn = ex.il2cpp_offset_of_array_length_in_array_object_header?;
+        // SAFETY: array 非空且已确认是数组（长度可读）；类指针非空时查询元素步长。
+        let cls = unsafe { get_class(array.0 as Ptr) };
+        if cls.is_null() {
+            return None;
+        }
+        // SAFETY: cls 为数组的运行时类。
+        let elem_size = unsafe { elem_size_fn(cls) };
+        if elem_size as usize != mem::size_of::<usize>() {
+            return None;
+        }
+        // SAFETY: 无参查询数组头中长度字段的字节偏移。
+        let len_off = unsafe { len_off_fn() } as usize;
+        // 本机 IL2CPP 64 位数组头：bounds 指针在 0x10、length 在 0x18，元素区 8 字节对齐从 0x20 开始，
+        // 即 len_off + 8 后向下/向上 8 字节对齐（24 + 8 = 32）。元素步长已核对为指针宽度。
+        let data_off = (len_off + 8) & !7usize;
+        let byte_off = data_off.checked_add(index as usize * mem::size_of::<usize>())?;
+        let base = array.0 as *const u8;
+        // SAFETY: index < len 且 len 合法，数组对象内存覆盖完整元素区；按未对齐安全读取指针值。
+        let value = unsafe { ptr::read_unaligned(base.add(byte_off) as *const usize) };
+        Some(ObjectHandle(value))
+    }
+
+    fn list_snapshot(&mut self, list: ObjectHandle) -> Option<(ObjectHandle, u32)> {
+        if !self.object_alive(list) {
+            return None;
+        }
+        let ex = *self.exports()?;
+        let get_class = ex.il2cpp_object_get_class?;
+        let get_value = ex.il2cpp_field_get_value?;
+        let get_offset = ex.il2cpp_field_get_offset?;
+        let get_type = ex.il2cpp_field_get_type?;
+        let type_kind = ex.il2cpp_type_get_type?;
+        let list_ptr = list.0 as Ptr;
+        // SAFETY: list 非空存活托管对象。
+        let cls = unsafe { get_class(list_ptr) };
+        if cls.is_null() {
+            return None;
+        }
+        // 找 List<T> 的底层数组字段（类型名以 [] 结尾的非静态字段）。
+        let instance_fields =
+            find_fields_where_raw(&ex, cls, &mut |f| !self_field_is_static_raw(&ex, f));
+        let mut arr_fields: Vec<Ptr> = Vec::new();
+        for f in instance_fields {
+            if self
+                .field_type_name_of(f)
+                .is_some_and(|n| n.ends_with("[]"))
+            {
+                arr_fields.push(f);
+            }
+        }
+        let [arr_field] = arr_fields.as_slice() else {
+            return None;
+        };
+        let mut arr_ptr: usize = 0;
+        // SAFETY: arr_field 为引用类型实例字段，list 为对应实例。
+        unsafe {
+            get_value(
+                list_ptr,
+                *arr_field,
+                (&mut arr_ptr as *mut usize).cast::<c_void>(),
+            )
+        };
+        if arr_ptr == 0 {
+            return None;
+        }
+        let arr_handle = ObjectHandle(arr_ptr);
+        let arr_len = self.array_len(arr_handle)?;
+        if arr_len > MAX_ARRAY_LEN {
+            return None;
+        }
+        // 收集满足 0 <= size <= arr_len 的 Int32 候选字段，选偏移最小者（List<T> 中 _size 声明在 _version 前）。
+        let candidates = find_fields_where_raw(&ex, cls, &mut |f| {
+            // SAFETY: f 来自类字段迭代器。
+            unsafe {
+                if self_field_is_static_raw(&ex, f) {
+                    return false;
+                }
+                let ty = get_type(f);
+                !ty.is_null() && type_kind(ty) == ELEMENT_TYPE_I4
+            }
+        });
+        let mut best: Option<(usize, i32)> = None;
+        for cf in candidates {
+            let mut v: i32 = -1;
+            // SAFETY: cf 为该类 Int32 实例字段，list 为该实例。
+            unsafe { get_value(list_ptr, cf, (&mut v as *mut i32).cast::<c_void>()) };
+            if v < 0 || v as u32 > arr_len {
+                continue;
+            }
+            // SAFETY: cf 为有效字段句柄。
+            let off = unsafe { get_offset(cf) };
+            match best {
+                Some((bo, _)) if bo <= off => {}
+                _ => best = Some((off, v)),
+            }
+        }
+        best.map(|(_, size)| (arr_handle, size as u32))
+    }
+
+    fn string_new_ascii(&mut self, text: &str) -> Option<ObjectHandle> {
+        let bytes = text.as_bytes();
+        if !(1..=64).contains(&bytes.len())
+            || !bytes
+                .iter()
+                .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        {
+            return None;
+        }
+        let new_fn = self.exports()?.il2cpp_string_new?;
+        let mut buf = [0u8; 65];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: buf 有 65 字节且第 bytes.len() 字节为 0（零初始化未覆盖），满足 C 字符串 NUL 结尾。
+        let s = unsafe { new_fn(buf.as_ptr() as *const c_char) };
+        if s.is_null() {
+            return None;
+        }
+        Some(ObjectHandle(s as usize))
     }
 
     fn game_state_allows(&mut self) -> Option<bool> {

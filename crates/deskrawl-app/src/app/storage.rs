@@ -737,6 +737,7 @@ impl App {
 
         // 6. 打开会话并投递 Arm / MoveSlot。
         let digest = adapter_digest(&ready.adapter_id);
+        self.close_cached_native_session();
         let mut session = match self.executor.open_session(ready.pid, &ready.dll_path) {
             Ok(session) => session,
             Err(err) => {

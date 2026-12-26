@@ -1,13 +1,14 @@
 //! deskrawl_auto 进程内执行器的协议（`docs/executor-spec.md` 第 3 节）。
 //!
-//! 宿主（`deskrawl_auto`）与进程内组件经一块 4096 字节的命名共享内存一问一答：
+//! 宿主（`deskrawl_auto`）与进程内组件经一块 32 KiB（`SHM_SIZE = 32768`）的命名共享内存一问一答：
 //!
 //! - [`layout`]：共享内存布局，偏移常量是权威定义；
 //! - [`Request`]、[`Response`]、[`Block`]：定长小端编解码，解码对任何输入都不 panic；
 //! - [`host_init`]、[`host_begin`]、[`host_cancel`]、[`component_claim`]、[`component_respond`]：
 //!   纯函数状态转换，不合法的转换返回错误；
 //! - [`inventory_signature`]：宿主与组件共用的背包摘要；
-//! - [`ActionsFile`]、[`ArmPayload`]：`data/actions.json` 模型、校验与 `Arm` 载荷。
+//! - [`ActionsFile`]、[`ArmPayload`]、[`ManagedActions`]、[`ManagedArmPayload`]：`data/actions.json`
+//!   模型、校验与批量/托管 `Arm` 载荷。
 //!
 //! 纯计算：无 I/O、无 `unsafe`、不依赖其他内部 crate。
 //!
@@ -41,6 +42,7 @@ mod command;
 mod digest;
 mod error;
 pub mod layout;
+mod managed;
 mod response;
 mod signature;
 
@@ -54,12 +56,17 @@ pub use block::{
     Block, Claimed, Request, State, adapter_digest, component_claim, component_respond, host_begin,
     host_begin_at, host_cancel, host_init,
 };
-pub use command::{Command, CommandKind, MoveDirection, Rarity};
+pub use command::{Command, CommandKind, MoveDirection, Rarity, validate_map_id};
 pub use digest::{CODE_DIGEST_HEX_LEN, CODE_DIGEST_LEN, code_digest_hex};
 pub use error::{ActionsError, ProtoError};
 pub use layout::{
-    LEN_MOVE_FIELDS, LEN_RESERVED_112, MAGIC, OFF_MOVE_COUNT, OFF_MOVE_DIR, OFF_MOVE_FROM,
-    OFF_MOVE_TO, OFF_RESERVED_112, PROTOCOL_VERSION, SHM_SIZE, ShmBuf,
+    LEN_MOVE_FIELDS, LEN_PARAM_WORDS, LEN_RESERVED_180, MAGIC, MAP_ID_CAPACITY, OFF_MAP_ID,
+    OFF_MAP_ID_LEN, OFF_MOVE_COUNT, OFF_MOVE_DIR, OFF_MOVE_FROM, OFF_MOVE_TO, OFF_PARAM_0,
+    OFF_PARAM_1, OFF_PARAM_2, OFF_PARAM_3, OFF_RESERVED_180, PROTOCOL_VERSION, SHM_SIZE, ShmBuf,
+};
+pub use managed::{
+    FieldKey, ManagedActions, ManagedArmPayload, ManagedConstants, ManagedFieldRead, ManagedKey,
+    ManagedMethodMode, ManagedSingleton, SingletonKey, validate_managed,
 };
 pub use response::{
     ComponentVersion, FailureReason, Outcome, RefusedReason, Response, truncate_utf16,

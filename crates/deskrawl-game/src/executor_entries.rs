@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use deskrawl_exec_proto::{
     ACTIONS_SCHEMA, ActionKey, ActionsError, ActionsFile, CODE_DIGEST_LEN, ClassRef, ExecutorEntry,
-    MAX_FIELD_OFFSET, MethodSig, MoveKey, Reads, ReceiverRef, SaveBusyRead, TYPE_INT32, TYPE_VOID,
-    code_digest_hex, validate_moves,
+    MAX_FIELD_OFFSET, ManagedActions, MethodSig, MoveKey, Reads, ReceiverRef, SaveBusyRead,
+    TYPE_INT32, TYPE_VOID, code_digest_hex, validate_moves,
 };
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
@@ -284,6 +284,8 @@ pub struct ExecutorEntries {
     pub reads: Option<Reads>,
     /// `reads` 没有生成的原因；生成了时为 `None`。
     pub reads_skipped: Option<String>,
+    /// M13 托管原生动作白名单（`actions.json` 的可选 `managed` 段）；识别失败时为 `None`。
+    pub managed: Option<ManagedActions>,
 }
 
 impl ExecutorEntries {
@@ -304,6 +306,7 @@ impl ExecutorEntries {
                     .collect(),
             ),
             reads: self.reads.clone(),
+            managed: self.managed.clone(),
         };
         file.validate()?;
         Ok(file)
@@ -340,10 +343,24 @@ pub fn discover_executor_entries_with(
         Err(reason) => entries.reads_skipped = Some(reason),
     }
     // reads 本身也要能通过校验；不合格时宁可不写 reads，也不写出无法加载的 actions.json。
-    if let Err(e) = entries.to_actions_file() {
-        entries.reads = None;
-        entries.reads_skipped = Some(format!("reads 不符合 actions.json 规则：{e}"));
-        entries.to_actions_file()?;
+    let managed_reads = entries.reads.clone().or_else(|| {
+        discover_save_busy_read(model, logical)
+            .ok()
+            .map(|r| Reads { save_busy: r })
+    });
+    entries.managed = match managed_reads {
+        Some(reads) => {
+            crate::managed_entries::discover_managed_actions_with_reads(model, reads).ok()
+        }
+        None => None,
+    };
+    if entries.to_actions_file().is_err() {
+        entries.managed = None;
+        if let Err(e) = entries.to_actions_file() {
+            entries.reads = None;
+            entries.reads_skipped = Some(format!("reads 不符合 actions.json 规则：{e}"));
+            entries.to_actions_file()?;
+        }
     }
     Ok(entries)
 }
@@ -664,6 +681,7 @@ pub(crate) fn discover(
         common_slot_checks,
         reads: None,
         reads_skipped: None,
+        managed: None,
     };
     // 不合格的识别结果不能写成 actions.json，这里就拒绝，调用方拿到的总是可用结果。
     validate_moves(

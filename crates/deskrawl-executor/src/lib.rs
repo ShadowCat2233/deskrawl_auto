@@ -15,12 +15,14 @@
 
 mod arm;
 mod handler;
+mod managed;
 pub mod runtime;
 mod state;
 mod sys;
 
 pub use arm::{
-    ArmCheckError, MoveCheckError, check_entries, check_move_entries, check_payload, check_reads,
+    ArmCheckError, ManagedArmError, MoveCheckError, check_entries, check_managed_payload,
+    check_move_entries, check_payload, check_reads,
 };
 pub use handler::{COMPONENT_VERSION, HandleReport, SkipReason, handle_request};
 pub use runtime::{
@@ -29,13 +31,14 @@ pub use runtime::{
     Value,
 };
 pub use state::{
-    ArmedSet, ExecutorState, ReentryFlag, ReentryToken, ResolvedEntry, ResolvedMove,
+    ArmedSet, ExecutorState, ManagedArmedSet, ReentryFlag, ReentryToken, ResolvedEntry,
+    ResolvedManagedField, ResolvedManagedMethod, ResolvedManagedSingleton, ResolvedMove,
     ResolvedReceiver, ThreadRecord,
 };
 pub use sys::{deskrawl_executor_hook_proc, deskrawl_executor_version};
 
 /// 注册窗口消息的名称；名称含协议版本，协议升级后新旧组件不会响应对方的消息。
-pub const HOOK_MESSAGE_NAME: &str = "deskrawl_auto.executor.v2";
+pub const HOOK_MESSAGE_NAME: &str = "deskrawl_auto.executor.v3";
 
 /// 共享内存名称前缀，后接宿主进程编号。
 pub const SHM_NAME_PREFIX: &str = "Local\\deskrawl_auto.executor.";

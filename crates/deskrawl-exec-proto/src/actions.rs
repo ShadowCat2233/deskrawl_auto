@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::PAYLOAD_MAX_JSON;
+use crate::managed::{ManagedActions, ManagedKey, validate_managed};
 use crate::{ActionsError, ProtoError};
 
 /// 当前唯一支持的 `actions.json` 版本。
@@ -233,7 +234,7 @@ fn check_read_str(field: &'static str, value: &str, required: bool) -> Result<()
 }
 
 /// 字符串通用约束的违反说明；合格时为 `None`。
-fn str_problem(value: &str, required: bool) -> Option<&'static str> {
+pub(crate) fn str_problem(value: &str, required: bool) -> Option<&'static str> {
     if required && value.is_empty() {
         Some("不能为空")
     } else if value.len() > MAX_STRING_LEN {
@@ -260,6 +261,9 @@ pub struct ActionsFile {
     /// 组件自己读取的规则；缺失时文件仍合法，但执行器不可用（`Arm` 拒绝）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Reads>,
+    /// M13 深度托管原生动作白名单与只读字段表（可选；存在时随 `ActionsFile::validate` 一起校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedActions>,
 }
 
 impl ActionsFile {
@@ -280,10 +284,18 @@ impl ActionsFile {
         if let Some(moves) = &self.moves {
             validate_moves(moves)?;
         }
-        match &self.reads {
-            Some(reads) => reads.validate(),
-            None => Ok(()),
+        if let Some(reads) = &self.reads {
+            reads.validate()?;
         }
+        if let Some(managed) = &self.managed {
+            validate_managed(managed)?;
+        }
+        Ok(())
+    }
+
+    /// 按逻辑键取托管白名单方法条目。
+    pub fn managed_entry(&self, key: ManagedKey) -> Option<&ExecutorEntry> {
+        self.managed.as_ref()?.method_entry(key)
     }
 
     /// 按逻辑名取条目。

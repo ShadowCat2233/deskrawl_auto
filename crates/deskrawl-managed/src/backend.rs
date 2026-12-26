@@ -36,6 +36,40 @@ pub struct Observation {
     pub write_refusal: Option<String>,
     /// 本数据目录中是否已有成功的锁定写入（首次只允许 1 件）。
     pub applied_before: bool,
+    /// M13 当前已穿戴装备摘要（可选，不支持的后端为 `None`）。
+    pub equipment: Option<crate::deep::types::EquippedSummary>,
+    /// M13 地图候选列表（默认空数组）。
+    pub maps: Vec<crate::deep::types::MapCandidateLite>,
+    /// `WorldDifficulty` 常量 `(名称, 数值)`。
+    pub world_difficulties: Vec<(String, i64)>,
+    /// `EquipSlotId` 常量 `(名称, 数值)`。
+    pub equip_slot_ids: Vec<(String, i64)>,
+    /// `HeroClass` 常量 `(名称, 数值)`。
+    pub hero_classes: Vec<(String, i64)>,
+    /// `CharacterMode` 常量 `(名称, 数值)`（用于重连模式映射）。
+    pub character_modes: Vec<(String, i64)>,
+}
+
+impl Default for Observation {
+    fn default() -> Self {
+        Self {
+            game_build: None,
+            save: Err("默认空观察未连接存档".to_owned()),
+            status: GameStatus::default(),
+            snapshot: Err("默认空观察无快照".to_owned()),
+            rules: RuleSet::default(),
+            catalog: EnumCatalog::default(),
+            item_catalog: None,
+            write_refusal: None,
+            applied_before: false,
+            equipment: None,
+            maps: Vec::new(),
+            world_difficulties: Vec::new(),
+            equip_slot_ids: Vec::new(),
+            hero_classes: Vec::new(),
+            character_modes: Vec::new(),
+        }
+    }
 }
 
 /// 锁定或解锁一个背包格子的请求。
@@ -244,5 +278,21 @@ pub trait ManagedBackend {
     /// 本数据目录中是否已有成功的自动执行（`apply`）。默认 `false`：首次只允许全部存入（D-023）。
     fn bulk_applied_before(&self) -> bool {
         false
+    }
+
+    /// 投递一次 M13 原生单步动作并同步等待组件响应（仅宿主进程内调用游戏函数，D-022/D-020）。
+    fn perform_native(
+        &mut self,
+        request: &crate::deep::types::NativeRequest,
+    ) -> Result<crate::deep::types::NativeResult, ManagedError> {
+        let _ = request;
+        Err(ManagedError::ExecutorUnavailable)
+    }
+
+    /// 宿主只读读取已穿戴装备摘要（默认 `Ok(None)`）。
+    fn equipment_summary(
+        &mut self,
+    ) -> Result<Option<crate::deep::types::EquippedSummary>, ManagedError> {
+        Ok(None)
     }
 }

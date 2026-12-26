@@ -1,11 +1,11 @@
 use crate::ProtoError;
 use crate::layout::{
-    EXCEPTION_MAX_UNITS, FLAG_ARMED, FLAG_EXCEPTION_PRESENT, FLAG_MAIN_THREAD_OK, FLAGS_KNOWN,
-    LEN_RESERVED_568, OFF_AFTER_SIGNATURE, OFF_BEFORE_SIGNATURE, OFF_CALLBACK_TID,
-    OFF_COMPONENT_VERSION, OFF_ELAPSED_US, OFF_EXCEPTION_LEN, OFF_EXCEPTION_TEXT, OFF_FLAGS,
-    OFF_OUTCOME, OFF_REASON, OFF_RESERVED_568, OFF_RESPONSE, OFF_RETURNED_A, OFF_RETURNED_B,
-    OFF_WINDOW_TID, RESPONSE_END, ShmBuf, first_nonzero, read_i32, read_u32, read_u64, write_i32,
-    write_u32, write_u64, zero,
+    EXCEPTION_MAX_UNITS, FLAG_ARMED, FLAG_EXCEPTION_PRESENT, FLAG_MAIN_THREAD_OK,
+    FLAG_MANAGED_ARMED, FLAGS_KNOWN, LEN_RESERVED_568, OFF_AFTER_SIGNATURE, OFF_BEFORE_SIGNATURE,
+    OFF_CALLBACK_TID, OFF_COMPONENT_VERSION, OFF_ELAPSED_US, OFF_EXCEPTION_LEN, OFF_EXCEPTION_TEXT,
+    OFF_FLAGS, OFF_OUTCOME, OFF_REASON, OFF_RESERVED_568, OFF_RESPONSE, OFF_RETURNED_A,
+    OFF_RETURNED_B, OFF_WINDOW_TID, RESPONSE_END, ShmBuf, first_nonzero, read_i32, read_u32,
+    read_u64, write_i32, write_u32, write_u64, zero,
 };
 
 /// 组件在前置检查时拒绝执行的原因（结果码 `Refused` 的原因码）。
@@ -29,6 +29,22 @@ pub enum RefusedReason {
     Reentrant = 8,
     /// 9：命令不在白名单内或品质不在 `args` 内。
     UnknownCommand = 9,
+    /// 10：难度为负、超过当前可用难度上限或难度配置不存在。
+    DifficultyLocked = 10,
+    /// 11：游戏状态或区域不满足该原语要求。
+    WrongGameStateOrArea = 11,
+    /// 12：切图忙字节为 1、云请求未决为 true 或已有传送读条中。
+    SceneBusy = 12,
+    /// 13：进图前发现地面掉落列表非空，要求先拾取。
+    UnclaimedLoot = 13,
+    /// 14：地图不可用、前置/材料/首领配额/层数解锁未通过。
+    EntryRequirementsFailed = 14,
+    /// 15：源格锁定、神圣装备、黑雾未揭示、戒指冲突或等级/职业/部位/槽位不满足。
+    LockedOrProtected = 15,
+    /// 16：源格为空/越界、`map_id` 解析不出地图或重连目标角色槽位记录为空。
+    ItemNotFound = 16,
+    /// 17：原生冷却/未就绪安全拒绝（如开箱返回 false、非死亡态恢复、会话未就绪）。
+    CooldownOrNotReady = 17,
 }
 
 impl RefusedReason {
@@ -49,6 +65,14 @@ impl RefusedReason {
             7 => Self::Expired,
             8 => Self::Reentrant,
             9 => Self::UnknownCommand,
+            10 => Self::DifficultyLocked,
+            11 => Self::WrongGameStateOrArea,
+            12 => Self::SceneBusy,
+            13 => Self::UnclaimedLoot,
+            14 => Self::EntryRequirementsFailed,
+            15 => Self::LockedOrProtected,
+            16 => Self::ItemNotFound,
+            17 => Self::CooldownOrNotReady,
             _ => return None,
         })
     }
@@ -61,6 +85,10 @@ pub enum FailureReason {
     ManagedException = 1,
     /// 2：组件内部错误（例如被捕获的 panic）。
     Internal = 2,
+    /// 3：原生方法已调用但同回调内核验未生效。
+    NativeRejected = 3,
+    /// 4：换装链中途旧装清格/放回背包未完成，需立即暂停人工核对。
+    PartialEquip = 4,
 }
 
 impl FailureReason {
@@ -74,6 +102,8 @@ impl FailureReason {
         match v {
             1 => Some(Self::ManagedException),
             2 => Some(Self::Internal),
+            3 => Some(Self::NativeRejected),
+            4 => Some(Self::PartialEquip),
             _ => None,
         }
     }
@@ -177,8 +207,10 @@ pub struct Response {
     pub returned_b: i32,
     /// 回调线程与窗口线程一致且是 IL2CPP 主线程。
     pub main_thread_ok: bool,
-    /// 组件处于已启用状态。
+    /// 原批量组件槽处于已启用状态。
     pub armed: bool,
+    /// M13 托管原生动作槽处于已启用状态。
+    pub managed_armed: bool,
     /// 钩子回调线程编号。
     pub callback_thread_id: u32,
     /// 游戏窗口线程编号。
@@ -204,6 +236,7 @@ impl Response {
             returned_b: 0,
             main_thread_ok: false,
             armed: false,
+            managed_armed: false,
             callback_thread_id: 0,
             window_thread_id: 0,
             elapsed_us: 0,
@@ -232,6 +265,9 @@ impl Response {
         }
         if self.armed {
             flags |= FLAG_ARMED;
+        }
+        if self.managed_armed {
+            flags |= FLAG_MANAGED_ARMED;
         }
         write_u32(buf, OFF_FLAGS, flags);
         write_u32(buf, OFF_CALLBACK_TID, self.callback_thread_id);
@@ -285,6 +321,7 @@ impl Response {
             returned_b: read_i32(buf, OFF_RETURNED_B),
             main_thread_ok: flags & FLAG_MAIN_THREAD_OK != 0,
             armed: flags & FLAG_ARMED != 0,
+            managed_armed: flags & FLAG_MANAGED_ARMED != 0,
             callback_thread_id: read_u32(buf, OFF_CALLBACK_TID),
             window_thread_id: read_u32(buf, OFF_WINDOW_TID),
             elapsed_us: read_u32(buf, OFF_ELAPSED_US),

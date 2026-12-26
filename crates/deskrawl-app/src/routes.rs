@@ -86,6 +86,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/managed/pause", post(managed_pause))
         .route("/managed/stop", post(managed_stop))
         .route("/managed/reset", post(managed_reset))
+        .route("/managed/return-stop", post(managed_return_stop))
         .route("/managed/drag-confirm", post(managed_drag_confirm))
         .route("/managed/executor", post(managed_executor))
         .route("/storage", get(storage_get))
@@ -785,6 +786,13 @@ async fn managed_stop(State(app): AppState, body: Bytes) -> ApiResult {
 async fn managed_reset(State(app): AppState, body: Bytes) -> ApiResult {
     object(&body)?;
     ok(&app.managed_command(Command::Reset).await?)
+}
+
+async fn managed_return_stop(State(app): AppState, body: Bytes) -> ApiResult {
+    if !body.is_empty() {
+        object(&body)?;
+    }
+    ok(&app.managed_command(Command::ReturnTownAndStop).await?)
 }
 
 async fn managed_drag_confirm(State(app): AppState, body: Bytes) -> ApiResult {

@@ -6,11 +6,15 @@
 use std::fmt;
 
 use deskrawl_exec_proto::{
-    ActionKey, ArmPayload, CODE_DIGEST_LEN, ExecutorEntry, MoveKey, Reads, code_digest_hex,
+    ActionKey, ArmPayload, CODE_DIGEST_LEN, ExecutorEntry, FieldKey, ManagedArmPayload, ManagedKey,
+    ManagedMethodMode, MoveKey, Reads, SingletonKey, code_digest_hex,
 };
 
 use crate::runtime::{Il2cppRuntime, Platform, SaveBusyRule};
-use crate::state::{ArmedSet, ResolvedEntry, ResolvedMove, ResolvedReceiver};
+use crate::state::{
+    ArmedSet, ManagedArmedSet, ResolvedEntry, ResolvedManagedField, ResolvedManagedMethod,
+    ResolvedManagedSingleton, ResolvedMove, ResolvedReceiver,
+};
 
 /// 搬运条目（`actions.json` 的可选 `moves`）核对失败的具体检查项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +229,13 @@ impl ArmCheckError {
     }
 }
 
+impl ArmCheckError {
+    /// 只含静态检查说明的原因文本（不含逻辑键之外的动态数据）。
+    pub fn reason_text(self) -> &'static str {
+        self.check()
+    }
+}
+
 impl fmt::Display for ArmCheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -353,6 +364,9 @@ fn check_move_entry(
     let rclass = rt
         .resolve_class(&r.class.image, &r.class.namespace, &r.class.name)
         .ok_or(MoveCheckError::ReceiverClassNotFound(key))?;
+    if !rt.is_subclass_or_same(rclass, class) {
+        return Err(MoveCheckError::ReceiverFieldType(key));
+    }
     let read = rt
         .static_field_object(rclass, &r.static_field)
         .ok_or(MoveCheckError::ReceiverFieldMissing(key))?;
@@ -434,6 +448,9 @@ fn check_entry(
     if method.param_types != entry.method.params {
         return Err(ArmCheckError::ParamTypes(key));
     }
+    if key == ActionKey::SalvageAllByRarity && !rt.param_is_i32_or_enum(method.handle, 0) {
+        return Err(ArmCheckError::ParamTypes(key));
+    }
     if method.return_type != entry.method.returns {
         return Err(ArmCheckError::ReturnType(key));
     }
@@ -459,6 +476,9 @@ fn check_entry(
             let rclass = rt
                 .resolve_class(&r.class.image, &r.class.namespace, &r.class.name)
                 .ok_or(ArmCheckError::ReceiverClassNotFound(key))?;
+            if !rt.is_subclass_or_same(rclass, class) {
+                return Err(ArmCheckError::ReceiverFieldType(key));
+            }
             let read = rt
                 .static_field_object(rclass, &r.static_field)
                 .ok_or(ArmCheckError::ReceiverFieldMissing(key))?;
@@ -480,5 +500,250 @@ fn check_entry(
         } else {
             Vec::new()
         },
+    })
+}
+
+/// `ArmManaged` 进程内核对失败：只写检查项与逻辑键名，绝不包含地址、token 或偏移数值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedArmError {
+    item: String,
+    check: &'static str,
+}
+
+impl ManagedArmError {
+    fn new(item: impl Into<String>, check: &'static str) -> Self {
+        Self {
+            item: item.into(),
+            check,
+        }
+    }
+
+    /// 转为写入响应的中文说明文本（已确保无地址与偏移数值）。
+    pub fn detail(&self) -> String {
+        if self.item.is_empty() {
+            self.check.to_owned()
+        } else {
+            format!("{}：{}", self.item, self.check)
+        }
+    }
+}
+
+impl fmt::Display for ManagedArmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail())
+    }
+}
+
+impl std::error::Error for ManagedArmError {}
+
+fn m_check_key(key: ManagedKey, check: &'static str) -> ManagedArmError {
+    ManagedArmError::new(key.as_str(), check)
+}
+
+fn is_value_param_type(name: &str) -> bool {
+    matches!(
+        name,
+        "System.Int32" | "System.Boolean" | "EquipSlotId" | "WorldDifficulty" | "CharacterMode"
+    )
+}
+
+fn check_managed_method(
+    key: ManagedKey,
+    entry: &ExecutorEntry,
+    base: usize,
+    rt: &mut dyn Il2cppRuntime,
+) -> Result<ResolvedManagedMethod, ManagedArmError> {
+    let class = rt
+        .resolve_class(
+            &entry.class.image,
+            &entry.class.namespace,
+            &entry.class.name,
+        )
+        .ok_or_else(|| m_check_key(key, "声明类型找不到"))?;
+    let method = rt
+        .find_method_by_token(class, entry.method.token)
+        .ok_or_else(|| m_check_key(key, "按 token 找不到方法"))?;
+    if method.token != entry.method.token {
+        return Err(m_check_key(key, "方法 token 不符"));
+    }
+    if method.is_static != entry.method.is_static {
+        return Err(m_check_key(key, "方法静态性不符"));
+    }
+    let expected_count = entry.method.params.len();
+    if method.param_count as usize != expected_count || method.param_types.len() != expected_count {
+        return Err(m_check_key(key, "参数个数不符"));
+    }
+    if method.param_types != entry.method.params {
+        return Err(m_check_key(key, "参数类型名不符"));
+    }
+    for (i, ty) in method.param_types.iter().enumerate() {
+        let want_ref = !is_value_param_type(ty);
+        if rt.param_is_reference(method.handle, i as u32) != want_ref {
+            return Err(m_check_key(key, "参数引用/值类型属性不符"));
+        }
+    }
+    if key == ManagedKey::OpenChest && !rt.param_is_reference(method.handle, 2) {
+        return Err(m_check_key(key, "开箱第三参数必须为引用类型"));
+    }
+    if method.return_type != entry.method.returns {
+        return Err(m_check_key(key, "返回类型名不符"));
+    }
+    let expected_address = base
+        .checked_add(entry.rva as usize)
+        .ok_or_else(|| m_check_key(key, "方法地址计算溢出"))?;
+    if method.code_address != expected_address {
+        return Err(m_check_key(key, "方法代码地址与 RVA 不符"));
+    }
+    let code = rt
+        .read_code_bytes(expected_address, CODE_DIGEST_LEN)
+        .ok_or_else(|| m_check_key(key, "入口代码不可读"))?;
+    let digest = code_digest_hex(&code).ok_or_else(|| m_check_key(key, "入口代码不可读"))?;
+    if digest != entry.code_sha256_16 {
+        return Err(m_check_key(key, "入口代码摘要不符"));
+    }
+
+    let mode = key.mode();
+    let receiver = match mode {
+        ManagedMethodMode::Static | ManagedMethodMode::Dynamic => None,
+        ManagedMethodMode::Singleton => {
+            let r = entry
+                .receiver
+                .as_ref()
+                .ok_or_else(|| m_check_key(key, "缺少单例接收者字段"))?;
+            let rclass = rt
+                .resolve_class(&r.class.image, &r.class.namespace, &r.class.name)
+                .ok_or_else(|| m_check_key(key, "接收者声明类找不到"))?;
+            if !rt.is_subclass_or_same(rclass, class) {
+                return Err(m_check_key(key, "接收者类与方法声明类不一致"));
+            }
+            let info = rt
+                .field_static_info(rclass, &r.static_field)
+                .ok_or_else(|| m_check_key(key, "单例静态字段不存在"))?;
+            if !info.0 || !info.1 {
+                return Err(m_check_key(key, "单例静态字段不是自类型静态字段"));
+            }
+            // 单例对象当前可以为空（例如尚未进入主菜单），只核对元数据，不读对象值判空。
+            Some(ResolvedReceiver {
+                class: rclass,
+                field: r.static_field.clone(),
+            })
+        }
+    };
+    Ok(ResolvedManagedMethod {
+        key,
+        mode,
+        method,
+        receiver,
+    })
+}
+
+/// 完整核对 `ArmManaged` 载荷并构造可启用的托管集合；调用方负责核对全部通过后原子替换旧集合。
+pub fn check_managed_payload(
+    payload: &ManagedArmPayload,
+    adapter_digest: [u8; 32],
+    rt: &mut dyn Il2cppRuntime,
+    platform: &dyn Platform,
+) -> Result<ManagedArmedSet, ManagedArmError> {
+    payload
+        .validate()
+        .map_err(|_| ManagedArmError::new("payload", "托管载荷离线校验未通过"))?;
+    let module = platform
+        .game_assembly()
+        .ok_or_else(|| ManagedArmError::new("", "进程中没有加载 GameAssembly.dll"))?;
+    if module.size != payload.assembly_size {
+        return Err(ManagedArmError::new("", "GameAssembly.dll 大小与载荷不符"));
+    }
+    if module.mtime_unix != payload.assembly_mtime_unix {
+        return Err(ManagedArmError::new(
+            "",
+            "GameAssembly.dll 修改时间与载荷不符",
+        ));
+    }
+    let base = module.base;
+
+    let mut resolved_methods = Vec::with_capacity(ManagedKey::ALL.len());
+    for key in ManagedKey::ALL {
+        let entry = payload
+            .managed
+            .method_entry(key)
+            .ok_or_else(|| m_check_key(key, "缺少托管方法条目"))?;
+        resolved_methods.push(check_managed_method(key, entry, base, rt)?);
+    }
+
+    let mut singletons = Vec::with_capacity(SingletonKey::ALL.len());
+    for sk in SingletonKey::ALL {
+        let s = payload
+            .managed
+            .singleton(sk)
+            .ok_or_else(|| ManagedArmError::new(sk.as_str(), "缺少单例描述"))?;
+        let class = rt
+            .resolve_class(&s.class.image, &s.class.namespace, &s.class.name)
+            .ok_or_else(|| ManagedArmError::new(sk.as_str(), "单例类找不到"))?;
+        let info = rt
+            .field_static_info(class, &s.static_field)
+            .ok_or_else(|| ManagedArmError::new(sk.as_str(), "单例静态字段找不到"))?;
+        if !info.0 || !info.1 {
+            return Err(ManagedArmError::new(
+                sk.as_str(),
+                "单例静态字段不是自类型静态字段",
+            ));
+        }
+        singletons.push(ResolvedManagedSingleton {
+            key: sk,
+            class,
+            static_field: s.static_field.clone(),
+        });
+    }
+
+    let mut fields = Vec::with_capacity(FieldKey::ALL.len());
+    for fk in FieldKey::ALL {
+        let f = payload
+            .managed
+            .field(fk)
+            .ok_or_else(|| ManagedArmError::new(fk.as_str(), "缺少字段描述"))?;
+        let class = rt
+            .resolve_class(&f.class.image, &f.class.namespace, &f.class.name)
+            .ok_or_else(|| ManagedArmError::new(fk.as_str(), "字段声明类找不到"))?;
+        let handle = rt
+            .find_field_at_offset(class, f.field_offset, f.is_static)
+            .ok_or_else(|| ManagedArmError::new(fk.as_str(), "按偏移找不到字段"))?;
+        if rt.field_is_static(handle) != f.is_static {
+            return Err(ManagedArmError::new(fk.as_str(), "字段静态属性不符"));
+        }
+        if rt.field_type_name(handle).as_deref() != Some(f.value_type.as_str()) {
+            return Err(ManagedArmError::new(fk.as_str(), "字段类型全名不符"));
+        }
+        fields.push(ResolvedManagedField {
+            key: fk,
+            field: handle,
+            is_static: f.is_static,
+        });
+    }
+    let sel = fields
+        .iter()
+        .find(|x| x.key == FieldKey::SelectedDifficulty)
+        .map(|x| x.field);
+    let max = fields
+        .iter()
+        .find(|x| x.key == FieldKey::MaxDifficulty)
+        .map(|x| x.field);
+    if sel.is_none() || max.is_none() || sel == max {
+        return Err(ManagedArmError::new(
+            "selected_difficulty/max_difficulty",
+            "两个难度字段必须存在且不是同一个字段",
+        ));
+    }
+
+    let save_busy = check_reads(&payload.managed.reads, rt)
+        .map_err(|e| ManagedArmError::new("save_busy", e.reason_text()))?;
+
+    Ok(ManagedArmedSet {
+        adapter_digest,
+        payload: payload.clone(),
+        resolved_methods,
+        singletons,
+        fields,
+        constants: payload.managed.constants.clone(),
+        save_busy,
     })
 }

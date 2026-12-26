@@ -98,6 +98,7 @@ struct Auxiliary {
     storage: StorageRuntime,
     wave_plan: WavePlanRuntime,
     farm: FarmRuntime,
+    world_boss: crate::map_target::WorldBossRuntime,
 }
 
 /// 辅助类型错误只保留原因部分，其余错误保留完整文本。
@@ -160,6 +161,7 @@ fn locate(
     let storage_types = storage::identify(&model, logical.get(LogicalKey::Slot));
     let wave_plan_types = WavePlanTypes::identify(&model);
     let farm_types = FarmTypes::identify(&model);
+    let world_boss_types = crate::map_target::WorldBossTypes::identify(&model);
     let mut indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
     indices.extend(save.iter().chain(&localization).map(|t| t.index));
     indices.extend(manager.iter().map(|(t, _)| t.index));
@@ -168,6 +170,7 @@ fn locate(
     indices.extend(storage_types.indices());
     indices.extend(wave_plan_types.indices());
     indices.extend(farm_types.indices());
+    indices.extend(world_boss_types.indices());
     let by_index = type_info_slots_for(model.pe(), &model, &indices)?;
     let addresses = |index: u32| -> Option<Vec<u64>> {
         by_index
@@ -210,6 +213,7 @@ fn locate(
         storage: storage_types.into_runtime(addresses),
         wave_plan: wave_plan_types.into_runtime(addresses),
         farm: farm_types.into_runtime(addresses),
+        world_boss: world_boss_types.into_runtime(addresses),
     };
     Ok((runtime, catalog, aux, layouts))
 }
@@ -389,7 +393,18 @@ impl GameConnection {
     /// `None` 并记入 `issues`；只有进程退出或模块变化无法重新定位时返回错误。
     pub fn game_state(&mut self) -> Result<GameStatus, GameError> {
         self.refresh()?;
-        Ok(self.aux.state.read(&self.process, &self.runtime))
+        let mut status = self.aux.state.read(&self.process, &self.runtime);
+        // 当前地图原生资产键复用 farm 采集器已缓存/自洽定位的 SSO 名称偏移与地图资产名集合。
+        match self
+            .aux
+            .farm
+            .active_map_asset_key(&self.process, self.runtime.offsets())
+        {
+            Ok(key) => status.active_map_key = key,
+            Err(e @ GameError::ProcessExited { .. }) => return Err(e),
+            Err(e) => status.issues.push(reason(e)),
+        }
+        Ok(status)
     }
 
     /// 读取一个格子的锁定状态与身份（只读）。
@@ -522,6 +537,17 @@ impl GameConnection {
         self.aux
             .farm
             .read(&self.process, self.runtime.offsets(), &status)
+    }
+
+    /// 深度托管选图用的地图候选只读列表与世界首领配额三元组（`docs/m13-spec.md` 第 6.2 节，纯只读）。
+    pub fn map_candidates(&mut self) -> Result<Vec<crate::map_target::MapCandidate>, GameError> {
+        let sample = self.farm_sample()?;
+        let boss = match self.aux.world_boss.read(&self.process, &self.runtime) {
+            Ok(b) => b,
+            Err(e @ GameError::ProcessExited { .. }) => return Err(e),
+            Err(_) => None,
+        };
+        Ok(crate::map_target::build_map_candidates(&sample.maps, boss))
     }
 
     /// 读取仓库页与格位布局（`docs/m11b-spec.md` 第 2 节，只读）。

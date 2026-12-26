@@ -2,9 +2,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deskrawl_exec_proto::{ActionKey, MoveKey};
+use deskrawl_exec_proto::{
+    ActionKey, FieldKey, ManagedArmPayload, ManagedConstants, ManagedKey, ManagedMethodMode,
+    MoveKey, Reads, SingletonKey,
+};
 
-use crate::runtime::{ClassHandle, MethodInfo, SaveBusyRule};
+use crate::runtime::{ClassHandle, FieldHandle, MethodInfo, SaveBusyRule};
 
 /// 接收对象的位置：声明类型与静态字段名。只缓存位置，不缓存对象本身。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +75,82 @@ impl ArmedSet {
     }
 }
 
+/// `ArmManaged` 时核对通过的一个托管方法条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedManagedMethod {
+    /// 逻辑名。
+    pub key: ManagedKey,
+    /// 接收模式（决定调用时如何取接收者）。
+    pub mode: ManagedMethodMode,
+    /// 解析出的方法。
+    pub method: MethodInfo,
+    /// 单例接收者位置（仅 `Singleton` 模式有值）。
+    pub receiver: Option<ResolvedReceiver>,
+}
+
+/// `ArmManaged` 时核对通过的一个单例位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedManagedSingleton {
+    /// 单例逻辑名。
+    pub key: SingletonKey,
+    /// 单例声明类。
+    pub class: ClassHandle,
+    /// 自类型静态字段名。
+    pub static_field: String,
+}
+
+/// `ArmManaged` 时核对通过的一个字段位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedManagedField {
+    /// 字段逻辑名。
+    pub key: FieldKey,
+    /// 字段句柄。
+    pub field: FieldHandle,
+    /// 是否静态字段。
+    pub is_static: bool,
+}
+
+/// `ArmManaged` 核对通过后原子替换的托管启用集合；与 `ArmedSet` 独立共存。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedArmedSet {
+    /// 适配包标识摘要。
+    pub adapter_digest: [u8; 32],
+    /// 原始 `ArmManaged` 载荷（供 `Probe` 完整重核对）。
+    pub payload: ManagedArmPayload,
+    /// 核对通过的 31 个方法。
+    pub resolved_methods: Vec<ResolvedManagedMethod>,
+    /// 核对通过的 8 个单例位置。
+    pub singletons: Vec<ResolvedManagedSingleton>,
+    /// 核对通过的 29 个字段。
+    pub fields: Vec<ResolvedManagedField>,
+    /// 13 个枚举/状态常量。
+    pub constants: ManagedConstants,
+    /// 核对通过的存档系统“忙”标志读取规则。
+    pub save_busy: SaveBusyRule,
+}
+
+impl ManagedArmedSet {
+    /// 按逻辑名取托管方法。
+    pub fn get_method(&self, key: ManagedKey) -> Option<&ResolvedManagedMethod> {
+        self.resolved_methods.iter().find(|m| m.key == key)
+    }
+
+    /// 按逻辑名取单例位置。
+    pub fn get_singleton(&self, key: SingletonKey) -> Option<&ResolvedManagedSingleton> {
+        self.singletons.iter().find(|s| s.key == key)
+    }
+
+    /// 按逻辑名取字段句柄。
+    pub fn get_field(&self, key: FieldKey) -> Option<FieldHandle> {
+        self.fields.iter().find(|f| f.key == key).map(|f| f.field)
+    }
+
+    /// 原始 `reads` 规则。
+    pub fn reads(&self) -> &Reads {
+        &self.payload.managed.reads
+    }
+}
+
 /// 第一次处理时记录的线程编号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadRecord {
@@ -85,6 +164,7 @@ pub struct ThreadRecord {
 #[derive(Debug, Default)]
 pub struct ExecutorState {
     pub(crate) armed: Option<ArmedSet>,
+    pub(crate) managed: Option<ManagedArmedSet>,
     pub(crate) threads: Option<ThreadRecord>,
     pub(crate) in_progress: bool,
     pub(crate) last_seq: u64,
@@ -104,6 +184,16 @@ impl ExecutorState {
     /// 已启用的条目。
     pub fn armed(&self) -> Option<&ArmedSet> {
         self.armed.as_ref()
+    }
+
+    /// 托管槽是否已启用。
+    pub fn is_managed_armed(&self) -> bool {
+        self.managed.is_some()
+    }
+
+    /// 已启用的托管集合。
+    pub fn managed(&self) -> Option<&ManagedArmedSet> {
+        self.managed.as_ref()
     }
 
     /// 记录的线程编号。
@@ -129,6 +219,7 @@ impl ExecutorState {
     /// 清除启用状态与全部缓存（`Unload`，或宿主进程编号变化后换了一块共享内存）。
     pub fn clear(&mut self) {
         self.armed = None;
+        self.managed = None;
         self.threads = None;
         self.last_seq = 0;
     }

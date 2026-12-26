@@ -196,6 +196,19 @@ impl ManagedBackend for LiveBackend<'_> {
     fn bulk_applied_before(&self) -> bool {
         self.app.bulk_applied_before().unwrap_or(false)
     }
+
+    fn perform_native(
+        &mut self,
+        request: &deskrawl_managed::NativeRequest,
+    ) -> Result<deskrawl_managed::NativeResult, ManagedError> {
+        self.app.execute_native(request)
+    }
+
+    fn equipment_summary(
+        &mut self,
+    ) -> Result<Option<deskrawl_managed::EquippedSummary>, ManagedError> {
+        self.app.managed_equipment_summary()
+    }
 }
 
 /// 已就绪的执行器运行前提。
@@ -331,6 +344,12 @@ impl App {
             if matches!(command, Command::Stop { .. } | Command::Reset) {
                 app.drag_confirmed.store(false, Ordering::SeqCst);
             }
+            if matches!(
+                command,
+                Command::Pause | Command::Stop { .. } | Command::Reset
+            ) {
+                app.close_cached_native_session();
+            }
             let mut slot = lock(&app.managed);
             let report = slot
                 .machine
@@ -370,8 +389,29 @@ impl App {
     ) -> Result<Value, AppError> {
         let settings = ManagedSettings::from_value(&value)
             .map_err(|errors| AppError::InvalidRequest(errors.join("；")))?;
+        let allow_online = self.inner().settings.writes.allow_online;
+        let tables = self.native_game_enum_tables();
+        settings
+            .deep
+            .validate_with_catalog(&tables, allow_online)
+            .map_err(|errors| AppError::InvalidRequest(errors.join("；")))?;
+        let deep_risky = settings.deep.enabled
+            && (settings.auto_execute
+                || settings.deep.auto_reconnect
+                || settings.deep.auto_open_chests
+                || settings.deep.disposition.enabled
+                || settings.deep.equip_upgrade.enabled);
+        if deep_risky && !confirm_risk {
+            return Err(AppError::InvalidRequest(
+                "开启深度托管原生动作需要确认风险（confirm_risk: true）：开启后将自动调用游戏函数执行拾取、回城入图、开箱、换装、按品质处置或重连等操作，每次真实写入前会自动完整备份存档目录；换装与开箱请先在城镇小步验证"
+                    .to_owned(),
+            ));
+        }
         let app = Arc::clone(self);
         blocking(move || {
+            if !settings.deep.enabled {
+                app.close_cached_native_session();
+            }
             let mut slot = lock(&app.managed);
             let effective_auto = slot
                 .machine
@@ -614,6 +654,12 @@ impl App {
     /// 解析执行器使用的 `(adapter_id, ActionsFile)`：
     /// - 已加载外部适配包时严格以该包的 `actions.json` 为准，缺失或缺少 `reads` 时拒绝启用，不回退；
     /// - 本机模式（未加载外部适配包）时在内存中调用 `deskrawl_game::discover_executor_entries`（D-004）。
+    pub(super) fn resolve_executor_actions_for_native(
+        &self,
+    ) -> Result<(String, ActionsFile), String> {
+        self.resolve_executor_actions()
+    }
+
     fn resolve_executor_actions(&self) -> Result<(String, ActionsFile), String> {
         let pkg = {
             let inner = self.inner();
@@ -1036,6 +1082,8 @@ impl App {
         }
 
         // ---- 3. 安装钩子并发送 Probe / Arm / 命令 ----
+        // 先释放长驻原生会话的钩子，避免与本次批量会话双钩子冲突。
+        self.close_cached_native_session();
         let mut session = match self.executor.open_session(ready.pid, &ready.dll_path) {
             Ok(s) => s,
             Err(e) => {
@@ -1347,6 +1395,8 @@ impl App {
         let blocker = self.backend.write_blocker();
         let save = self.backend.save_state().map_err(|e| e.to_string());
         let applied_before = self.applied_before().unwrap_or(false);
+        let extras = self.native_obs_extras();
+        let equipment = self.managed_equipment_summary().ok().flatten();
         let mut inner = self.inner();
         if inner.session != session {
             return Err(ManagedError::NotConnected);
@@ -1384,6 +1434,12 @@ impl App {
             item_catalog,
             write_refusal,
             applied_before,
+            equipment,
+            maps: extras.maps,
+            world_difficulties: extras.world_difficulties,
+            equip_slot_ids: extras.equip_slot_ids,
+            hero_classes: extras.hero_classes,
+            character_modes: extras.character_modes,
         })
     }
 

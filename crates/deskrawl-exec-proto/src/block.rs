@@ -1,16 +1,19 @@
-//! 请求、整块解码与纯函数状态转换（`docs/executor-spec.md` 第 3.2、3.3 节）。
+//! 请求、整块解码与纯函数状态转换（`docs/executor-spec.md` 第 3.2、3.3 节、`docs/m13-spec.md` 第 1 节）。
 
 use sha2::{Digest, Sha256};
 
 use crate::layout::{
-    LEN_MOVE_FIELDS, LEN_RESERVED_112, MAGIC, OFF_ADAPTER_DIGEST, OFF_ARG, OFF_DEADLINE_MS,
-    OFF_DONE_SEQ, OFF_EXPECTED_SIGNATURE, OFF_HOST_PID, OFF_KIND, OFF_MAGIC, OFF_MOVE_COUNT,
-    OFF_MOVE_DIR, OFF_MOVE_FROM, OFF_MOVE_TO, OFF_PAYLOAD, OFF_REQUEST_SEQ, OFF_RESERVED_44,
-    OFF_RESERVED_112, OFF_RESPONSE, OFF_STATE, OFF_VERSION, PAYLOAD_CAPACITY, PAYLOAD_MAX_JSON,
-    PROTOCOL_VERSION, RESPONSE_END, SHM_SIZE, ShmBuf, first_nonzero, read_u32, read_u64, write_u32,
-    write_u64, zero,
+    LEN_RESERVED_180, MAGIC, MAP_ID_CAPACITY, OFF_ADAPTER_DIGEST, OFF_ARG, OFF_DEADLINE_MS,
+    OFF_DONE_SEQ, OFF_EXPECTED_SIGNATURE, OFF_HOST_PID, OFF_KIND, OFF_MAGIC, OFF_MAP_ID,
+    OFF_MAP_ID_LEN, OFF_PARAM_0, OFF_PARAM_1, OFF_PARAM_2, OFF_PARAM_3, OFF_PAYLOAD,
+    OFF_REQUEST_SEQ, OFF_RESERVED_44, OFF_RESERVED_180, OFF_RESPONSE, OFF_STATE, OFF_VERSION,
+    PAYLOAD_CAPACITY, PAYLOAD_MAX_JSON, PROTOCOL_VERSION, RESPONSE_END, SHM_SIZE, ShmBuf,
+    first_nonzero, read_u32, read_u64, write_u32, write_u64, zero,
 };
-use crate::{ArmPayload, Command, CommandKind, MoveDirection, ProtoError, Rarity, Response};
+use crate::{
+    ArmPayload, Command, CommandKind, ManagedArmPayload, MoveDirection, ProtoError, Rarity,
+    Response,
+};
 
 /// 共享内存中的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,22 +59,30 @@ pub fn adapter_digest(adapter_id: &str) -> [u8; 32] {
 pub struct Request {
     /// 命令。
     pub command: Command,
-    /// 适配包标识摘要；`Arm` 时必须等于 `adapter_digest(payload.adapter_id)`。
+    /// 适配包标识摘要；`Arm` 与 `ArmManaged` 时必须等于 `adapter_digest(payload.adapter_id)`。
     pub adapter_digest: [u8; 32],
-    /// 宿主计划时的背包摘要。
+    /// 宿主计划时的背包摘要（`0` 表示组件不核对）。
     pub expected_signature: u64,
     /// 截止时间（毫秒，单调时钟）。
     pub deadline_ms: u64,
 }
 
 impl Request {
-    /// 把请求字段（种类、参数、摘要、截止时间与载荷区）写入缓冲区。
+    /// 把请求字段写入缓冲区。
     ///
-    /// 先完成全部校验再写入，出错时缓冲区不变。不修改魔数、序号、状态与响应区；
+    /// 先完成全部参数与载荷校验再写入，出错时缓冲区不变。不修改魔数、序号、状态与响应区；
     /// 完整的“开始请求”转换见 [`host_begin`]。
     pub fn encode(&self, buf: &mut ShmBuf) -> Result<(), ProtoError> {
+        self.command.validate_params()?;
         let payload = match &self.command {
             Command::Arm(p) => {
+                let json = p.encode()?;
+                if adapter_digest(&p.adapter_id) != self.adapter_digest {
+                    return Err(ProtoError::AdapterDigestMismatch);
+                }
+                Some(json)
+            }
+            Command::ArmManaged(p) => {
                 let json = p.encode()?;
                 if adapter_digest(&p.adapter_id) != self.adapter_digest {
                     return Err(ProtoError::AdapterDigestMismatch);
@@ -86,25 +97,22 @@ impl Request {
         buf[OFF_ADAPTER_DIGEST..OFF_ADAPTER_DIGEST + 32].copy_from_slice(&self.adapter_digest);
         write_u64(buf, OFF_EXPECTED_SIGNATURE, self.expected_signature);
         write_u64(buf, OFF_DEADLINE_MS, self.deadline_ms);
-        // 搬运参数区：仅 MoveSlot 写入，其余命令清 0，保证“解码后再编码”逐字节一致。
-        match &self.command {
-            Command::MoveSlot {
-                direction,
-                from,
-                to,
-                count,
-            } => {
-                write_u32(buf, OFF_MOVE_DIR, direction.code());
-                write_u32(buf, OFF_MOVE_FROM, *from);
-                write_u32(buf, OFF_MOVE_TO, *to);
-                write_u32(buf, OFF_MOVE_COUNT, *count);
-            }
-            _ => zero(buf, OFF_MOVE_DIR, OFF_MOVE_DIR + LEN_MOVE_FIELDS),
+
+        let p = self.command.param_words();
+        write_u32(buf, OFF_PARAM_0, p[0]);
+        write_u32(buf, OFF_PARAM_1, p[1]);
+        write_u32(buf, OFF_PARAM_2, p[2]);
+        write_u32(buf, OFF_PARAM_3, p[3]);
+
+        // map_id 区：先整体清零再按命令写入，保证尾部与未使用字段恒为 0。
+        zero(buf, OFF_MAP_ID_LEN, OFF_RESERVED_180);
+        if let Some(map_id) = self.command.map_id() {
+            write_u32(buf, OFF_MAP_ID_LEN, map_id.len() as u32);
+            buf[OFF_MAP_ID..OFF_MAP_ID + map_id.len()].copy_from_slice(map_id.as_bytes());
         }
-        zero(buf, OFF_RESERVED_112, OFF_RESERVED_112 + LEN_RESERVED_112);
+        zero(buf, OFF_RESERVED_180, OFF_RESERVED_180 + LEN_RESERVED_180);
         zero(buf, OFF_PAYLOAD, SHM_SIZE);
         if let Some(json) = payload {
-            // encode 已保证长度不超过 3068，转换为 u32 不会丢位。
             write_u32(buf, OFF_PAYLOAD, json.len() as u32);
             buf[OFF_PAYLOAD + 4..OFF_PAYLOAD + 4 + json.len()].copy_from_slice(&json);
         }
@@ -125,57 +133,127 @@ impl Request {
     fn decode_region(buf: &ShmBuf, kind_code: u32) -> Result<Self, ProtoError> {
         let kind = CommandKind::from_code(kind_code).ok_or(ProtoError::UnknownKind(kind_code))?;
         let arg = read_u32(buf, OFF_ARG);
+        let p = [
+            read_u32(buf, OFF_PARAM_0),
+            read_u32(buf, OFF_PARAM_1),
+            read_u32(buf, OFF_PARAM_2),
+            read_u32(buf, OFF_PARAM_3),
+        ];
+        let map_id_len = read_u32(buf, OFF_MAP_ID_LEN);
+        if map_id_len > MAP_ID_CAPACITY as u32 {
+            return Err(ProtoError::InvalidMapId(format!(
+                "长度 {map_id_len} 超过 {MAP_ID_CAPACITY}"
+            )));
+        }
+        let tail_start = OFF_MAP_ID + map_id_len as usize;
+        let tail_end = OFF_MAP_ID + MAP_ID_CAPACITY;
+        if let Some(offset) = first_nonzero(buf, tail_start, tail_end - tail_start) {
+            return Err(ProtoError::NonZeroReserved { offset });
+        }
+
         let mut adapter = [0u8; 32];
         adapter.copy_from_slice(&buf[OFF_ADAPTER_DIGEST..OFF_ADAPTER_DIGEST + 32]);
         let bad_arg = ProtoError::InvalidArg {
             kind: kind_code,
             arg,
         };
+
         let command = match kind {
-            CommandKind::SalvageAll => Command::SalvageAll {
-                rarity: Rarity::from_value(arg).ok_or(bad_arg)?,
-            },
-            // 搬运命令的 arg 是方向编码，不能落入“其余命令 arg 必须为 0”的检查。
-            CommandKind::MoveSlot => {
-                let direction = MoveDirection::from_code(arg).ok_or(bad_arg)?;
-                let from = read_u32(buf, OFF_MOVE_FROM);
-                let to = read_u32(buf, OFF_MOVE_TO);
-                let count = read_u32(buf, OFF_MOVE_COUNT);
-                // 数量 0 没有意义：不做隐式归一化，直接拒绝，避免“请求数量”与“执行数量”不一致。
-                if count == 0 {
-                    return Err(ProtoError::InvalidMoveValue {
-                        field: "count",
-                        value: count,
-                    });
-                }
-                Command::MoveSlot {
-                    direction,
-                    from,
-                    to,
-                    count,
-                }
-            }
-            _ if arg != 0 => return Err(bad_arg),
             CommandKind::Arm => {
-                let payload = decode_payload(buf)?;
-                // 头部摘要与载荷不一致说明请求被部分改写，组件不能据此启用。
+                let payload = decode_arm_payload(buf)?;
                 if adapter_digest(&payload.adapter_id) != adapter {
                     return Err(ProtoError::AdapterDigestMismatch);
                 }
                 Command::Arm(payload)
             }
+            CommandKind::ArmManaged => {
+                let payload = decode_managed_payload(buf)?;
+                if adapter_digest(&payload.adapter_id) != adapter {
+                    return Err(ProtoError::AdapterDigestMismatch);
+                }
+                Command::ArmManaged(payload)
+            }
+            CommandKind::SalvageAll => Command::SalvageAll {
+                rarity: Rarity::from_value(arg).ok_or(bad_arg)?,
+            },
+            CommandKind::MoveSlot => {
+                let direction = MoveDirection::from_code(arg).ok_or(bad_arg)?;
+                if p[0] != arg {
+                    return Err(ProtoError::InvalidMoveValue {
+                        field: "direction",
+                        value: p[0],
+                    });
+                }
+                Command::MoveSlot {
+                    direction,
+                    from: p[1],
+                    to: p[2],
+                    count: p[3],
+                }
+            }
             CommandKind::Probe => Command::Probe,
             CommandKind::SellAll => Command::SellAll,
             CommandKind::DepositAll => Command::DepositAll,
             CommandKind::Unload => Command::Unload,
+            CommandKind::PickupGround => Command::PickupGround { max_pickups: p[0] },
+            CommandKind::CarriageCollect => Command::CarriageCollect { max_collect: p[0] },
+            CommandKind::OpenNextChest => Command::OpenNextChest {
+                min_slot_plus_one: p[0],
+            },
+            CommandKind::ReturnTown => Command::ReturnTown { mode: p[0] },
+            CommandKind::EnterMap => {
+                let slice = &buf[OFF_MAP_ID..tail_start];
+                let map_id = std::str::from_utf8(slice)
+                    .map_err(|_| ProtoError::InvalidMapId("map_id 不是合法 UTF-8".to_owned()))?
+                    .to_owned();
+                Command::EnterMap {
+                    map_id,
+                    mythic_tier: arg,
+                    require_town: p[0] != 0,
+                }
+            }
+            CommandKind::SetDifficulty => Command::SetDifficulty { difficulty: arg },
+            CommandKind::EquipItem => Command::EquipItem {
+                equip_slot_id: arg,
+                src_index: p[0],
+            },
+            CommandKind::MythicAdvance => Command::MythicAdvance {
+                next_tier: p[0] != 0,
+            },
+            CommandKind::RecoverDeath => Command::RecoverDeath { retreat: arg != 0 },
+            CommandKind::ReconnectSlot => Command::ReconnectSlot {
+                mode: arg,
+                slot_index: p[0],
+            },
         };
-        // 非搬运命令的搬运参数区必须为 0（搬运命令的字段已整体解码）。
-        if kind != CommandKind::MoveSlot
-            && let Some(offset) = first_nonzero(buf, OFF_MOVE_DIR, LEN_MOVE_FIELDS)
-        {
-            return Err(ProtoError::NonZeroReserved { offset });
+
+        // 规范字一致性：解码出的命令再编码必须还原同样的 arg / p0..p3 / map_id_len，
+        // 这样任何禁用参数位非 0 或非规范布尔编码（例如 p0=2）都会被拒绝。
+        command.validate_params()?;
+        if command.arg() != arg {
+            return Err(ProtoError::InvalidArg {
+                kind: kind_code,
+                arg,
+            });
         }
+        let want_p = command.param_words();
+        if let Some(i) = (0..4).find(|&i| want_p[i] != p[i]) {
+            const FIELDS: [&str; 4] = ["p0", "p1", "p2", "p3"];
+            return Err(ProtoError::InvalidParam {
+                kind: kind_code,
+                field: FIELDS[i],
+                value: p[i],
+            });
+        }
+        let expected_map_len = command.map_id().map_or(0usize, str::len) as u32;
+        if map_id_len != expected_map_len {
+            return Err(ProtoError::InvalidMapId(format!(
+                "map_id_len {map_id_len} 与命令要求的 {expected_map_len} 不符"
+            )));
+        }
+
         if kind != CommandKind::Arm
+            && kind != CommandKind::ArmManaged
             && let Some(offset) = first_nonzero(buf, OFF_PAYLOAD, PAYLOAD_CAPACITY)
         {
             return Err(ProtoError::NonZeroPayload { offset });
@@ -189,7 +267,7 @@ impl Request {
     }
 }
 
-fn decode_payload(buf: &ShmBuf) -> Result<ArmPayload, ProtoError> {
+fn payload_slice(buf: &ShmBuf) -> Result<&[u8], ProtoError> {
     let declared = read_u32(buf, OFF_PAYLOAD) as usize;
     // 先按声明长度检查上限再切片，任意长度值都不会越界。
     if declared > PAYLOAD_MAX_JSON {
@@ -203,7 +281,15 @@ fn decode_payload(buf: &ShmBuf) -> Result<ArmPayload, ProtoError> {
     if let Some(offset) = first_nonzero(buf, end, SHM_SIZE - end) {
         return Err(ProtoError::NonZeroPayload { offset });
     }
-    ArmPayload::decode(&buf[start..end])
+    Ok(&buf[start..end])
+}
+
+fn decode_arm_payload(buf: &ShmBuf) -> Result<ArmPayload, ProtoError> {
+    ArmPayload::decode(payload_slice(buf)?)
+}
+
+fn decode_managed_payload(buf: &ShmBuf) -> Result<ManagedArmPayload, ProtoError> {
+    ManagedArmPayload::decode(payload_slice(buf)?)
 }
 
 /// 整个共享内存块的解码结果。
@@ -234,7 +320,7 @@ impl Block {
             return Err(ProtoError::UnsupportedVersion(version));
         }
         if let Some(offset) = first_nonzero(buf, OFF_RESERVED_44, 4)
-            .or_else(|| first_nonzero(buf, OFF_RESERVED_112, LEN_RESERVED_112))
+            .or_else(|| first_nonzero(buf, OFF_RESERVED_180, LEN_RESERVED_180))
         {
             return Err(ProtoError::NonZeroReserved { offset });
         }
@@ -271,7 +357,6 @@ impl Block {
         }
         let request = if state == State::Idle {
             // 空闲状态的请求区与载荷区必须全 0，保证解码结果能原样编码回去。
-            // 空闲时请求参数区、搬运参数区、保留区与载荷区都必须为 0。
             if let Some(offset) = first_nonzero(buf, OFF_ARG, OFF_PAYLOAD - OFF_ARG)
                 .or_else(|| first_nonzero(buf, OFF_PAYLOAD, PAYLOAD_CAPACITY))
             {
