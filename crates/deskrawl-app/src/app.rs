@@ -28,6 +28,8 @@ use crate::executor::{Executor, Win32Executor};
 use crate::revision::{DocStatus, check_revision, current_revision};
 use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
+mod farm;
+pub use farm::FarmQuery;
 mod managed;
 mod steam;
 mod storage;
@@ -258,6 +260,10 @@ pub struct App {
     steam: Mutex<steam::SteamState>,
     /// settings 中 `network.enabled` 为假（供 Steam 客户端在请求前查询）。
     network_off: Arc<AtomicBool>,
+    /// M12b 刷图统计会话、局计时与校准（独立锁，不进 `Inner`、不触发快照 SSE）。
+    farm: Mutex<farm::FarmAppState>,
+    /// 刷图后台采样循环是否已启动（保证只启动一次）。
+    farm_sampler_started: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -381,6 +387,13 @@ impl App {
         let steam_client = SteamClient::new(parts.steam, probe)
             .map_err(|e| AppError::Internal(format!("无法创建 Steam 客户端：{e}")))?;
         let steam = steam::load_state(&parts.store);
+        let farm_state = farm::FarmAppState::load(
+            parts
+                .store
+                .data_dir()
+                .runtime_dir()
+                .join("map_efficiency.json"),
+        );
         Ok(Arc::new(Self {
             store: parts.store,
             log,
@@ -428,6 +441,8 @@ impl App {
             steam_client,
             steam: Mutex::new(steam),
             network_off,
+            farm: Mutex::new(farm_state),
+            farm_sampler_started: AtomicBool::new(false),
         }))
     }
 
@@ -996,6 +1011,7 @@ impl App {
     /// 启动定时刷新任务与托管驱动任务；服务退出时结束。需要在 tokio 运行时中调用。
     pub fn spawn_monitor(self: &Arc<Self>) {
         self.spawn_managed();
+        self.spawn_farm_sampler();
         let app = Arc::clone(self);
         tokio::spawn(async move {
             loop {

@@ -18,8 +18,9 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::HOTKEY_CAPTURE_TIMEOUT;
 use crate::app::{
-    App, StorageMoveSpec, TransferSpec, WriteMode, WriteRequest, WriteSource, parse_direction,
-    parse_items, parse_sale_items, parse_transfer_direction, parse_transfer_indices, receipt_entry,
+    App, FarmQuery, StorageMoveSpec, TransferSpec, WriteMode, WriteRequest, WriteSource,
+    parse_direction, parse_items, parse_sale_items, parse_transfer_direction,
+    parse_transfer_indices, receipt_entry,
 };
 use crate::error::AppError;
 use crate::hotkey::HotkeyCapture;
@@ -47,6 +48,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/catalog", get(catalog))
         .route("/character", get(character))
         .route("/plan/preview", get(plan_preview))
+        .route("/farm/overview", get(farm_overview))
+        .route("/farm/session/start", post(farm_session_start))
+        .route("/farm/session/stop", post(farm_session_stop))
+        .route("/farm/session/reset", post(farm_session_reset))
+        .route("/farm/calibration/reset", post(farm_calibration_reset))
         .route("/catalog/icon/{asset}", get(catalog_icon))
         .route("/rules", get(rules))
         .route("/rules/save", post(rules_save))
@@ -272,6 +278,47 @@ async fn character(State(app): AppState) -> ApiResult {
 async fn plan_preview(State(app): AppState) -> ApiResult {
     let worker = Arc::clone(&app);
     let value = tokio::task::spawn_blocking(move || worker.plan_preview_json())
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
+}
+
+async fn farm_overview(State(app): AppState, uri: Uri) -> ApiResult {
+    let query = FarmQuery::parse(uri.query())?;
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.farm_overview_json(query))
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
+}
+
+async fn farm_session_start(State(app): AppState, _body: Bytes) -> ApiResult {
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.farm_session_start())
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
+}
+
+async fn farm_session_stop(State(app): AppState, _body: Bytes) -> ApiResult {
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.farm_session_stop())
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
+}
+
+async fn farm_session_reset(State(app): AppState, _body: Bytes) -> ApiResult {
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.farm_session_reset())
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
+}
+
+async fn farm_calibration_reset(State(app): AppState, _body: Bytes) -> ApiResult {
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.farm_calibration_reset())
         .await
         .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
     ok(&value)

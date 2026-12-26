@@ -7,6 +7,7 @@ import { createInventory } from "./view-inventory.js";
 import { createStorage } from "./view-storage.js";
 import { createCharacter } from "./view-character.js";
 import { createPlanPreview } from "./view-plan.js";
+import { createFarmView } from "./view-farm.js";
 import { createRules } from "./view-rules.js";
 import { createAdapt } from "./view-adapt.js";
 import { createLogs } from "./view-logs.js";
@@ -15,7 +16,7 @@ import { createSettings } from "./view-settings.js";
 import { createManaged } from "./view-managed.js";
 import { createSteam } from "./view-steam.js";
 
-const TABS = ["inventory", "storage", "character", "plan", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
+const TABS = ["inventory", "storage", "character", "plan", "farm", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
@@ -421,6 +422,7 @@ async function start() {
   views.storage = createStorage(ctx, document.getElementById("panel-storage"));
   views.character = createCharacter(ctx, document.getElementById("panel-character"));
   views.plan = createPlanPreview(ctx, document.getElementById("panel-plan"));
+  views.farm = createFarmView(ctx, document.getElementById("panel-farm"));
   window.addEventListener("pagehide", () => {
     views[activeTab]?.hide?.();
   });

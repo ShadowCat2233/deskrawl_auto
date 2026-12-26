@@ -24,6 +24,7 @@ pub mod connection;
 mod convert;
 mod error;
 pub mod executor_entries;
+mod farm;
 mod game_state;
 pub mod icons;
 pub mod identify;
@@ -53,6 +54,10 @@ pub use error::GameError;
 pub use executor_entries::{
     DiscoveredEntry, EntriesError, ExecutorEntries, discover_executor_entries,
     discover_executor_entries_with, discover_save_busy_read,
+};
+pub use farm::{
+    ActiveRunSummary, FarmLogCounts, FarmMapSample, FarmObservedItem, FarmRequirementView,
+    FarmSample,
 };
 pub use game_state::{CarriageAutomation, GameStatus};
 pub use identify::{LogicalKey, LogicalTypes, identify};

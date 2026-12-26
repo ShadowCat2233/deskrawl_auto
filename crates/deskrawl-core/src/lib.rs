@@ -28,6 +28,7 @@ mod catalog;
 mod compile;
 mod error;
 mod eval;
+pub mod farm_stats;
 mod item_catalog;
 pub mod market;
 mod model;

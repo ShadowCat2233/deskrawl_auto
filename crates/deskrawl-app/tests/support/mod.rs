@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -21,9 +21,10 @@ use deskrawl_core::{
     Affix, Container, ContainerKind, EnumCatalog, EnumKind, Instance, InstanceState, ItemCatalog,
     ItemDef, Slot, Snapshot,
 };
+use deskrawl_game::item_catalog::LocalizationTable;
 use deskrawl_game::{
-    ByteOutcome, ByteWrite, CharacterEquipment, GameStatus, LockField, LockSlot, SaveState,
-    StoragePage, StorageState, WavePlanPreview, uid_digest,
+    ByteOutcome, ByteWrite, CharacterEquipment, FarmSample, GameStatus, LockField, LockSlot,
+    SaveState, StoragePage, StorageState, WavePlanPreview, uid_digest,
 };
 use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
 use deskrawl_steam::{SteamConfig, TlsRoots as SteamRoots};
@@ -325,6 +326,12 @@ pub struct FakeBackend {
     pub storage_capacity: Mutex<Option<u32>>,
     /// 覆盖 `storage_state()` 返回的仓库页布局（M11b 测试用）。
     pub storage_state: Mutex<Option<StorageState>>,
+    /// 模拟的刷图统计只读样本（M12b，默认 `layout_ok = true` 空样本）。
+    pub farm: Mutex<FarmSample>,
+    /// `farm_sample()` 被调用次数（含后台 2 秒循环）。
+    pub farm_calls: AtomicUsize,
+    /// 覆盖 `localization_table()` 返回的本地化表（M12b 测试用）。
+    pub farm_localization: Mutex<Option<LocalizationTable>>,
 }
 
 impl FakeBackend {
@@ -527,6 +534,22 @@ impl GameBackend for FakeBackend {
             .unwrap()
             .clone()
             .ok_or_else(|| AppError::Game("当前后端不支持掉落计划读取".to_owned()))
+    }
+
+    fn farm_sample(&self) -> Result<FarmSample, AppError> {
+        self.require()?;
+        self.farm_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.farm.lock().unwrap().clone())
+    }
+
+    fn localization_table(&self) -> Result<LocalizationTable, AppError> {
+        self.require()?;
+        Ok(self
+            .farm_localization
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default())
     }
 
     fn runtime_types(&self) -> Result<Vec<RuntimeType>, AppError> {

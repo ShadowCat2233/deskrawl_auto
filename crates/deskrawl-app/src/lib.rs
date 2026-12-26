@@ -54,11 +54,11 @@ pub mod sys;
 
 pub use app::{
     AUTO_CHECK_DELAY, AUTO_CHECK_INTERVAL, App, AppParts, BatchOutcome, BatchReceipt, CookieSource,
-    Event, INVENTORY_TTL, ItemOutcome, LoginPoll, MAX_BATCH, MAX_STEAM_ITEMS, OperationRecord,
-    OperationStatus, Persistence, QUOTE_TTL, RECEIPT_SCHEMA, SaleItem, ShellStatus, StepView,
-    StorageMoveSpec, TransferSpec, UpdateStatus, WriteMode, WriteRequest, WriteSource, WriteTarget,
-    new_operation_id, parse_direction, parse_sale_items, parse_transfer_direction,
-    parse_transfer_indices,
+    Event, FarmQuery, INVENTORY_TTL, ItemOutcome, LoginPoll, MAX_BATCH, MAX_STEAM_ITEMS,
+    OperationRecord, OperationStatus, Persistence, QUOTE_TTL, RECEIPT_SCHEMA, SaleItem,
+    ShellStatus, StepView, StorageMoveSpec, TransferSpec, UpdateStatus, WriteMode, WriteRequest,
+    WriteSource, WriteTarget, new_operation_id, parse_direction, parse_sale_items,
+    parse_transfer_direction, parse_transfer_indices,
 };
 pub use backend::{
     ConnectInfo, Desktop, GameBackend, GameReader, open_in_explorer, runtime_types_of,

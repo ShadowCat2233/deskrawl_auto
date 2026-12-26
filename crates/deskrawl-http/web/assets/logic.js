@@ -1027,3 +1027,130 @@ export function planStatusMessage(data) {
   }
   return "暂无掉落预览数据。";
 }
+
+// ---- M12b 刷图统计与推荐纯展示辅助 ----
+
+// 中文紧凑数字格式：>= 1e8 显示 x.xx亿，>= 1e4 显示 x.x万，其余千分位整数。
+export function formatCompactInt(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "0";
+  }
+  const n = Math.trunc(value);
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  if (abs >= 100_000_000) {
+    const v = Math.round((n / 100_000_000) * 100) / 100;
+    return `${v}亿`;
+  }
+  if (abs >= 10_000) {
+    const v = Math.round((n / 10_000) * 10) / 10;
+    return `${v}万`;
+  }
+  return sign + formatGroupedInt(Math.abs(n));
+}
+
+// 毫秒时长格式化为中文秒/分（负值与非有限数显示占位符）。
+export function formatDurationMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+    return "—";
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)} 毫秒`;
+  }
+  if (ms < 60_000) {
+    const sec = Math.round(ms / 100) / 10;
+    return `${Number.isInteger(sec) ? sec.toFixed(0) : sec.toFixed(1)} 秒`;
+  }
+  const wholeSec = Math.floor(ms / 1000);
+  const minutes = Math.floor(wholeSec / 60);
+  const seconds = wholeSec % 60;
+  return seconds > 0 ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`;
+}
+
+// 掉落统计会话状态中文标签。
+export function farmSessionStateLabel(state) {
+  switch (state) {
+    case "idle":
+      return "未开始";
+    case "running":
+      return "统计中";
+    case "stopped":
+      return "已暂停";
+    default:
+      return "未知状态";
+  }
+}
+
+// 经验口径中文名称。
+export function xpBasisLabel(basis) {
+  switch (basis) {
+    case "planned":
+      return "计划物化经验";
+    case "encounter_template":
+      return "遭遇模板估算";
+    case "level_formula":
+      return "等级公式估算";
+    default:
+      return "未知口径";
+  }
+}
+
+// 经验口径徽标语义色（planned=ok 绿，encounter_template=warn 黄，其余 muted 灰）。
+export function xpBasisTone(basis) {
+  switch (basis) {
+    case "planned":
+      return "ok";
+    case "encounter_template":
+      return "warn";
+    default:
+      return "muted";
+  }
+}
+
+// 掉落明细筛选与条数截断（按 asset / item_name 子串大小写不敏感过滤，默认最多返回 300 条）。
+export function filterFarmAssetRows(rows, query, limit = 300) {
+  const list = Array.isArray(rows) ? rows : [];
+  const cap = Number.isFinite(limit) && limit >= 0 ? Math.trunc(limit) : 300;
+  const q = typeof query === "string" ? query.trim().toLowerCase() : "";
+  const matched = q
+    ? list.filter((row) => {
+        const asset = String(row?.asset ?? "").toLowerCase();
+        const name = String(row?.item_name ?? "").toLowerCase();
+        return asset.includes(q) || name.includes(q);
+      })
+    : list;
+  return {
+    totalMatched: matched.length,
+    rows: matched.slice(0, cap),
+  };
+}
+
+// 地图卡片主指标（按 mode + metric 选择单位时间效率或固定时长完整收益）。
+export function farmPrimaryMetric(map, params = {}) {
+  const mode = params?.mode === "fixed" ? "fixed" : "efficiency";
+  const metric = params?.metric === "gold" ? "gold" : "xp";
+  const fixedSecs = typeof params?.fixed_secs === "number" ? params.fixed_secs : 3600;
+  if (mode === "fixed" && metric === "gold") {
+    return { value: map?.gold_in_fixed ?? 0, text: formatCompactInt(map?.gold_in_fixed), unit: `固定 ${formatDurationMs(fixedSecs * 1000)}金币` };
+  }
+  if (mode === "fixed") {
+    return { value: map?.xp_in_fixed ?? 0, text: formatCompactInt(map?.xp_in_fixed), unit: `固定 ${formatDurationMs(fixedSecs * 1000)}经验` };
+  }
+  if (metric === "gold") {
+    return { value: map?.gold_per_hour ?? 0, text: formatCompactInt(map?.gold_per_hour), unit: "金币/小时" };
+  }
+  return { value: map?.xp_per_hour ?? 0, text: formatCompactInt(map?.xp_per_hour), unit: "经验/小时" };
+}
+
+// 地图推荐查询串构造（全部来自受控控件值）。
+export function farmOverviewQuery(params = {}) {
+  const parts = [
+    `mode=${params.mode === "fixed" ? "fixed" : "efficiency"}`,
+    `metric=${params.metric === "gold" ? "gold" : "xp"}`,
+    `fixed_secs=${encodeURIComponent(String(params.fixed_secs ?? 3600))}`,
+    `default_duration_secs=${encodeURIComponent(String(params.default_duration_secs ?? 120))}`,
+    `xp_gain=${encodeURIComponent(String(params.xp_gain ?? 0))}`,
+    `include_ineligible=${params.include_ineligible === true ? "true" : "false"}`,
+  ];
+  return `?${parts.join("&")}`;
+}

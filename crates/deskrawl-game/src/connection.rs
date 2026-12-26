@@ -14,6 +14,7 @@ use crate::bytes::{u16_at, u32_at};
 use crate::catalog::enum_catalog;
 use crate::character::{self, CharacterEquipment, CharacterRuntime};
 use crate::error::GameError;
+use crate::farm::{FarmRuntime, FarmTypes};
 use crate::game_state::{GameStatus, StateRuntime, StateTypes};
 use crate::identify::{LogicalKey, identify};
 use crate::il2cpp::{ExpectedClass, RuntimeOffsets, type_info_slots_for};
@@ -96,6 +97,7 @@ struct Auxiliary {
     character: CharacterRuntime,
     storage: StorageRuntime,
     wave_plan: WavePlanRuntime,
+    farm: FarmRuntime,
 }
 
 /// 辅助类型错误只保留原因部分，其余错误保留完整文本。
@@ -157,6 +159,7 @@ fn locate(
     let character_types = character::identify(&model);
     let storage_types = storage::identify(&model, logical.get(LogicalKey::Slot));
     let wave_plan_types = WavePlanTypes::identify(&model);
+    let farm_types = FarmTypes::identify(&model);
     let mut indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
     indices.extend(save.iter().chain(&localization).map(|t| t.index));
     indices.extend(manager.iter().map(|(t, _)| t.index));
@@ -164,6 +167,7 @@ fn locate(
     indices.extend(character_types.indices());
     indices.extend(storage_types.indices());
     indices.extend(wave_plan_types.indices());
+    indices.extend(farm_types.indices());
     let by_index = type_info_slots_for(model.pe(), &model, &indices)?;
     let addresses = |index: u32| -> Option<Vec<u64>> {
         by_index
@@ -205,6 +209,7 @@ fn locate(
         character: character_types.into_runtime(addresses),
         storage: storage_types.into_runtime(addresses),
         wave_plan: wave_plan_types.into_runtime(addresses),
+        farm: farm_types.into_runtime(addresses),
     };
     Ok((runtime, catalog, aux, layouts))
 }
@@ -508,6 +513,15 @@ impl GameConnection {
             .aux
             .wave_plan
             .read(&self.process, self.runtime.offsets()))
+    }
+
+    /// 读取刷图统计与推荐所需的全容器观测、等级经验、地图元数据与计划收益（纯只读）。
+    pub fn farm_sample(&mut self) -> Result<crate::farm::FarmSample, GameError> {
+        self.refresh()?;
+        let status = self.aux.state.read(&self.process, &self.runtime);
+        self.aux
+            .farm
+            .read(&self.process, self.runtime.offsets(), &status)
     }
 
     /// 读取仓库页与格位布局（`docs/m11b-spec.md` 第 2 节，只读）。

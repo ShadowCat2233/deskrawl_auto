@@ -1614,3 +1614,166 @@ details.card > summary {
   color: var(--bad);
   font-size: 0.76rem;
 }
+
+/* M12b 刷图统计与推荐 */
+.farm-badges,
+.farm-actions,
+.farm-rarity-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.farm-badges .badge,
+.farm-rarity-chips .badge {
+  margin-left: 0;
+}
+
+.farm-badge-ok {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.farm-badge-warn {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.farm-badge-bad,
+.farm-bad-text {
+  color: var(--bad);
+}
+
+.farm-badge-muted {
+  color: var(--muted);
+}
+
+.farm-badge-bad {
+  border-color: var(--bad);
+}
+
+.farm-session-bar,
+.farm-map-head,
+.farm-calibration-bar,
+.farm-map-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.6rem;
+}
+
+.farm-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.6rem 0.9rem;
+  align-items: end;
+}
+
+.farm-controls-grid .field input[type="number"] {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.farm-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.2rem;
+  cursor: pointer;
+}
+
+.farm-calibration-bar {
+  margin-top: 0.75rem;
+  padding: 0.55rem 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  justify-content: flex-start;
+}
+
+.farm-map-toolbar {
+  justify-content: flex-start;
+  margin-top: 0.75rem;
+}
+
+.farm-map-toolbar input[type="search"],
+.farm-asset-filter input[type="search"] {
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--fg);
+  min-width: 220px;
+}
+
+.farm-table-wrap {
+  overflow-x: auto;
+}
+
+.farm-small {
+  font-size: 0.82rem;
+}
+
+.farm-inline-error,
+.farm-asset-details p.farm-inline-error {
+  color: var(--bad);
+  font-size: 0.85rem;
+}
+
+.farm-reasons {
+  margin: 0.35rem 0;
+  padding-left: 1.2rem;
+  font-size: 0.82rem;
+}
+
+.farm-reqs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.35rem;
+}
+
+.farm-reqs .badge {
+  margin-left: 0;
+}
+
+.farm-map-card.farm-map-ineligible {
+  opacity: 0.88;
+}
+
+.farm-map-title {
+  font-weight: 600;
+  font-size: 1rem;
+}
+
+.farm-map-primary {
+  text-align: right;
+}
+
+.farm-map-primary-num {
+  font-size: 1.35rem;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.farm-map-sub {
+  margin: 0.45rem 0 0.2rem;
+}
+
+.farm-note {
+  margin: 0.2rem 0;
+}
+
+.farm-item-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.farm-details-summary {
+  cursor: pointer;
+  font-weight: 600;
+  margin: 0.5rem 0;
+}

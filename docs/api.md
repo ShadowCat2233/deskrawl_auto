@@ -172,6 +172,12 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | GET/POST | `/api/v1/update`、`/update/check`、`/update/install` | M9a | 已实现，见第 11 节 |
 | POST | `/api/v1/window/draft`、`/window/activate` | M6 | 仅窗口模式 |
 | POST | `/api/v1/window/hotkey-capture` | M9a | 已实现，见第 11 节 |
+| GET | `/api/v1/plan/preview` | M12a | 当前在线战斗关卡掉落计划只读预览 |
+| GET | `/api/v1/farm/overview` | M12b | 累计掉落统计、等级经验与刷图推荐总览（见第 16 节） |
+| POST | `/api/v1/farm/session/start` | M12b | 以现场全容器快照建立基线并开始统计（见第 16 节） |
+| POST | `/api/v1/farm/session/stop` | M12b | 暂停自动统计并保留结果供查看（见第 16 节） |
+| POST | `/api/v1/farm/session/reset` | M12b | 现场重取基线并继续统计（见第 16 节） |
+| POST | `/api/v1/farm/calibration/reset` | M12b | 立即清空并落盘刷图耗时校准（见第 16 节） |
 
 ## 10. M7 写操作：锁定与解锁
 
@@ -486,3 +492,40 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 ### 15.6 `GET /api/v1/storage/receipts`
 
 返回最近的仓库搬运回执（`kind == "storage_transfer"`，新到旧）。查询参数仅接受可选 `limit`（1–100，默认 20）；非法参数 `400 invalid_request`。响应 `{receipts: [...]}`（内容损坏的回执不会列入）。
+
+## 16. M12b：刷图统计、耗时校准与刷图推荐
+
+全部接口只读访问游戏（常驻句柄权限 `0x1010`），不读写游戏存档，不改 `Inner.snapshot` / `snapshot_at`、不发 `snapshot` SSE，不触发 `backend.snapshot()`。累计掉落统计与局耗时计时由独立的后台循环每 2 秒采样一次（仅在已连接状态下读取），用户切换前端页签不影响统计。
+
+会话与校准数据只保存在助手内存或 `<数据目录>/runtime/map_efficiency.json`：校准文件仅包含 `schema`（=1）、`metadata_sha256`、`game_build` 以及 `{map_key, difficulty_name, mythic_tier, samples_ms, updated_at_ms}` 记录列表（每张地图保留最近 30 个有效样本），不保存物品本地化文本、日志正文或角色名。新增校准样本后最多每 30 秒原子落盘一次；手动清空立即写盘。
+
+### 16.1 `GET /api/v1/farm/overview`
+
+可选查询参数（非法值或未知参数返回 `400 invalid_request`）：
+- `mode`：`efficiency`（默认，单位时间效率）或 `fixed`（固定时长完整通关收益）；
+- `metric`：`xp`（默认）或 `gold`；
+- `fixed_secs`：整数秒，默认 `3600`，范围 `60..=86400`；
+- `default_duration_secs`：未校准地图默认耗时秒数，默认 `120`，范围 `5..=7200`；
+- `xp_gain`：角色经验加成小数，默认 `0.0`，范围 `-0.99..=100.0` 且必须有限；仅作用于非计划经验估算，不乘在物化计划经验上；
+- `include_ineligible`：`true` 或 `false`，默认 `false`（只返回 `eligible == true` 地图，不可推荐地图仍计入 `summary` 与 `blocked_summary`）。
+
+未连接游戏返回 `409 not_connected`（若此前后台循环已缓存样本，断连瞬间可回退缓存样本渲染）。响应（`200`）：
+- `session`：`DropSummary` 字段（`state`：`idle`/`running`/`stopped`、`started_at_ms`、`last_sample_ms`、`samples_count`、`total_gained_uids`、`total_held_uids`、`last_error`、`category_rows`、`rarity_rows`、`asset_rows`），外加 `log_counts`（处置通知类别计数，不读文本）、`language`、`timer_tracking`。
+- `player`：`{level, current_xp, xp_to_next, max_level, is_max_level}`（等级哈希校验失败时数值为 `null`）。
+- `difficulty`：`{value, name, label, base_exp_multiplier, min_mythic_difficulty, min_mythic_difficulty_name, is_demo}`。
+- `context`：`{area, game_state, character_mode, map_key, map_loaded, run_active, active_run}`（`active_run` 为 `{map_key, planned_xp, planned_gold, potion_charges}` 或 `null`）。
+- `calibration`：`{file_name: "runtime/map_efficiency.json", calibrated_maps, total_samples, persisted}`。
+- `params`：实际生效的查询参数回显。
+- `summary`：`{total_maps, eligible_maps, blocked_summary, xp_basis_notes}`。
+- `maps`：排序后的地图数组（`eligible` 优先，再按 `mode`/`metric` 降序，同分按 `map_key` 升序），每项含 `map_key`、`name`（本地化表 60 秒缓存查名，回退去尾数字资产键）、`map_type`、`is_mythic_map`、`mythic_tier`、`mythic_max_unlocked_tier`、`eligible`、`ineligible_reasons`、`notes`、`prereq_exact`、`prereq_any`、`is_unavailable`、`is_locked_in_demo`、`time_gate_unknown`、`requirements`（`{item_asset, item_name, icon_asset, rarity_color, required, owned, sufficient}`）、`material_ok`、`xp_per_run`、`xp_basis`（`planned` / `encounter_template` / `level_formula`）、`xp_basis_label`、`gold_per_run`、`gold_basis`、`gold_estimated`、`duration`（`{calibrated, sample_count, median_duration_ms, avg_duration_ms, effective_duration_ms, note}`，校准采用样本中位数）与 `runs_per_hour`、`xp_per_hour`、`gold_per_hour`、`complete_runs_in_fixed`、`xp_in_fixed`、`gold_in_fixed`。
+- `issues`：最近只读样本的非致命中文提示数组。
+
+### 16.2 统计会话控制
+
+- `POST /api/v1/farm/session/start`：要求已连接（否则 `409 not_connected`）；立即现场采集一次全容器快照作为基线（不复用后台缓存），`layout_ok == false` 返回 `409 conflict`。带 `uid` 实例首见去重（基线实例不计入新增），无 `uid` 条目按 `asset` 总量差分净留存统计。返回完整 `overview` JSON。
+- `POST /api/v1/farm/session/stop`：置为 `stopped`，停止后续自动更新但保留统计结果；不要求游戏仍处于连接状态。返回完整 `overview` JSON。
+- `POST /api/v1/farm/session/reset`：现场重取基线并继续 `running`；未连接或 `layout_ok == false` 返回错误。返回完整 `overview` JSON。
+
+### 16.3 `POST /api/v1/farm/calibration/reset`
+
+清空内存中全部校准样本并重置当前局计时，立即把空 `records` 写回 `runtime/map_efficiency.json`（绑定当前物品目录的 `metadata_sha256`/`game_build` 指纹）。不要求连接游戏。返回完整 `overview` JSON。

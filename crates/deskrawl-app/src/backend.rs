@@ -7,9 +7,11 @@ use std::time::Duration;
 use deskrawl_adapt::{RuntimeField, RuntimeType};
 use deskrawl_core::{ContainerKind, EnumCatalog, ItemCatalog, Snapshot};
 use deskrawl_exec_proto::ActionsFile;
+use deskrawl_game::item_catalog::LocalizationTable;
 use deskrawl_game::{
-    ByteWrite, CharacterEquipment, GameConnection, GameError, GameInstall, GameModel, GameStatus,
-    LockSlot, SaveState, StorageState, WavePlanPreview, discover_executor_entries, steam_build_id,
+    ByteWrite, CharacterEquipment, FarmSample, GameConnection, GameError, GameInstall, GameModel,
+    GameStatus, LockSlot, SaveState, StorageState, WavePlanPreview, discover_executor_entries,
+    steam_build_id,
 };
 
 use crate::error::AppError;
@@ -61,6 +63,16 @@ pub trait GameBackend: Send + Sync {
     /// 当前战斗关卡在线掉落计划预览（M12a，只读，不缓存、不落盘）。
     fn wave_plan_preview(&self) -> Result<WavePlanPreview, AppError> {
         Err(AppError::Game("当前后端不支持掉落计划读取".to_owned()))
+    }
+
+    /// 刷图统计与推荐只读样本（M12b，纯只读、不落盘游戏数据）。
+    fn farm_sample(&self) -> Result<FarmSample, AppError> {
+        Err(AppError::Game("当前后端不支持刷图统计读取".to_owned()))
+    }
+
+    /// 游戏本地化管理器的本地化表（M12b，用于地图显示名富化，由 app 缓存 60 秒）。
+    fn localization_table(&self) -> Result<LocalizationTable, AppError> {
+        Err(AppError::Game("当前后端不支持本地化表读取".to_owned()))
     }
 
     // ---- 写操作（`docs/write-spec.md`；编排在 `writes` 模块） ----
@@ -209,6 +221,14 @@ impl GameBackend for GameReader {
 
     fn wave_plan_preview(&self) -> Result<WavePlanPreview, AppError> {
         self.with_connection(GameConnection::wave_plan_preview)
+    }
+
+    fn farm_sample(&self) -> Result<FarmSample, AppError> {
+        self.with_connection(GameConnection::farm_sample)
+    }
+
+    fn localization_table(&self) -> Result<LocalizationTable, AppError> {
+        self.with_connection(|c| c.read_localization().map(|(table, _)| table))
     }
 
     fn write_blocker(&self) -> Option<String> {
