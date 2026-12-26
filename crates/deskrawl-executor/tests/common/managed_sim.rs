@@ -75,6 +75,7 @@ pub struct ManagedSim {
     pub bag_full: bool,
     pub cloud_pending: bool,
     pub cloud_session_ready: bool,
+    pub auto_run_mode: i32,
     pub equip_checks: HashMap<ManagedKey, bool>,
     pub black_mist_hidden: bool,
     pub ring_conflict: bool,
@@ -139,6 +140,7 @@ impl ManagedSim {
             bag_full: false,
             cloud_pending: false,
             cloud_session_ready: true,
+            auto_run_mode: 0,
             equip_checks: HashMap::new(),
             black_mist_hidden: false,
             ring_conflict: false,
@@ -564,6 +566,7 @@ impl ManagedSim {
                         | "EquipSlotId"
                         | "WorldDifficulty"
                         | "CharacterMode"
+                        | "AutoRunMode"
                 );
             }
         }
@@ -846,6 +849,13 @@ impl ManagedSim {
             ManagedKey::ReconnectLoadSlot => Value::Void,
             ManagedKey::CloudRequestsPending => Value::Bool(self.cloud_pending),
             ManagedKey::CloudSessionReady => Value::Bool(self.cloud_session_ready),
+            ManagedKey::GetAutoRun => Value::Int32(self.auto_run_mode),
+            ManagedKey::SetAutoRun => {
+                if let Some(Arg::Int32(m)) = args.first() {
+                    self.auto_run_mode = *m;
+                }
+                Value::Void
+            }
         }
     }
 }

@@ -33,7 +33,7 @@ pub enum ManagedMethodMode {
     Singleton,
 }
 
-/// 托管白名单方法逻辑名（31 项）。
+/// 托管白名单方法逻辑名（33 项）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ManagedKey {
     /// `pickup_drop`：地面单件掉落拾取（`LootDrop` 实例无参方法）。
@@ -98,11 +98,15 @@ pub enum ManagedKey {
     CloudRequestsPending,
     /// `cloud_session_ready`：在线会话就绪纯检查（`MainMenuUI` 静态方法）。
     CloudSessionReady,
+    /// `get_auto_run`：读取游戏原生自动推进模式（`SettingsManager` 单例无参方法）。
+    GetAutoRun,
+    /// `set_auto_run`：设置游戏原生自动推进模式（`SettingsManager` 单例 `(AutoRunMode)->Void` 方法）。
+    SetAutoRun,
 }
 
 impl ManagedKey {
-    /// 全部 31 个逻辑名。
-    pub const ALL: [ManagedKey; 31] = [
+    /// 全部 33 个逻辑名。
+    pub const ALL: [ManagedKey; 33] = [
         Self::PickupDrop,
         Self::CarriagePrune,
         Self::OpenChest,
@@ -134,6 +138,8 @@ impl ManagedKey {
         Self::ReconnectLoadSlot,
         Self::CloudRequestsPending,
         Self::CloudSessionReady,
+        Self::GetAutoRun,
+        Self::SetAutoRun,
     ];
 
     /// 四元组：接收模式、固定声明类名（`None` 表示生成器解析类名）、参数类型表、返回类型。
@@ -210,6 +216,8 @@ impl ManagedKey {
             }
             Self::CloudRequestsPending => (Static, Some("GameManager"), &[], B),
             Self::CloudSessionReady => (Static, Some("MainMenuUI"), &[], B),
+            Self::GetAutoRun => (Singleton, Some("SettingsManager"), &[], "AutoRunMode"),
+            Self::SetAutoRun => (Singleton, Some("SettingsManager"), &["AutoRunMode"], V),
         }
     }
 
@@ -247,6 +255,8 @@ impl ManagedKey {
             Self::ReconnectLoadSlot => "reconnect_load_slot",
             Self::CloudRequestsPending => "cloud_requests_pending",
             Self::CloudSessionReady => "cloud_session_ready",
+            Self::GetAutoRun => "get_auto_run",
+            Self::SetAutoRun => "set_auto_run",
         }
     }
 
@@ -265,7 +275,7 @@ impl ManagedKey {
         self.spec().1
     }
 
-    /// 该方法预期使用的单例键（`Singleton` 模式按声明类名对应到 8 个单例之一）。
+    /// 该方法预期使用的单例键（`Singleton` 模式按声明类名对应到 9 个单例之一）。
     pub fn singleton_key(self) -> Option<SingletonKey> {
         if self.mode() != ManagedMethodMode::Singleton {
             return None;
@@ -286,7 +296,7 @@ impl ManagedKey {
     }
 }
 
-/// 8 个单例键（`docs/m13-spec.md` 第 2.4 节）。
+/// 9 个单例键（`docs/m13-spec.md` 第 2.4 节）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SingletonKey {
     /// `game_manager`（`GameManager`）。
@@ -305,11 +315,13 @@ pub enum SingletonKey {
     MythicCompletionUi,
     /// `area_manager`（`GameAreaManager`）。
     AreaManager,
+    /// `settings_manager`（`SettingsManager`）。
+    SettingsManager,
 }
 
 impl SingletonKey {
-    /// 全部 8 个单例键。
-    pub const ALL: [SingletonKey; 8] = [
+    /// 全部 9 个单例键。
+    pub const ALL: [SingletonKey; 9] = [
         Self::GameManager,
         Self::TownPortal,
         Self::SaveSystem,
@@ -318,6 +330,7 @@ impl SingletonKey {
         Self::EquipmentManager,
         Self::MythicCompletionUi,
         Self::AreaManager,
+        Self::SettingsManager,
     ];
 
     /// JSON 中的 snake_case 文本。
@@ -331,6 +344,7 @@ impl SingletonKey {
             Self::EquipmentManager => "equipment_manager",
             Self::MythicCompletionUi => "mythic_completion_ui",
             Self::AreaManager => "area_manager",
+            Self::SettingsManager => "settings_manager",
         }
     }
 
@@ -345,6 +359,7 @@ impl SingletonKey {
             Self::EquipmentManager => "EquipmentManager",
             Self::MythicCompletionUi => "MythicCompletionUI",
             Self::AreaManager => "GameAreaManager",
+            Self::SettingsManager => "SettingsManager",
         }
     }
 
@@ -593,9 +608,9 @@ impl ManagedConstants {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedActions {
-    /// 31 个托管方法条目（每个 `ManagedKey` 各一次）。
+    /// 33 个托管方法条目（每个 `ManagedKey` 各一次）。
     pub methods: Vec<ExecutorEntry>,
-    /// 8 个单例描述。
+    /// 9 个单例描述。
     pub singletons: Vec<ManagedSingleton>,
     /// 29 个字段描述。
     pub fields: Vec<ManagedFieldRead>,
@@ -793,7 +808,7 @@ pub fn validate_managed(m: &ManagedActions) -> Result<(), ActionsError> {
         .validate()
         .map_err(|e| m_err(format!("managed.{}", e.field()), e.to_string()))?;
 
-    // 1. methods：恰好 31 项、ManagedKey 各一次。
+    // 1. methods：恰好 33 项、ManagedKey 各一次。
     if m.methods.len() != ManagedKey::ALL.len() {
         return Err(m_err(
             "managed.methods",

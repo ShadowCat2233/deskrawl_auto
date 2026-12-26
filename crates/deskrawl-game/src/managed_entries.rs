@@ -1505,6 +1505,41 @@ fn resolve_all_methods(
     let csr = find_cloud_session_ready(view)?;
     out.push((ManagedKey::CloudSessionReady, csr));
 
+    // #32 get_auto_run / #33 set_auto_run：原生自动推进模式（Off=0、Rerun=1、NextStage=2）。
+    let ar_enum_cands: Vec<&ClassDesc> = view
+        .types()
+        .iter()
+        .filter(|c| c.is_enum && !c.nested && c.class.name == "AutoRunMode")
+        .collect();
+    let ar_enum = unique_one("自动推进模式枚举类型", ar_enum_cands)?;
+    let ar_consts = view.enum_constants(ar_enum.type_index);
+    for (cname, cval) in [("Off", 0i64), ("Rerun", 1i64), ("NextStage", 2i64)] {
+        if !ar_consts.iter().any(|c| c.name == cname && c.value == cval) {
+            return Err(ManagedEntriesError::Constant {
+                rule: "自动推进模式枚举常量",
+            });
+        }
+    }
+    let ar_sm_idx = find_class(view, "自动推进设置单例类", "SettingsManager")?;
+    let gar = find_method_in(
+        view,
+        "读取自动推进模式方法",
+        ar_sm_idx,
+        &[],
+        "AutoRunMode",
+        false,
+    )?;
+    out.push((ManagedKey::GetAutoRun, gar));
+    let sar = find_method_in(
+        view,
+        "设置自动推进模式方法",
+        ar_sm_idx,
+        &["AutoRunMode"],
+        TYPE_VOID,
+        false,
+    )?;
+    out.push((ManagedKey::SetAutoRun, sar));
+
     Ok(out)
 }
 

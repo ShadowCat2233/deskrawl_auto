@@ -296,6 +296,7 @@ fn run_native_inner(
         Command::ReconnectSlot { mode, slot_index } => {
             reconnect_slot(&mut r, *mode, *slot_index, response)
         }
+        Command::SetAutoRun { mode } => set_auto_run(&mut r, *mode, response),
         _ => refused(RefusedReason::UnknownCommand),
     }
 }
@@ -493,6 +494,49 @@ fn open_next_chest(r: &mut Runner<'_>, min_slot_plus_one: u32, response: &mut Re
     run.unwrap_or_else(|e| e)
 }
 
+/// 读取当前原生自动推进模式并写到目标值（组件回调内写后立即回读核对）。
+fn set_auto_run(r: &mut Runner<'_>, mode: u32, response: &mut Response) -> PrimOut {
+    let run: Result<PrimOut, PrimOut> = (|| {
+        if mode > 2 {
+            return Err(refused(RefusedReason::UnknownCommand));
+        }
+        let _gm = r.gm_playing()?;
+        let target = mode as i32;
+        let cur = r.call_i32(ManagedKey::GetAutoRun, None, &[], response)?;
+        if cur == target {
+            return Ok((Outcome::NoOp, cur, 0));
+        }
+        r.call_void(
+            ManagedKey::SetAutoRun,
+            None,
+            &[Arg::Int32(target)],
+            response,
+        )?;
+        let after = r.call_i32(ManagedKey::GetAutoRun, None, &[], response)?;
+        if after == target {
+            Ok((Outcome::Ok, after, 1))
+        } else {
+            Ok((Outcome::Failed(FailureReason::NativeRejected), after, 0))
+        }
+    })();
+    run.unwrap_or_else(|e| e)
+}
+
+/// 回城保护：把原生自动推进压到 `Off(0)` 并回读确认（写 `Off` 会经游戏自身事件回调立刻清掉进行中的结算倒计时）。
+fn ensure_auto_run_off(r: &mut Runner<'_>, response: &mut Response) -> Result<(), PrimOut> {
+    let cur = r.call_i32(ManagedKey::GetAutoRun, None, &[], response)?;
+    if cur == 0 {
+        return Ok(());
+    }
+    r.call_void(ManagedKey::SetAutoRun, None, &[Arg::Int32(0)], response)?;
+    let after = r.call_i32(ManagedKey::GetAutoRun, None, &[], response)?;
+    if after == 0 {
+        Ok(())
+    } else {
+        Err(failed(FailureReason::NativeRejected))
+    }
+}
+
 fn return_town(r: &mut Runner<'_>, mode: u32, response: &mut Response) -> PrimOut {
     let run: Result<PrimOut, PrimOut> = (|| {
         if mode > 1 {
@@ -523,11 +567,16 @@ fn return_town(r: &mut Runner<'_>, mode: u32, response: &mut Response) -> PrimOu
             return Ok((Outcome::NoOp, 0, 0));
         }
         if casting == Some(true) {
+            // 已在读条中也要先关掉原生自动推进，避免结算倒计时在读条途中直接切到下一图打断读条。
+            ensure_auto_run_off(r, response)?;
             return Ok((Outcome::NoOp, 0, 2));
         }
         if r.rbool(gm, FieldKey::GmSceneBusy) != Some(false) {
             return Err(refused(RefusedReason::SceneBusy));
         }
+        // 回城读条发起前确保游戏自带 AutoRunMode 为 Off：结算面板自动推进倒计时到期只查场景内部开关，
+        // 不检查传送门读条状态，NextStage 会直接调用底层换图入口顶掉正在进行的回城读条。
+        ensure_auto_run_off(r, response)?;
         let started = r.call_bool(ManagedKey::ReturnTown, None, &[], response)?;
         if started {
             Ok((Outcome::Ok, 1, 1))

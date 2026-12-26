@@ -598,6 +598,7 @@ pub fn native_action_command(action: &deskrawl_managed::NativeAction) -> Command
             mode: u32::try_from(*mode).unwrap_or(u32::MAX),
             slot_index: *slot_index,
         },
+        NA::SetAutoRunMode { mode } => Command::SetAutoRun { mode: *mode },
     }
 }
 

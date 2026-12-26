@@ -225,6 +225,7 @@ impl Request {
                 mode: arg,
                 slot_index: p[0],
             },
+            CommandKind::SetAutoRun => Command::SetAutoRun { mode: p[0] },
         };
 
         // 规范字一致性：解码出的命令再编码必须还原同样的 arg / p0..p3 / map_id_len，

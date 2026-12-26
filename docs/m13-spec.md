@@ -56,7 +56,7 @@
 | 16 | 8 | `OFF_REQUEST_SEQ` | 请求序号，宿主写只增不减 |
 | 24 | 8 | `OFF_DONE_SEQ` | 已处理序号，组件写 |
 | 32 | 4 | `OFF_STATE` | `State`（`Idle/Requested/Executing/Done/Cancelled`，编码不变） |
-| 36 | 4 | `OFF_KIND` | `CommandKind`（现有 1–7 不变，新增 8–18） |
+| 36 | 4 | `OFF_KIND` | `CommandKind`（现有 1–7 不变，新增 8–19） |
 | 40 | 4 | `OFF_ARG` | 有符号/非负 32 位整数参数 `arg`（现有 `SalvageAll` 用 0–3 不变；各新命令取值见 1.4 表） |
 | 44 | 4 | `OFF_RESERVED_44` | 保留，必须全 0 |
 | 48 | 32 | `OFF_ADAPTER_DIGEST` | 适配包标识摘要；`Arm` 与 `ArmManaged` 均必须与载荷 `adapter_id` 的摘要一致 |
@@ -125,6 +125,7 @@
 | `MythicAdvance` | 16 | `MythicAdvance { next_tier: bool }` | 0 | `u32::from(next_tier)`（仅 `0`/`1`） | 0 | 0, 0 | 空 |
 | `RecoverDeath` | 17 | `RecoverDeath { retreat: bool }`（`false` 原地复活，`true` 回城恢复） | `u32::from(retreat)`（仅 `0`/`1`） | 0 | 0 | 0, 0 | 空 |
 | `ReconnectSlot` | 18 | `ReconnectSlot { mode: u32, slot_index: u32 }` | `mode`（`CharacterMode` 枚举整数值） | `slot_index`（`< 16` 协议上限） | 0 | 0, 0 | 空 |
+| `SetAutoRun` | 19 | `SetAutoRun { mode: u32 }` | 0 | `mode`（`0..=2`） | 0 | 0, 0 | 空 |
 
 补充规则：
 
@@ -152,8 +153,8 @@ pub managed: Option<ManagedActions>,
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedActions {
-    pub methods: Vec<ExecutorEntry>,        // 恰好 31 个 ManagedKey 各一次，args 全空
-    pub singletons: Vec<ManagedSingleton>,  // 恰好 8 个 SingletonKey 各一次
+    pub methods: Vec<ExecutorEntry>,        // 恰好 33 个 ManagedKey 各一次，args 全空
+    pub singletons: Vec<ManagedSingleton>,  // 恰好 9 个 SingletonKey 各一次
     pub fields: Vec<ManagedFieldRead>,      // 恰好 29 个 FieldKey 各一次（27 实例 + 2 静态）
     pub constants: ManagedConstants,        // 13 个枚举常量整数值（非负）
     pub reads: Reads,                       // 含必填 save_busy（与顶层 Reads 同模型）
@@ -208,7 +209,7 @@ pub struct ManagedConstants {
 4. `fields`：恰好 29 项，`key` 覆盖全部 `FieldKey`，无重复；实例字段要求 `field_offset != 0`（偏移 0 为对象头），静态字段允许 `field_offset == 0`（静态块首字段相对偏移为 0，`selected_difficulty` 实测即位于静态块相对偏移 0 处），所有字段要求 `field_offset < MAX_FIELD_OFFSET`（复用 `65_536`）；组件核对字段句柄时不依赖偏移非 0，而是按 `il2cpp_field_get_offset` 值在类字段表内唯一匹配字段句柄，读取静态字段一律走 `il2cpp_field_static_get_value`；`value_type` 非空 ≤ 256 字节无 NUL；`is_static == true` **只允许**出现在 `selected_difficulty`、`max_difficulty` 两个键上（恰好这 2 项为 true），其余 27 个实例字段 `is_static` 必须为 `false`。
 5. `constants`：13 个整数全部 `>= 0` 且 `< 1_000_000`；交叉不等断言：`game_state_main_menu != game_state_playing`、`game_area_town != game_area_combat`、`item_type_consumable != item_type_equipment`、`character_mode_local != character_mode_online`、`item_effect_open_chest > 0`。
 
-### 2.3 `ManagedKey`（31 个方法条目，全量精确表）
+### 2.3 `ManagedKey`（33 个方法条目，全量精确表）
 
 下表中“单例”列指 `Singleton` 接收模式（`is_static=false`，`receiver = Some(ReceiverRef)`，且 `receiver.class` 必须与 `entry.class` 相同或按继承兼容——**统一要求 `receiver.class` 与 `entry.class` 完全相等**，因为 `ReceiverRef` 的单例静态字段声明在类本身上）；“静态”指 `Static`（`is_static=true`，`receiver=None`）；“动态”指 `Dynamic`（`is_static=false`，`receiver=None`，调用时由组件在同一回调内给出接收者对象句柄）。
 
@@ -245,10 +246,12 @@ pub struct ManagedConstants {
 | 29 | `reconnect_load_slot` | `GameManager` | 单例 | `["System.Boolean", "CharacterMode", "System.Int32"]` | `"System.Void"` |
 | 30 | `cloud_requests_pending` | `GameManager` | 静态 | `[]` | `"System.Boolean"` |
 | 31 | `cloud_session_ready` | `MainMenuUI` | 静态 | `[]` | `"System.Boolean"` |
+| 32 | `get_auto_run` | `SettingsManager` | 单例 | `[]` | `"AutoRunMode"` |
+| 33 | `set_auto_run` | `SettingsManager` | 单例 | `["AutoRunMode"]` | `"System.Void"` |
 
 注意第 25/26 项（同签名不同 token 与代码摘要）与第 17 项同参数列表的区分完全靠 `token` + `rva` + `code_sha256_16` + 生成器结构唯一识别，组件 `ArmManaged` 时按各自 `method.token` 精确查找并核对签名/代码摘要/RVA，不做名称匹配。
 
-### 2.4 `SingletonKey`（8 个单例）
+### 2.4 `SingletonKey`（9 个单例）
 
 | key | `class.name` | 定位规则 |
 | --- | --- | --- |
@@ -260,6 +263,7 @@ pub struct ManagedConstants {
 | `equipment_manager` | `EquipmentManager` | 同上 |
 | `mythic_completion_ui` | `MythicCompletionUI` | 同上 |
 | `area_manager` | `GameAreaManager` | 同上 |
+| `settings_manager` | `SettingsManager` | 同上 |
 
 ### 2.5 `FieldKey`（29 个字段偏移与类型校验，共 27 实例 + 2 静态）
 
@@ -400,7 +404,7 @@ fn string_new_ascii(&mut self, text: &str) -> Option<ObjectHandle>;
   - 重入保护 `state.in_progress`（现有机制已覆盖所有命令）；
   - `state.managed` 存在（不存在 `Refused(NotArmed)`），`adapter_digest` 与 `managed.adapter_digest` 一致（不一致 `Refused(ArmCheckFailed)`）；
   - `save_system_busy(&save_busy)`（沿用 `ArmedSet.save_busy` 的读取规则——要求 `ArmManaged` 也核对/使用同一 `save_busy` 规则，或要求 `ArmManaged` 前已 `Arm`？**定案：`ArmManaged` 自己携带并核对一份 `reads: Reads`（含 `save_busy`）存在 `ManagedActions` 或 `ManagedArmPayload` 里**，这样只 `ArmManaged` 也能独立完成 `save_busy` 门禁，不要求先 `Arm`！在 `ManagedActions` 中增加字段 `pub reads: Reads`（与 `actions.json` 顶层 `reads` 相同结构，`save_busy` 必填），`ManagedArmedSet` 保存 `save_busy: SaveBusyRule`）。
-  - 所有 kind 9–18 要求 `save_system_busy(&save_busy) == Some(false)`，否则 `Refused(SaveBusy)`（含 `ReconnectSlot`——主菜单若正在读写档也不允许发起进游戏）。
+  - 所有 kind 9–19 要求 `save_system_busy(&save_busy) == Some(false)`，否则 `Refused(SaveBusy)`（含 `ReconnectSlot`——主菜单若正在读写档也不允许发起进游戏）。
   - `expected_signature` 非 0 时按 1.3 规则核对 `inventory_digest()`，并写 `response.before_signature` 与调用后 `response.after_signature`（所有原生命令响应都如实填写前后摘要，读不到写 0）。
 
 ---
@@ -454,7 +458,7 @@ fn string_new_ascii(&mut self, text: &str) -> Option<ObjectHandle>;
      - 调 `item_by_uid`（`Static`，参数 `[Arg::Ref(uid)]`，`ReturnKind::Object`）得 `gen` 句柄：`gen.0 != 0` 且 `rt.read_bool(gen, gen_locked)` == `Some(false)` 才算候选（`gen` 为 0 或锁定状态读不出来**一律跳过**，绝不冒险开锁定箱）；
      - 找到**第一个**满足条件的格子即停止扫描，执行第 3 步；遍历完无候选返回 `Outcome::NoOp`（`returned_a = i32` 范围内忽略，`returned_a = 0, returned_b = 0`）。
   3. 对该候选调用 `open_chest`（`Singleton` receiver = `consumable_system` 单例）：
-     - 参数：`[Arg::Int32(i as i32), Arg::Bool(false), Arg::Ref(ObjectHandle(0))]`（第 3 参数引用槽传 `0` 空指针——`invoke` 会把 `Ref(0)` 的 `usize` 变量地址放入 `params[2]`，原生方法只拿它做指针比较不解引用）；
+     - 参数：`[Arg::Int32(i as i32), Arg::Bool(false), Arg::Ref(ObjectHandle(0))]`（第 3 参数为类引用槽，`Arg::Ref` 直接放 `0` 空对象指针进 `parameters[2]`，原生方法拿到的是空引用而非空指针变量地址）；
      - `ReturnKind::Bool`：
        - `Ok(Value::Bool(true))` → `Outcome::Ok`，`returned_a = i as i32`（开启的槽位下标），`returned_b = 1`（已发起 1 件）；
        - `Ok(Value::Bool(false))` → `Outcome::Refused(RefusedReason::CooldownOrNotReady)`，`returned_a = i as i32`，`returned_b = 0`（安全无副作用未开启，宿主冷却后再试）；
@@ -464,12 +468,13 @@ fn string_new_ascii(&mut self, text: &str) -> Option<ObjectHandle>;
 ### 4.4 `ReturnTown { mode }`（kind 12）
 
 - `mode == 1`（异常恢复取消读条）：要求 `game_state == game_state_playing`、存档不忙；若 `portal_casting` 为 true 则调用 `cancel_portal`（`Singleton` `TownPortalSystem`，无参 `Void`），返回 `Outcome::Ok`（`returned_a = 1, returned_b = 0`）；若 `portal_casting` 已为 false 则返回 `Outcome::NoOp`（`returned_a = 0, returned_b = 0`）。`mode == 1` 不检查 `gm_scene_busy`（切场卡住时正需要它能清理读条残留）。
-- `mode == 0`（正常回城发起）：
+  - `mode == 0`（正常回城发起）：
   1. 要求 `game_state == game_state_playing`、存档不忙、云请求未决为 false（`cloud_requests_pending` false，未决时返回 `Refused(SceneBusy)` 且未发起任何调用）。
   2. 若 `area_game_area == constants.game_area_town` 且 `portal_casting == false` → `Outcome::NoOp`（`returned_a = 0, returned_b = 0`：已在城镇且无读条）。
-  3. 若 `portal_casting == true` → `Outcome::NoOp`（`returned_a = 0, returned_b = 2`：已在回城读条中，交宿主等待）。
+  3. 若 `portal_casting == true` → **先执行自动推进压制 `ensure_auto_run_off`**（确保原生 `AutoRunMode` 为 `Off` 并回读确认，见下），再返回 `Outcome::NoOp`（`returned_a = 0, returned_b = 2`：已在回城读条中，交宿主等待）。
   4. 若 `gm_scene_busy` 为 true → `Refused(SceneBusy)`。
-  5. 调 `return_town`（`Singleton` `TownPortalSystem` 实例 `() -> Boolean`）：返回 true → `Outcome::Ok`（`returned_a = 1, returned_b = 1`）；返回 false → `Outcome::Refused(RefusedReason::CooldownOrNotReady)`（原生未发起，如玩家正处采集/特殊状态；宿主退避后再试）。**严禁调用 UI 切换取消方法**（回城切换取消入口不在 `ManagedKey` 中，物理隔绝）。
+  5. 发起传送调用前再次执行 `ensure_auto_run_off`（保证发起回城前 `AutoRunMode` 已压为 `Off`），然后调 `return_town`（`Singleton` `TownPortalSystem` 实例 `() -> Boolean`）：返回 true → `Outcome::Ok`（`returned_a = 1, returned_b = 1`）；返回 false → `Outcome::Refused(RefusedReason::CooldownOrNotReady)`（原生未发起，如玩家正处采集/特殊状态；宿主退避后再试）。**严禁调用 UI 切换取消方法**（回城切换取消入口不在 `ManagedKey` 中，物理隔绝）。
+  - `ensure_auto_run_off`（自动推进回城保护，D-036）：调 `get_auto_run`（`ReturnKind::Int32` 拆箱枚举值）读当前 `AutoRunMode`；若已为 `Off(0)` 直接返回；若非 `0`，调 `set_auto_run`（参数 `[Arg::Int32(0)]`，枚举值类型槽），再调 `get_auto_run` 回读，仍为 `0` 才继续，否则返回 `Failed(NativeRejected)` 不发起传送。`set_auto_run` 原生写入 `AutoRunMode` 后会触发游戏自身的全局模式变更事件，回调到结算面板重算倒计时并把其“倒计时进行中”标志立即清为 `false`、隐藏倒计时文本，因此**正在走的结算自动推进倒计时会被立即取消**，未来也不会再启动新倒计时。
 
 ### 4.5 `EnterMap { map_id, mythic_tier, require_town }`（kind 13）
 
@@ -648,6 +653,13 @@ fn string_new_ascii(&mut self, text: &str) -> Option<ObjectHandle>;
 
 ---
 
+18. **原生自动推进模式条目识别（D-036，第 32/33 方法与第 9 单例）**：
+    - 枚举类：在 `Assembly-CSharp.dll` 非嵌套枚举中按未混淆名 `AutoRunMode` 定位唯一候选，并核对 `view.enum_constants` 同时含 `Off=0`、`Rerun=1`、`NextStage=2` 三个成员及精确数值，否则报 `Constant`。
+    - 单例类：`SettingsManager`（`find_class` 唯一非嵌套类，`build_singletons` 复用自类型静态字段规则定位其静态单例字段，生成 `settings_manager`）。
+    - `get_auto_run`：在 `SettingsManager` 类内实例方法 `() -> AutoRunMode`（参数列表为空、返回运行时类型名 `"AutoRunMode"`、非静态），类内候选唯一。
+    - `set_auto_run`：在同一 `SettingsManager` 类内实例方法 `(AutoRunMode) -> System.Void`（首参 `"AutoRunMode"` 非引用类型槽，返回 `"System.Void"`、非静态），类内候选唯一。
+    - 两个方法的 `ManagedMethodMode` 均为 `Singleton`，`singleton_key()` 自动映射到 `SingletonKey::SettingsManager`，`receiver.class` 与声明类一致、`static_field` 取该单例的自类型静态字段；`ArmManaged` 按既有 33 方法/9 单例全量解析与摘要/签名/引用属性校验。真实 metadata v39 实测 33/9/29/13 全部唯一识别且载荷编码满足 4 KiB 以上余量。
+
 ## 6. `deskrawl-game` 宿主只读采集扩展（不调用任何游戏函数）
 
 所有新增字段都由宿主进程外部只读内存完成（`PROCESS_VM_READ`），绝不通过宿主调 IL2CPP 方法；字段定位沿用与生成器一致的结构规则，失败写入 `GameStatus.issues` 而不影响既有字段读取。
@@ -810,6 +822,11 @@ fn equipment_summary(&mut self) -> Result<Option<EquippedSummary>, ManagedError>
 | `MythicAdvance { next_tier: bool }` | `Command::MythicAdvance` | 神话重刷或下一层 |
 | `RecoverDeath { retreat: bool }` | `Command::RecoverDeath` | 原地复活或死亡回城 |
 | `ReconnectSlot { mode: i32, slot_index: u32 }` | `Command::ReconnectSlot { mode: mode as u32, slot_index }` | 指定模式与槽位加载进游戏 |
+| `SetAutoRunMode { mode: u32 }` | `Command::SetAutoRun { mode }`（`CommandKind::SetAutoRun = 19`，`mode <= 2`，编码在 `p0`） | 设置游戏原生自动推进模式（0=Off、1=Rerun、2=NextStage） |
+
+`SetAutoRun { mode }` 组件原语（kind 19）：要求 `mode <= 2`（否则 `Refused(UnknownCommand)`）且 `game_state == Playing`、存档不忙；读 `get_auto_run` 若已等于目标值返回 `NoOp`（`returned=(mode,0)`）；否则调 `set_auto_run`（`[Arg::Int32(mode)]`，`ReturnKind::Void`）并回读 `get_auto_run`，一致返回 `Ok`（`returned=(mode,1)`），不一致返回 `Failed(NativeRejected)`。`arm.rs` 的 `is_value_param_type` 同步加入 `"AutoRunMode"`（枚举按 4 字节值类型参数处理）。
+
+深度托管状态机集成（`DeepMachine`）：`DeepRuntime` 新增 `auto_run_suppressed: bool`（默认 `false`，`Paused` 恢复运行时重置为 `false` 强制重新核对）。在 `EnteringMap` 首次准备投递 `EnterMap` 前、以及 `InCombat` 处于 `Playing`+`Combat` 且未在读条时，若 `!auto_run_suppressed` 则经统一安全门 `dispatch_once` 投递一次 `SetAutoRunMode { mode: 0 }`（组件内已完成写后回读，故不占用跨帧 `pending_native` 槽）；`Ok`/`NoOp` 置 `auto_run_suppressed = true` 并写说明日志，本地安全门拒绝或原生写入失败则立即 `pause`（中文原因说明关闭自动推进失败），**绝不带着开启中的原生自动推进进入刷图**。回城本身另由组件 `ReturnTown` 内置压制双保险兜底。
 
 `NativeRequest` 字段：`action: NativeAction`、`request_id: String`（执行回执/幂等标识）、`expected_signature: Option<u64>`（`None` 或 `Some(0)` 传协议 `expected_signature = 0`，否则传值）、`kind_label: String`（回执与日志可读名，如 `"回城"`、`"拾取地面"`）。
 
@@ -1096,7 +1113,7 @@ fn equipment_summary(&mut self) -> Result<Option<EquippedSummary>, ManagedError>
   - 步骤 3 开箱：验收时背包全为装备无宝箱，`OpenNextChest` 返回 `NoOp` 且背包 0 变动；锁定箱双锁过滤由批 2 离线 56 项组件测试覆盖（未向背包伪造宝箱）。
   - 步骤 4 换装双链：`EquipItem` 空槽链返回 `Ok (returned_b=2)`、有旧装链返回 `Ok (returned_b=1)`，目标槽穿戴 uid 回读精确一致，背包+穿戴全部 uid 多重集合前后完全相等（零丢失），`partial_equip=false`。
   - 步骤 5 切难度：当前难度 `NoOp`；超上限难度返回 `Refused` 且 `refusal_kind=difficulty_locked`，只读 `selected_difficulty` 不变。
-  - 步骤 6 入图与回城：`EnterMap`（普通图）进入目标图 `GameArea=Combat`、`active_map_key` 一致且连续两次稳定；`ReturnTown` 读条 `portal_casting=true`（`Channeling`）后正常落到 `Town` 且 `portal_casting=false` 稳定。实测发现若角色处于游戏**原生自动推进**连续跳图状态，读条会被游戏自身跳图打断；在停在最高已解锁图（无下一图自动推进）时回城完整落到 `Town`。Step 6 闭环以 `Forest5` 整环验证通过。
+  - 步骤 6 入图与回城：`EnterMap`（普通图）进入目标图 `GameArea=Combat`、`active_map_key` 一致且连续两次稳定；`ReturnTown` 读条 `portal_casting=true`（`Channeling`）后正常落到 `Town` 且 `portal_casting=false` 稳定。首轮实测曾发现角色处于游戏**原生自动推进**（`AutoRunMode=NextStage`）连续跳图状态时读条会被打断——根因是结算面板自动推进倒计时到期只查场景内部开关、不查传送读条状态，`NextStage` 直接调底层换图入口切到下一图。该问题已由 D-036 修复（新增 `get_auto_run`/`set_auto_run`/`settings_manager` 与 kind 19 命令，`ReturnTown` 发起前与已在读条 `NoOp` 分支均先压 `AutoRunMode=Off`，`DeepMachine` 入图/战斗前也主动压制）。修复后专项实机回归：显式把 `AutoRunMode` 设为 `NextStage` 后在普通图发起回城，读条全程无跳图稳定落到 `Town`；读条途中外部重新开启 `NextStage` 再调 `ReturnTown`（返回 `NoOp` 子码 `2`）同样立即把模式压回 `0` 并正常落到 `Town`。
   - 步骤 8 神话入图门禁：当前 `max_difficulty=Normal`（未达神话难度门槛），`EnterMap(MythicDungeon, tier=1)` 返回 `Refused` 且 `refusal_kind=entry_requirements_failed`，角色仍在 `Town`，未强行重试。
   - 步骤 9/10 负向门禁与重连正向：非 `Dead` 状态 `RecoverDeath` 安全拒绝不调用复活；`Playing` 中 `ReconnectSlot` 返回 `Refused(wrong_game_state_or_area)` 不切换角色；重启游戏回到主菜单后调用原生 `ReconnectSlot`（`Local`、槽位序号 0）以 `newCharacter=false` 一次成功加载回原角色（`hero_class` 与断线前一致、`online=false`、落到 `Town`）。`auto_reconnect` 配置默认 false 已核验。未在活体角色上强做自杀式死亡循环测试（避免不必要局损失）。
   - 步骤 11 深度托管短时运行：开启分桶 `common=deposit`（其余品质含 `divine` 均 `keep`）+ 仅 1 条隔离保留规则，从 `Run` 经 `stabilizing → town_native_prep → unlocking_batch → entering_map → stabilizing → in_combat → … → town_native_prep → stopped` 完整走通入图、战斗、回城整理与临时锁清理；发出 `ReturnTownAndStop` 后最终 `Stopped` 且 `stop=returned_to_town`、`area=Town`。全部初始装备 uid 在背包与仓库合并集合中 100% 保全（未命中普通桶按配置入库至仓库），桶后临时锁全部清理（0 残留锁定），回执备份齐全。

@@ -57,6 +57,7 @@ fn all_native_commands() -> Vec<Command> {
             mode: 0,
             slot_index: 1,
         },
+        Command::SetAutoRun { mode: 0 },
     ]
 }
 
@@ -746,6 +747,78 @@ fn return_town_already_in_town_noop_and_casting_noop_b2() {
     assert_eq!(r2.outcome, Outcome::NoOp);
     assert_eq!((r2.returned_a, r2.returned_b), (0, 2));
     assert!(sim_of(&w).calls(ManagedKey::ReturnTown).is_empty());
+}
+
+#[test]
+fn set_auto_run_writes_verifies_and_rejects_invalid_mode() {
+    let mut w = armed_world();
+    sim_mut(&mut w).auto_run_mode = 2;
+    // 非法模式 3：协议层编码即拒绝，不进组件 invoke。
+    let mut shm = [0u8; deskrawl_exec_proto::SHM_SIZE];
+    assert!(
+        deskrawl_exec_proto::Request {
+            command: Command::SetAutoRun { mode: 3 },
+            adapter_digest: [0; 32],
+            expected_signature: 0,
+            deadline_ms: 0,
+        }
+        .encode(&mut shm)
+        .is_err()
+    );
+    assert_eq!(sim_of(&w).calls(ManagedKey::SetAutoRun).len(), 0);
+
+    // 2 -> 0：Ok，写入并回读为 0。
+    let r = run_cmd(&mut w, Command::SetAutoRun { mode: 0 });
+    assert_eq!(r.outcome, Outcome::Ok, "{:?}", r.exception);
+    assert_eq!((r.returned_a, r.returned_b), (0, 1));
+    assert_eq!(sim_of(&w).auto_run_mode, 0);
+    assert_eq!(sim_of(&w).calls(ManagedKey::GetAutoRun).len(), 2);
+    assert_eq!(sim_of(&w).calls(ManagedKey::SetAutoRun).len(), 1);
+
+    // 已是 0：NoOp，不再调 setter。
+    let r2 = run_cmd(&mut w, Command::SetAutoRun { mode: 0 });
+    assert_eq!(r2.outcome, Outcome::NoOp);
+    assert_eq!((r2.returned_a, r2.returned_b), (0, 0));
+    assert_eq!(sim_of(&w).calls(ManagedKey::SetAutoRun).len(), 1);
+}
+
+#[test]
+fn return_town_suppresses_auto_run_before_channel_and_while_channeling() {
+    let mut w = armed_world();
+    let c = sim_of(&w).constants.clone();
+    let area = sim_of(&w).sing(SingletonKey::AreaManager);
+    sim_mut(&mut w).set_i(area, FieldKey::AreaGameArea, c.game_area_combat);
+    sim_mut(&mut w).auto_run_mode = 2;
+
+    let r = run_cmd(&mut w, Command::ReturnTown { mode: 0 });
+    assert_eq!(r.outcome, Outcome::Ok, "{:?}", r.exception);
+    assert_eq!(
+        sim_of(&w).auto_run_mode,
+        0,
+        "发起读条前必须把自动推进压为 Off"
+    );
+    // SetAutoRun 必须先于 ReturnTown 调用（结算倒计时不会在回城读条途中跳图）。
+    let log = &sim_of(&w).invoke_log;
+    let pos_set = log
+        .iter()
+        .position(|e| e.key == Some(ManagedKey::SetAutoRun))
+        .expect("应调用 SetAutoRun");
+    let pos_rt = log
+        .iter()
+        .position(|e| e.key == Some(ManagedKey::ReturnTown))
+        .expect("应调用 ReturnTown");
+    assert!(pos_set < pos_rt, "SetAutoRun 必须先于 ReturnTown 调用");
+
+    // 已在读条中：即使自动推进又被打开，ReturnTown 返回 NoOp 前也会把它压回 Off。
+    sim_mut(&mut w).auto_run_mode = 1;
+    let r2 = run_cmd(&mut w, Command::ReturnTown { mode: 0 });
+    assert_eq!(r2.outcome, Outcome::NoOp);
+    assert_eq!((r2.returned_a, r2.returned_b), (0, 2));
+    assert_eq!(
+        sim_of(&w).auto_run_mode,
+        0,
+        "读条中 NoOp 分支也要关掉自动推进"
+    );
 }
 
 #[test]

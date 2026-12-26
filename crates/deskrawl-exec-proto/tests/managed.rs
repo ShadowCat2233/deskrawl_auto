@@ -83,12 +83,13 @@ fn command_kind_codes_8_to_18_are_contiguous_and_unique() {
         (16, CommandKind::MythicAdvance),
         (17, CommandKind::RecoverDeath),
         (18, CommandKind::ReconnectSlot),
+        (19, CommandKind::SetAutoRun),
     ];
     for (code, kind) in expected {
         assert_eq!(kind.code(), code);
         assert_eq!(CommandKind::from_code(code), Some(kind));
     }
-    assert_eq!(CommandKind::from_code(19), None);
+    assert_eq!(CommandKind::from_code(20), None);
     assert_eq!(CommandKind::from_code(0), None);
 }
 
@@ -658,7 +659,7 @@ fn methods_count_missing_and_duplicate_keys_rejected() {
 
 #[test]
 fn every_managed_key_checks_params_and_returns_and_mode() {
-    // 对 31 个键逐一篡改返回类型、删参数（无参键加参数）、翻转 is_static 或清空 token/RVA/args。
+    // 对全部键逐一篡改返回类型、删参数（无参键加参数）、翻转 is_static 或清空 token/RVA/args。
     for key in ManagedKey::ALL {
         let mut m = managed_actions();
         let idx = m
@@ -753,7 +754,7 @@ fn open_chest_param_rules() {
 
 #[test]
 fn singletons_count_duplicate_unknown_and_class_checks() {
-    assert_eq!(SingletonKey::ALL.len(), 8);
+    assert_eq!(SingletonKey::ALL.len(), 9);
     for s in [
         {
             let mut x = managed_actions();
@@ -970,7 +971,7 @@ fn managed_armed_flag_round_trips_independently_of_batch_armed() {
 
 #[test]
 fn key_enums_all_round_trip_and_cover_exact_sets() {
-    assert_eq!(ManagedKey::ALL.len(), 31);
+    assert_eq!(ManagedKey::ALL.len(), 33);
     for k in ManagedKey::ALL {
         assert_eq!(ManagedKey::parse(k.as_str()), Some(k));
     }
@@ -987,7 +988,7 @@ fn key_enums_all_round_trip_and_cover_exact_sets() {
         .iter()
         .filter(|k| k.mode() == ManagedMethodMode::Singleton)
         .count();
-    assert_eq!((dynamic_count, static_count, singleton_count), (2, 12, 17));
+    assert_eq!((dynamic_count, static_count, singleton_count), (2, 12, 19));
 
     for k in SingletonKey::ALL {
         assert_eq!(SingletonKey::parse(k.as_str()), Some(k));

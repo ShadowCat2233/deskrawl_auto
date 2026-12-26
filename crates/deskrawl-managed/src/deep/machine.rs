@@ -87,7 +87,7 @@ fn native_deadline_ms(action: &NativeAction, now_ms: u64) -> u64 {
     let window = match action {
         NativeAction::EnterMap { .. } => 45_000,
         NativeAction::ReturnTown { .. } => 40_000,
-        NativeAction::SetDifficulty { .. } => 5_000,
+        NativeAction::SetDifficulty { .. } | NativeAction::SetAutoRunMode { .. } => 5_000,
         NativeAction::PickupGround { .. }
         | NativeAction::CarriageCollect { .. }
         | NativeAction::OpenNextChest { .. } => 8_000,
@@ -143,6 +143,7 @@ pub(crate) fn command_deep(
                 m.state.deep.last_stability_key = None;
                 m.state.deep.return_town_issued = false;
                 m.state.deep.enter_map_issued = false;
+                m.state.deep.auto_run_suppressed = false;
                 m.state.deep.town_pile_batches = 0;
                 m.state.deep.town_cargo_batches = 0;
                 m.state.deep.dispo_initialized = false;
@@ -317,6 +318,52 @@ fn online_gate_blocked(obs: &Observation, backend: &dyn ManagedBackend) -> Optio
         Some("当前为在线角色且未开启 writes.allow_online，已拒绝在线原生写入".to_owned())
     } else {
         None
+    }
+}
+
+/// 确保游戏原生自动推进已压为 Off（组件内部写后回读核对）。
+/// 返回 `true` 表示安全门或执行失败已直接暂停托管，调用方应立即返回本 tick。
+fn ensure_auto_run_suppressed(
+    m: &mut Machine,
+    backend: &mut dyn ManagedBackend,
+    obs: &Observation,
+    now: &Now,
+    report: &mut Report,
+) -> bool {
+    let res = dispatch_once(
+        m,
+        backend,
+        obs,
+        NativeAction::SetAutoRunMode { mode: 0 },
+        None,
+        now,
+        report,
+    );
+    match res {
+        None => true,
+        Some(r) if matches!(r.outcome, BulkOutcome::Ok | BulkOutcome::NoOp) => {
+            m.state.deep.auto_run_suppressed = true;
+            report.note(
+                "auto_run_off",
+                "已关闭游戏原生自动推进（AutoRunMode=Off），避免连续跳图干扰托管与回城".to_owned(),
+            );
+            false
+        }
+        Some(r) => {
+            let detail = r
+                .detail
+                .or(r.exception)
+                .unwrap_or_else(|| format!("结果 {:?}", r.outcome));
+            pause(
+                m,
+                format!(
+                    "关闭游戏原生自动推进（AutoRunMode）失败：{detail}，已暂停托管以避免连续跳图"
+                ),
+                now,
+                report,
+            );
+            true
+        }
     }
 }
 
@@ -1338,6 +1385,12 @@ fn step_entering_map(
         return;
     }
 
+    // 入图前先把游戏自带 AutoRunMode 压为 Off，防止其结算倒计时与深度托管争抢地图控制权。
+    if !m.state.deep.auto_run_suppressed && ensure_auto_run_suppressed(m, backend, obs, now, report)
+    {
+        return;
+    }
+
     let enter_action = NativeAction::EnterMap {
         map_id: map_id.clone(),
         mythic_tier,
@@ -1480,6 +1533,15 @@ fn step_in_combat(
     report: &mut Report,
 ) {
     if m.state.deep.pending_native.is_some() {
+        return;
+    }
+    // 战斗中在稳定非读条状态下再核对一次自动推进已关闭（覆盖恢复运行或外部改动场景）。
+    if !m.state.deep.auto_run_suppressed
+        && obs.status.game_state.as_deref() == Some(PLAYING_STATE)
+        && obs.status.area.as_deref() == Some("Combat")
+        && obs.status.portal_casting != Some(true)
+        && ensure_auto_run_suppressed(m, backend, obs, now, report)
+    {
         return;
     }
     let is_mythic = current_map_is_mythic(m, obs);

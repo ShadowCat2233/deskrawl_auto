@@ -1360,6 +1360,81 @@ fn max_cycles_budget_returns_town_and_stops() {
 }
 
 #[test]
+fn deep_run_suppresses_game_auto_run_before_enter_map() {
+    let mut g = deep_game();
+    g.native_auto_run_mode = 2; // NextStage 自动推进初始开启。
+    let m_settings = deep_settings();
+    let mut m = Machine::new(m_settings, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    assert_eq!(
+        g.native_auto_run_mode, 0,
+        "进入战斗前必须把原生 AutoRunMode 压为 Off"
+    );
+    assert!(m.state.deep.auto_run_suppressed);
+    let pos_auto = g
+        .native_calls
+        .iter()
+        .position(|a| matches!(a, NativeAction::SetAutoRunMode { mode: 0 }))
+        .expect("应投递过 SetAutoRunMode(mode=0)");
+    let pos_enter = g
+        .native_calls
+        .iter()
+        .position(|a| matches!(a, NativeAction::EnterMap { .. }))
+        .expect("应投递过 EnterMap");
+    assert!(pos_auto < pos_enter, "关闭自动推进必须先于首次 EnterMap");
+}
+
+#[test]
+fn deep_run_pauses_if_auto_run_suppression_rejected() {
+    let mut g = deep_game();
+    g.native_auto_run_mode = 2;
+    g.native_faults.insert(
+        "set_auto_run_mode".to_owned(),
+        VecDeque::from([NativeResult::refused(
+            "receiver_missing",
+            "自动推进设置单例不可用",
+        )]),
+    );
+    let mut m = Machine::new(deep_settings(), MachineState::default());
+    m.command(Command::Run, &now(&g)).unwrap();
+    drive_until(
+        &mut m,
+        &mut g,
+        200,
+        600,
+        "因自动推进关闭失败而暂停",
+        |m, _| m.state.status == Status::Paused,
+    );
+    assert!(m.state.reason.as_deref().unwrap_or("").contains("自动推进"));
+    assert_eq!(
+        count_native(&g, |a| matches!(a, NativeAction::EnterMap { .. })),
+        0,
+        "自动推进未关闭前绝不能投递 EnterMap"
+    );
+}
+
+#[test]
+fn resume_from_pause_rechecks_auto_run_mode() {
+    let mut g = deep_game();
+    let mut m = Machine::new(deep_settings(), MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    assert!(m.state.deep.auto_run_suppressed);
+    // 外部在暂停期间重新打开自动推进：恢复运行后状态机必须重新核对并压回 Off。
+    m.command(Command::Pause, &now(&g)).unwrap();
+    g.native_auto_run_mode = 2;
+    m.command(Command::Run, &now(&g)).unwrap();
+    assert!(!m.state.deep.auto_run_suppressed);
+    drive_until(
+        &mut m,
+        &mut g,
+        200,
+        600,
+        "恢复后重新关闭自动推进",
+        |_, g| g.native_auto_run_mode == 0,
+    );
+}
+
+#[test]
 fn field_pickup_stops_on_no_progress() {
     let mut g = deep_game();
     let mut s = deep_settings();

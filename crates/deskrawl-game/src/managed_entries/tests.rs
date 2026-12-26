@@ -99,8 +99,8 @@ fn real_model_discovers_all_managed_entries_uniquely_and_fits_payload() {
     let disk_bytes = std::fs::read(&out_path).expect("读取落盘 actions.json");
     let disk_af = ActionsFile::parse(&disk_bytes).expect("落盘 actions.json 解析与校验通过");
     let disk_m = disk_af.managed.expect("落盘含 managed");
-    assert_eq!(disk_m.methods.len(), 31);
-    assert_eq!(disk_m.singletons.len(), 8);
+    assert_eq!(disk_m.methods.len(), ManagedKey::ALL.len());
+    assert_eq!(disk_m.singletons.len(), SingletonKey::ALL.len());
     assert_eq!(disk_m.fields.len(), 29);
 
     // managed 为 None 时 ActionsFile 依然合法（旧格式兼容）。
@@ -516,6 +516,7 @@ impl FakeView {
             "EquipmentManager",
             "MythicCompletionUI",
             "GameAreaManager",
+            "SettingsManager",
         ] {
             let idx = self.reg_class(name);
             self.fields.entry(idx).or_default().push(FieldDesc {
@@ -1413,6 +1414,25 @@ fn base_fake() -> FakeView {
         WM_TIER_OFF,
     );
 
+    // 原生自动推进设置单例与两个白名单方法。
+    f.reg_enum("AutoRunMode", &[("Off", 0), ("Rerun", 1), ("NextStage", 2)]);
+    f.add_method(
+        "SettingsManager",
+        "get_auto_run",
+        &[],
+        "AutoRunMode",
+        false,
+        vec![bare(Mnemonic::Ret)],
+    );
+    f.add_method(
+        "SettingsManager",
+        "set_auto_run",
+        &["AutoRunMode"],
+        TYPE_VOID,
+        false,
+        vec![bare(Mnemonic::Ret)],
+    );
+
     // 记录 pk_va 避免未使用警告（测试内也可直接用 find_va 获取）。
     let _ = pk_va;
     f
@@ -1470,12 +1490,12 @@ fn expect_not_unique(r: Result<ManagedActions, ManagedEntriesError>, label: &str
 }
 
 #[test]
-fn synthetic_base_world_discovers_and_validates_all_31_8_29_13() {
+fn synthetic_base_world_discovers_and_validates_all_managed_keys() {
     let f = base_fake();
     let m = discover_managed_with(&f, fake_reads()).expect("虚构世界全部规则应唯一识别成功");
     m.validate().expect("合成 ManagedActions 离线校验通过");
-    assert_eq!(m.methods.len(), 31);
-    assert_eq!(m.singletons.len(), 8);
+    assert_eq!(m.methods.len(), ManagedKey::ALL.len());
+    assert_eq!(m.singletons.len(), SingletonKey::ALL.len());
     assert_eq!(m.fields.len(), 29);
     assert_eq!(m.constants.game_state_main_menu, 0);
     assert_eq!(m.constants.item_effect_open_chest, 2);
@@ -1501,6 +1521,51 @@ fn synthetic_base_world_discovers_and_validates_all_31_8_29_13() {
     assert_eq!(wm_mythic_target_tier_offset(&f).ok(), Some(WM_TIER_OFF));
     let (_, so, mo) = difficulty_static_layout(&f).expect("难度布局");
     assert_eq!((so, mo), (0, 4));
+}
+
+#[test]
+fn auto_run_methods_and_enum_constant_perturbations() {
+    // 缺 get_auto_run：NotFound 且不泄露 0x 地址。
+    let mut f = base_fake();
+    let va = f.find_va("SettingsManager", &[], "AutoRunMode", false);
+    f.remove_method(va);
+    let err = discover_managed_with(&f, fake_reads()).expect_err("缺 get_auto_run 应失败");
+    assert!(
+        matches!(err, ManagedEntriesError::NotFound { .. }),
+        "{err:?}"
+    );
+
+    // 同签名 set_auto_run 两个候选：NotUnique。
+    let mut f2 = base_fake();
+    f2.add_method(
+        "SettingsManager",
+        "dup_set_auto_run",
+        &["AutoRunMode"],
+        TYPE_VOID,
+        false,
+        vec![bare(Mnemonic::Ret)],
+    );
+    let err2 = discover_managed_with(&f2, fake_reads()).expect_err("重复 set_auto_run 应失败");
+    assert!(
+        matches!(err2, ManagedEntriesError::NotUnique { .. }),
+        "{err2:?}"
+    );
+
+    // AutoRunMode 常量值被改动（NextStage 不是 2）：Constant。
+    let mut f3 = base_fake();
+    let ar_ti = f3.class_index_of("AutoRunMode");
+    if let Some(cs) = f3.consts.get_mut(&ar_ti) {
+        for c in cs.iter_mut() {
+            if c.name == "NextStage" {
+                c.value = 3;
+            }
+        }
+    }
+    let err3 = discover_managed_with(&f3, fake_reads()).expect_err("枚举常量异常应失败");
+    assert!(
+        matches!(err3, ManagedEntriesError::Constant { .. }),
+        "{err3:?}"
+    );
 }
 
 #[test]

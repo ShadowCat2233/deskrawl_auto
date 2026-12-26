@@ -435,7 +435,12 @@ fn native_action_mapping_covers_all_variants_and_reason_texts() {
             mode: -1,
             slot_index: 1,
         },
+        NativeAction::SetAutoRunMode { mode: 0 },
     ];
+    assert!(matches!(
+        native_action_command(actions.last().unwrap()),
+        Command::SetAutoRun { mode: 0 }
+    ));
     assert!(matches!(
         native_action_command(&actions[0]),
         Command::PickupGround { max_pickups: 4 }

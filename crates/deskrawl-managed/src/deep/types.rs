@@ -94,6 +94,11 @@ pub enum NativeAction {
         /// 角色槽位序号。
         slot_index: u32,
     },
+    /// 设置游戏原生自动推进模式（`0`=Off、`1`=Rerun、`2`=NextStage）。
+    SetAutoRunMode {
+        /// 目标 `AutoRunMode` 枚举整数值（0..=2）。
+        mode: u32,
+    },
 }
 
 impl NativeAction {
@@ -110,6 +115,7 @@ impl NativeAction {
             Self::MythicAdvance { .. } => "mythic_advance",
             Self::RecoverDeath { .. } => "recover_death",
             Self::ReconnectSlot { .. } => "reconnect_slot",
+            Self::SetAutoRunMode { .. } => "set_auto_run_mode",
         }
     }
 
@@ -144,6 +150,11 @@ impl NativeAction {
                 }
             }
             Self::ReconnectSlot { .. } => "加载角色槽位重连",
+            Self::SetAutoRunMode { mode } => match mode {
+                0 => "关闭游戏自动推进",
+                1 => "开启游戏自动重刷",
+                _ => "开启游戏自动下一图",
+            },
         }
     }
 }
@@ -455,6 +466,9 @@ pub struct DeepRuntime {
     pub stabilizing_since_ms: Option<u64>,
     /// 本轮回城超时是否已尝试过取消读条。
     pub cancel_tried: bool,
+    /// 本次运行是否已确认游戏原生自动推进（AutoRunMode）被压为 Off。
+    #[serde(default)]
+    pub auto_run_suppressed: bool,
     /// 已发起、待只读回读核验的原生动作（不跨重启持久化）。
     #[serde(skip)]
     pub pending_native: Option<PendingNative>,
@@ -630,6 +644,7 @@ impl Default for DeepRuntime {
             last_stable_sample_ms: 0,
             stabilizing_since_ms: None,
             cancel_tried: false,
+            auto_run_suppressed: false,
             pending_native: None,
             town_prep_step: 0,
             chests_done: 0,

@@ -129,6 +129,7 @@ pub fn all_commands() -> Vec<Command> {
             mode: 1,
             slot_index: 2,
         },
+        Command::SetAutoRun { mode: 2 },
     ]);
     out
 }

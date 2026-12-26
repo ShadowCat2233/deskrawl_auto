@@ -543,7 +543,12 @@ fn m_check_key(key: ManagedKey, check: &'static str) -> ManagedArmError {
 fn is_value_param_type(name: &str) -> bool {
     matches!(
         name,
-        "System.Int32" | "System.Boolean" | "EquipSlotId" | "WorldDifficulty" | "CharacterMode"
+        "System.Int32"
+            | "System.Boolean"
+            | "EquipSlotId"
+            | "WorldDifficulty"
+            | "CharacterMode"
+            | "AutoRunMode"
     )
 }
 

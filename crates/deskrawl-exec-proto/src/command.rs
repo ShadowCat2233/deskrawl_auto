@@ -113,6 +113,8 @@ pub enum CommandKind {
     RecoverDeath = 17,
     /// 18：显式槽位断线重连进游戏。
     ReconnectSlot = 18,
+    /// 19：设置游戏原生自动推进模式（0=Off、1=Rerun、2=NextStage）。
+    SetAutoRun = 19,
 }
 
 impl CommandKind {
@@ -142,6 +144,7 @@ impl CommandKind {
             16 => Some(Self::MythicAdvance),
             17 => Some(Self::RecoverDeath),
             18 => Some(Self::ReconnectSlot),
+            19 => Some(Self::SetAutoRun),
             _ => None,
         }
     }
@@ -259,6 +262,11 @@ pub enum Command {
         /// 角色槽位序号（0..16）。
         slot_index: u32,
     },
+    /// 设置游戏原生自动推进模式：`0`=Off，`1`=Rerun，`2`=NextStage。
+    SetAutoRun {
+        /// 目标 `AutoRunMode` 枚举值（0..=2）。
+        mode: u32,
+    },
 }
 
 impl Command {
@@ -283,6 +291,7 @@ impl Command {
             Self::MythicAdvance { .. } => CommandKind::MythicAdvance,
             Self::RecoverDeath { .. } => CommandKind::RecoverDeath,
             Self::ReconnectSlot { .. } => CommandKind::ReconnectSlot,
+            Self::SetAutoRun { .. } => CommandKind::SetAutoRun,
         }
     }
 
@@ -313,6 +322,7 @@ impl Command {
             Self::CarriageCollect { max_collect } => [*max_collect, 0, 0, 0],
             Self::OpenNextChest { min_slot_plus_one } => [*min_slot_plus_one, 0, 0, 0],
             Self::ReturnTown { mode } => [*mode, 0, 0, 0],
+            Self::SetAutoRun { mode } => [*mode, 0, 0, 0],
             Self::EnterMap { require_town, .. } => [u32::from(*require_town), 0, 0, 0],
             Self::EquipItem { src_index, .. } => [*src_index, 0, 0, 0],
             Self::MythicAdvance { next_tier } => [u32::from(*next_tier), 0, 0, 0],
@@ -360,6 +370,11 @@ impl Command {
             }
             Self::ReturnTown { mode } => {
                 if *mode > 1 {
+                    return Err(bad_p0("mode", *mode));
+                }
+            }
+            Self::SetAutoRun { mode } => {
+                if *mode > 2 {
                     return Err(bad_p0("mode", *mode));
                 }
             }

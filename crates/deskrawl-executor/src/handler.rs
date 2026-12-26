@@ -342,7 +342,8 @@ fn execute(
             | Command::EquipItem { .. }
             | Command::MythicAdvance { .. }
             | Command::RecoverDeath { .. }
-            | Command::ReconnectSlot { .. } => {
+            | Command::ReconnectSlot { .. }
+            | Command::SetAutoRun { .. } => {
                 managed_native(&request.command, claimed, rt, state, threads, &mut response)
             }
         }

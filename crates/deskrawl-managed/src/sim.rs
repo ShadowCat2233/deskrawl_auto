@@ -249,6 +249,8 @@ pub struct SimGame {
     pub performs: Vec<SimPerform>,
     /// M13 原生模拟模式开关（默认 false：旧测试的 `GameStatus` 形状完全不变）。
     pub native_mode: bool,
+    /// 模拟游戏原生 `AutoRunMode`（默认 0=Off，可设 1/2 验证深度托管自动压为 Off）。
+    pub native_auto_run_mode: i32,
     /// 地图候选列表（供 `Observation.maps`）。
     pub maps: Vec<MapCandidateLite>,
     /// `WorldDifficulty` 常量表。
@@ -459,6 +461,7 @@ impl Default for SimGame {
             next_exec_fault: None,
             performs: Vec::new(),
             native_mode: false,
+            native_auto_run_mode: 0,
             maps: Vec::new(),
             world_difficulties: vec![
                 ("Normal".to_owned(), 0),
@@ -1338,6 +1341,15 @@ impl SimGame {
                         self.player_dead = false;
                     }
                     self.sim_r(crate::BulkOutcome::Ok, Some((1, 1)))
+                }
+            }
+            NativeAction::SetAutoRunMode { mode } => {
+                let prev = self.native_auto_run_mode;
+                if prev == i32::try_from(*mode).unwrap_or(-1) {
+                    self.sim_r(crate::BulkOutcome::NoOp, Some((prev, 0)))
+                } else {
+                    self.native_auto_run_mode = i32::try_from(*mode).unwrap_or(0);
+                    self.sim_r(crate::BulkOutcome::Ok, Some((self.native_auto_run_mode, 1)))
                 }
             }
         };
