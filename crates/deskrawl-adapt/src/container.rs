@@ -301,6 +301,7 @@ impl PackageFiles {
             }
         }
         for (name, bytes) in self.entries() {
+            classify(&name).map_err(|reason| AdaptError::Pack { reason })?;
             let path = out.join(name.replace('/', "\\"));
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(io_error(parent))?;
@@ -326,6 +327,13 @@ fn read_zip(bytes: &[u8]) -> Result<PackageFiles, String> {
     }
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("不是有效的 zip：{e}"))?;
+    const MAX_ARCHIVE_ENTRIES: usize = 64;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "zip 条目数 {} 超过上限 {MAX_ARCHIVE_ENTRIES}",
+            archive.len()
+        ));
+    }
     if archive.has_duplicate_names() {
         return Err("zip 中有重复的条目名".to_owned());
     }

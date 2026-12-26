@@ -813,7 +813,8 @@ fn execute_reshelve_moves_only_off_target_slots_and_respects_online_gate() {
     let p = preview(&h, "reshelve", json!([0, 60])).json();
     assert_eq!(p["plan"]["move_steps"], 1);
     assert_eq!(p["plan"]["moves"][0]["from"], 60);
-    assert_eq!(p["plan"]["moves"][0]["to"], 1);
+    assert_eq!(p["plan"]["moves"][0]["to"], 0);
+    assert_eq!(p["plan"]["moves"][0]["merge"], true);
 
     h.backend.online.store(true, Ordering::SeqCst);
     execute(

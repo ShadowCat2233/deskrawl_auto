@@ -366,7 +366,12 @@ pub fn run(
                     toggle(&window);
                 }
             }
-            Event::UserEvent(UserEvent::SettingsChanged) => register(&mut hotkeys),
+            Event::UserEvent(UserEvent::SettingsChanged) => {
+                register(&mut hotkeys);
+                if app.offline() && login.is_some() {
+                    close_login(&mut login);
+                }
+            }
             Event::UserEvent(UserEvent::OpenSteamLogin) => match &login {
                 Some(window) => window.focus(),
                 None => match LoginWindow::open(target, options.steam_webview_data.clone()) {

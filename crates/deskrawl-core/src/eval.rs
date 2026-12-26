@@ -291,7 +291,10 @@ pub fn evaluate(rule: &CompiledRule, container: ContainerKind, slot: &Slot) -> E
                 .filter(|(_, a)| condition.compatible(a.stat, a.kind))
         };
         let satisfied: Vec<u32> = compatible()
-            .filter(|(_, a)| a.value.is_some_and(|v| condition.accepts(v)))
+            .filter(|(_, a)| {
+                a.value
+                    .is_some_and(|v| v.is_finite() && condition.accepts(v))
+            })
             .map(|(j, _)| index_u32(j))
             .collect();
         let (result, affixes) = if !satisfied.is_empty() {
@@ -299,7 +302,7 @@ pub fn evaluate(rule: &CompiledRule, container: ContainerKind, slot: &Slot) -> E
             (Tri::True, satisfied)
         } else {
             let missing: Vec<u32> = compatible()
-                .filter(|(_, a)| a.value.is_none())
+                .filter(|(_, a)| a.value.is_none_or(|v| !v.is_finite()))
                 .map(|(j, _)| index_u32(j))
                 .collect();
             if missing.is_empty() {

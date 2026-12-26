@@ -42,6 +42,10 @@ function apply(node, options) {
         }
         break;
       default:
+        // 纵深防御：禁止经通用属性通道误写危险 DOM 属性或内联事件属性。
+        if (key.endsWith("HTML") || key === "srcdoc" || key.startsWith("on")) {
+          throw new Error(`禁止设置不安全的 DOM 属性：${key}`);
+        }
         node[key] = value;
     }
   }
@@ -160,10 +164,13 @@ export function select(options, value, onChange, attrs = {}) {
   return node;
 }
 
+let dialogSeq = 0;
+
 // 模态确认框（<dialog>）。返回 Promise<boolean>。
 export function confirmDialog({ title, body = [], confirmText = "确认", danger = false }) {
   return new Promise((resolve) => {
-    const dialog = el("dialog", { class: "dialog", attrs: { "aria-labelledby": "dialog-title" } });
+    const titleId = `dialog-title-${++dialogSeq}`;
+    const dialog = el("dialog", { class: "dialog", attrs: { "aria-labelledby": titleId } });
     const finish = (result) => {
       dialog.close();
       dialog.remove();
@@ -174,7 +181,7 @@ export function confirmDialog({ title, body = [], confirmText = "确认", danger
       finish(false);
     });
     append(dialog, [
-      el("h2", { id: "dialog-title", text: title }),
+      el("h2", { id: titleId, text: title }),
       el("div", { class: "dialog-body" }, ...body.map((line) => (line instanceof Node ? line : el("p", { text: line })))),
       el(
         "div",

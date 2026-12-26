@@ -540,8 +540,11 @@ fn trust(action: TrustAction) -> Result<()> {
             println!("已把 {id} 加入信任库 {}", location.path().display());
             Ok(())
         }
-        TrustAction::Remove { trust, id, yes: _ } => {
+        TrustAction::Remove { trust, id, yes } => {
             let location = TrustLocation::resolve(&trust)?;
+            if !yes {
+                confirm_remove(&id, location.path())?;
+            }
             let removed = location.update(|store| Ok(store.remove(&id)?))?;
             println!(
                 "已从信任库 {} 移除 {}（{}）",
@@ -552,6 +555,26 @@ fn trust(action: TrustAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn confirm_remove(id: &str, path: &Path) -> Result<()> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err(
+            UsageError("标准输入不是终端，无法交互确认；确认无误后请加 --yes".to_owned()).into(),
+        );
+    }
+    let mut stderr = std::io::stderr();
+    writeln!(stderr, "将从信任库 {} 移除公钥：", path.display())?;
+    writeln!(stderr, "  id：{id}")?;
+    write!(stderr, "确认移除？输入 yes 继续：")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    stdin.read_line(&mut answer)?;
+    if answer.trim() != "yes" {
+        return Err(UsageError("已取消移除".to_owned()).into());
+    }
+    Ok(())
 }
 
 fn confirm(key: &TrustedKey, path: &Path) -> Result<()> {

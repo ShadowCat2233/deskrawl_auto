@@ -374,6 +374,9 @@ function handleEvent(name, data) {
     }
   } else if (name === "operation") {
     store.operation = data;
+    if (store.state) {
+      store.state.operation = data;
+    }
     // 写操作的结果由发起处的对话框与回执页展示。
     if (data.kind !== "write") {
       if (data.status === "failed") {

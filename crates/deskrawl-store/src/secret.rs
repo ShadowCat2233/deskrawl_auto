@@ -55,6 +55,18 @@ pub(crate) fn load(
     path: &Path,
     kind: SecretDocument,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+    const MAX_SECRET_BYTES: u64 = 1024 * 1024;
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(path)(e)),
+    };
+    if meta.len() > MAX_SECRET_BYTES {
+        return Err(StoreError::Secret {
+            kind,
+            reason: format!("凭据文件过大（{} 字节）", meta.len()),
+        });
+    }
     let cipher = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),

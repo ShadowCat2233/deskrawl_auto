@@ -3,7 +3,7 @@
 //! 一次读取期间记录读到的每一段原始字节；读完后逐段重新读取比对，任何一段不同（或已不可读）
 //! 都说明游戏在读取期间修改了数据，此时丢弃结果整体重试，避免返回新旧状态混合的快照。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,7 +23,9 @@ pub const MAX_RETRIES: u32 = 3;
 const MAX_SLOTS: u64 = 100_000;
 const MAX_AFFIXES: u64 = 256;
 const MAX_STRING_CHARS: u64 = 4096;
-const MAX_REGISTRY_ENTRIES: u64 = 1_000_000;
+const MAX_REGISTRY_ENTRIES: u64 = 200_000;
+/// 单次快照读取的累计内存预算（防止损坏指针指向重复页触发 OOM）。
+const MAX_RECORDER_BYTES: usize = 128 * 1024 * 1024;
 
 /// 快照。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -148,6 +150,7 @@ pub struct AffixSnapshot {
 struct Recorder<'a, M: MemoryReader + ?Sized> {
     inner: &'a M,
     log: RefCell<Vec<(u64, Vec<u8>)>>,
+    bytes: Cell<usize>,
 }
 
 impl<'a, M: MemoryReader + ?Sized> Recorder<'a, M> {
@@ -155,6 +158,7 @@ impl<'a, M: MemoryReader + ?Sized> Recorder<'a, M> {
         Self {
             inner,
             log: RefCell::new(Vec::new()),
+            bytes: Cell::new(0),
         }
     }
 
@@ -175,7 +179,14 @@ impl<'a, M: MemoryReader + ?Sized> Recorder<'a, M> {
 
 impl<M: MemoryReader + ?Sized> MemoryReader for Recorder<'_, M> {
     fn read_raw(&self, address: u64, buf: &mut [u8]) -> Result<(), GameError> {
+        let next = self.bytes.get().saturating_add(buf.len());
+        if next > MAX_RECORDER_BYTES {
+            return Err(GameError::InvalidObject {
+                reason: format!("单次快照读取累计字节数超过安全上限（{MAX_RECORDER_BYTES} 字节）"),
+            });
+        }
         self.inner.read_raw(address, buf)?;
+        self.bytes.set(next);
         self.log.borrow_mut().push((address, buf.to_vec()));
         Ok(())
     }

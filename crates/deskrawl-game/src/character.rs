@@ -408,11 +408,33 @@ fn enum_dict(
         return Err(invalid("字典条目数超过上限"));
     }
     let layout = rt.dictionary_layout(mem, dictionary)?;
-    let entries = read_u64(mem, dictionary + layout.entries)?;
+    let entries_addr = dictionary
+        .checked_add(layout.entries)
+        .ok_or_else(|| invalid("字典条目字段地址溢出"))?;
+    let entries = read_u64(mem, entries_addr)?;
     if entries == 0 {
         return Ok(Vec::new());
     }
-    let data = read_bytes(mem, entries + offsets.array_data, count * layout.stride)?;
+    let entries_class_addr = entries
+        .checked_add(offsets.object_class)
+        .ok_or_else(|| invalid("字典条目数组类地址溢出"))?;
+    if read_u64(mem, entries_class_addr)? != layout.entries_class {
+        return Err(invalid("字典条目数组类与预期不符"));
+    }
+    let array_len_addr = entries
+        .checked_add(offsets.array_length)
+        .ok_or_else(|| invalid("字典条目数组长度地址溢出"))?;
+    let array_len = read_u64(mem, array_len_addr)?;
+    if count > array_len {
+        return Err(invalid("字典条目数超出数组长度"));
+    }
+    let data_addr = entries
+        .checked_add(offsets.array_data)
+        .ok_or_else(|| invalid("字典条目数据地址溢出"))?;
+    let data_len = count
+        .checked_mul(layout.stride)
+        .ok_or_else(|| invalid("字典条目总字节数溢出"))?;
+    let data = read_bytes(mem, data_addr, data_len)?;
     let stride = usize::try_from(layout.stride).map_err(|_| invalid("字典条目步长无效"))?;
     let key_at = usize::try_from(layout.key).map_err(|_| invalid("字典键偏移无效"))?;
     let value_at = usize::try_from(layout.value).map_err(|_| invalid("字典值偏移无效"))?;

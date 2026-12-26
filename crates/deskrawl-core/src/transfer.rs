@@ -51,6 +51,19 @@ impl SlotCategory {
         }
     }
 
+    /// 由游戏 `ItemType` 枚举常量名映射（优先使用，避免游戏更新枚举序号时错配）。
+    pub fn from_item_type_name(name: &str) -> Option<Self> {
+        match name {
+            "Material" => Some(Self::Material),
+            "Consumable" => Some(Self::Consumable),
+            "Equipment" | "RandomEquipment" => Some(Self::Equipment),
+            "Rune" => Some(Self::Rune),
+            "Gem" => Some(Self::Gem),
+            "Commodity" => Some(Self::Commodity),
+            _ => None,
+        }
+    }
+
     /// 配置文档与接口中的名称。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -298,22 +311,6 @@ pub fn plan_transfer(request: &PlanRequest) -> Result<TransferPlan, TransferErro
         grid.stackable[i] = slot.stackable;
         grid.key[i] = Some(slot.key.clone());
     }
-    if request.direction == Direction::Reshelve {
-        // 已选中的源格子保持占用且不参与放置，保证任何一步都不会覆盖尚未搬走的物品。
-        for slot in &request.source {
-            let i = slot.index as usize;
-            let same =
-                grid.key[i].as_deref() == Some(slot.key.as_str()) && grid.count[i] == slot.count;
-            if !same {
-                return Err(invalid(format!(
-                    "重分区的源格子 {} 与目标容器中的内容不一致",
-                    slot.index
-                )));
-            }
-            grid.blocked[i] = true;
-        }
-    }
-
     let zone_page = |category: SlotCategory| -> Result<u32, TransferError> {
         let page = request
             .zones
@@ -336,6 +333,29 @@ pub fn plan_transfer(request: &PlanRequest) -> Result<TransferPlan, TransferErro
     if uses_zones {
         for category in request.source.iter().map(|s| s.category) {
             let _ = zone_page(category)?;
+        }
+    } else if request.pages.len() != 1 || !request.pages[0].unlocked {
+        return Err(invalid("取出方向的目标背包必须恰好有一页且已解锁"));
+    }
+
+    if request.direction == Direction::Reshelve {
+        // 校验重分区源格与目标容器内容一致；仅把需要迁出的源格标为不可合并/放置，
+        // 已经在目标页上的源格保持可合并，避免同页其他待整理堆叠无法并入。
+        for slot in &request.source {
+            let i = slot.index as usize;
+            let same =
+                grid.key[i].as_deref() == Some(slot.key.as_str()) && grid.count[i] == slot.count;
+            if !same {
+                return Err(invalid(format!(
+                    "重分区的源格子 {} 与目标容器中的内容不一致",
+                    slot.index
+                )));
+            }
+            let target_page = zone_page(slot.category)?;
+            let current_page = slot.index / page_size;
+            if current_page != target_page {
+                grid.blocked[i] = true;
+            }
         }
     }
 
@@ -380,7 +400,7 @@ pub fn plan_transfer(request: &PlanRequest) -> Result<TransferPlan, TransferErro
                 let take = room.min(remaining);
                 grid.count[i] += take;
                 remaining -= take;
-                plan.push_move(slot, i as u32, take, page, true);
+                plan.push_move(slot, i as u32, take, page, true)?;
             }
             // 再把剩余数量放入目标页的空格（每个空格的容量为堆叠上限）。
             while remaining > 0 {
@@ -393,7 +413,7 @@ pub fn plan_transfer(request: &PlanRequest) -> Result<TransferPlan, TransferErro
                 grid.stackable[empty] = true;
                 grid.key[empty] = Some(slot.key.clone());
                 remaining -= place;
-                plan.push_move(slot, empty as u32, place, page, false);
+                plan.push_move(slot, empty as u32, place, page, false)?;
             }
         } else {
             // 不可堆叠物品只放入目标页的空格，整格搬运。
@@ -402,7 +422,7 @@ pub fn plan_transfer(request: &PlanRequest) -> Result<TransferPlan, TransferErro
                 grid.max_stack[empty] = slot.max_stack;
                 grid.stackable[empty] = false;
                 grid.key[empty] = Some(slot.key.clone());
-                plan.push_move(slot, empty as u32, slot.count, page, false);
+                plan.push_move(slot, empty as u32, slot.count, page, false)?;
                 remaining = 0;
             }
         }
@@ -419,7 +439,18 @@ pub fn plan_transfer(request: &PlanRequest) -> Result<TransferPlan, TransferErro
 }
 
 impl TransferPlan {
-    fn push_move(&mut self, slot: &SlotItem, to: u32, count: u32, page: u32, merge: bool) {
+    fn push_move(
+        &mut self,
+        slot: &SlotItem,
+        to: u32,
+        count: u32,
+        page: u32,
+        merge: bool,
+    ) -> Result<(), TransferError> {
+        self.moved_count = self
+            .moved_count
+            .checked_add(count)
+            .ok_or_else(|| invalid("搬运总件数超出上限"))?;
         self.moves.push(PlannedMove {
             from: slot.index,
             to,
@@ -429,6 +460,6 @@ impl TransferPlan {
             page,
             merge,
         });
-        self.moved_count += count;
+        Ok(())
     }
 }

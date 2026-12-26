@@ -20,7 +20,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Target = 'x86_64-pc-windows-msvc'
 $ShippedPackages = @('deskrawl-app', 'deskrawl-adapt-cli', 'deskrawl-executor')
 $Binaries = @('deskrawl_auto.exe', 'deskrawl-adapt.exe', 'deskrawl_executor.dll')
-$Documents = @('LICENSE-MIT', 'LICENSE-APACHE', 'README.md', 'README.en.md', 'CHANGELOG.md')
+$Documents = @('LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'README.md', 'README.en.md', 'CHANGELOG.md')
 $OptionalDocuments = @('README.en.md')
 $LicenseFilePattern = '^(licen[cs]e|copying|unlicense|notice)'
 # crate 未随包附带许可证文件时，MIT 标准文本的版权行；以下四项已按上游仓库 LICENSE 核对（P-004）。
@@ -217,7 +217,7 @@ function Get-LicenseTexts($Package) {
         if (-not (Test-Path -LiteralPath $declared -PathType Leaf)) {
             throw "$($Package.name) $($Package.version) 声明的 license-file 不存在：$declared"
         }
-        if (-not $files.Contains($declared)) {
+        if (-not ($files | Where-Object { $_.Equals($declared, [System.StringComparison]::OrdinalIgnoreCase) })) {
             $files.Add($declared)
         }
     }

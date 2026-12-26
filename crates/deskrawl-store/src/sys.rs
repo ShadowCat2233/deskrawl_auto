@@ -53,22 +53,31 @@ pub(crate) fn local_app_data() -> Result<PathBuf, i32> {
 }
 
 /// 以 `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` 把 `from` 替换为 `to`。
+/// 遇到 Windows 杀软/索引器或并发读导致的瞬时占用（ERROR_ACCESS_DENIED=5 / ERROR_SHARING_VIOLATION=32）
+/// 时短暂退避重试。
 pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     let from_wide = to_wide(from);
     let to_wide = to_wide(to);
-    // SAFETY: 两个指针都指向本函数持有的、以 NUL 结尾的 UTF-16 缓冲区，调用期间有效。
-    let ok = unsafe {
-        MoveFileExW(
-            from_wide.as_ptr(),
-            to_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    for attempt in 0..6u64 {
+        // SAFETY: 两个指针都指向本函数持有的、以 NUL 结尾的 UTF-16 缓冲区，调用期间有效。
+        let ok = unsafe {
+            MoveFileExW(
+                from_wide.as_ptr(),
+                to_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(5 | 32)) && attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            continue;
+        }
+        return Err(err);
     }
+    Err(io::Error::last_os_error())
 }
 
 /// 用 `CryptProtectData` 加密：只有当前 Windows 用户能解密，`entropy` 为附加熵。
@@ -97,9 +106,9 @@ pub(crate) fn protect(plain: &[u8], entropy: &[u8]) -> io::Result<Vec<u8>> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: 调用成功，output.pbData 指向 output.cbData 字节的系统缓冲区；复制后立即释放，
-    // 之后不再使用该指针。
-    let bytes = unsafe { take_blob(&output, false) };
-    Ok(bytes.to_vec())
+    // 之后不再使用该指针。密文无需在返回后清零，直接取出内部 Vec 避免重复拷贝。
+    let mut bytes = unsafe { take_blob(&output, false) };
+    Ok(std::mem::take(&mut *bytes))
 }
 
 /// 用 `CryptUnprotectData` 解密 [`protect`] 的结果；熵不符、他人加密或数据损坏时失败。

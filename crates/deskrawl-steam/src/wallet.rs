@@ -68,19 +68,9 @@ fn json_f64(v: &Value) -> Option<f64> {
 
 /// 从 `steamcommunity.com/market/` HTML 提取 `var g_rgWalletInfo = { ... };` 并严格校验。
 pub fn parse_wallet_info(html: &str) -> Result<WalletInfo, String> {
-    let marker = "g_rgWalletInfo";
-    let start = html
-        .find(marker)
+    // 优先匹配严格的 `var g_rgWalletInfo = {` 声明，避免被页面前面的文本或条件表达式误匹配。
+    let slice = find_wallet_object_slice(html)
         .ok_or_else(|| "市场页面缺少 g_rgWalletInfo（可能未登录或会话失效）".to_owned())?;
-    let after = &html[start + marker.len()..];
-    let eq = after
-        .find('=')
-        .ok_or_else(|| "g_rgWalletInfo 缺少赋值符号".to_owned())?;
-    let rest = after[eq + 1..].trim_start();
-    let open = rest
-        .find('{')
-        .ok_or_else(|| "g_rgWalletInfo 不是 JSON 对象".to_owned())?;
-    let slice = &rest[open..];
     let mut depth = 0usize;
     let mut in_str = false;
     let mut escape = false;
@@ -113,6 +103,37 @@ pub fn parse_wallet_info(html: &str) -> Result<WalletInfo, String> {
     let value: Value = serde_json::from_str(&slice[..end])
         .map_err(|_| "g_rgWalletInfo JSON 解析失败".to_owned())?;
     parse_wallet_json(&value)
+}
+
+fn find_wallet_object_slice(html: &str) -> Option<&str> {
+    let marker = "g_rgWalletInfo";
+    let mut offset = 0usize;
+    while let Some(pos) = html[offset..].find(marker) {
+        let abs = offset + pos;
+        offset = abs + marker.len();
+        // 检查前缀是否为合法标识符边界（如 `var `、空白、`;` 或行首）。
+        let prefix_ok = abs == 0
+            || !html[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        if !prefix_ok {
+            continue;
+        }
+        let after = html[offset..].trim_start();
+        let Some(after_eq) = after.strip_prefix('=') else {
+            continue;
+        };
+        // 排除 `==` / `===` 比较表达式。
+        if after_eq.starts_with('=') {
+            continue;
+        }
+        let rest = after_eq.trim_start();
+        if rest.starts_with('{') {
+            return Some(rest);
+        }
+    }
+    None
 }
 
 /// 直接校验 `g_rgWalletInfo` JSON 对象。
@@ -148,6 +169,14 @@ pub fn parse_wallet_json(value: &Value) -> Result<WalletInfo, String> {
             .filter(|&m| (1..=MAX_INCREMENT).contains(&m))
             .ok_or_else(|| "货币步长 wallet_market_minimum 非法".to_owned())?,
     };
+    if let Some(base) = obj.get("wallet_fee_base") {
+        let val = json_u64(base).ok_or_else(|| "基础手续费 wallet_fee_base 非法".to_owned())?;
+        if val != 0 {
+            return Err(format!(
+                "账号钱包包含非零基础手续费 wallet_fee_base={val}，为防错价已拒绝出售"
+            ));
+        }
+    }
     // 确保 FeeRates 可构造
     let _ = FeeRates::from_fractions(steam_fee, publisher_fee)?;
     Ok(WalletInfo {

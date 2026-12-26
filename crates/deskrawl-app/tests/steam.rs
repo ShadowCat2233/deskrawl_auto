@@ -214,7 +214,7 @@ fn offline_mode_sends_nothing() {
         ("/api/v1/auction/preview", sale.clone()),
         (
             "/api/v1/auction/start",
-            json!({"items": sale["items"], "confirm": true, "expected_total": 100}),
+            json!({"items": sale["items"], "confirm": true, "expected_total": 100, "expected_currency": 23}),
         ),
         (
             "/api/v1/auction/cancel",
@@ -365,18 +365,24 @@ fn sell_flow_receipts_and_first_sale_rule() {
     let one = json!([{"assetid": "1", "buyer_price": 115}]);
     h.post(
         "/api/v1/auction/start",
-        &json!({"items": one, "expected_total": 100}),
+        &json!({"items": one, "expected_total": 100, "expected_currency": 23}),
+    )
+    .assert_error(400, "invalid_request");
+    // 缺少 expected_currency 时拒绝，防止跨币种错价上架。
+    h.post(
+        "/api/v1/auction/start",
+        &json!({"items": one, "confirm": true, "expected_total": 100}),
     )
     .assert_error(400, "invalid_request");
     h.post(
         "/api/v1/auction/start",
-        &json!({"items": one, "confirm": true, "expected_total": 99}),
+        &json!({"items": one, "confirm": true, "expected_total": 99, "expected_currency": 23}),
     )
     .assert_error(409, "stale_preview");
     let two = json!([{"assetid": "1", "buyer_price": 115}, {"assetid": "2", "buyer_price": 115}]);
     h.post(
         "/api/v1/auction/start",
-        &json!({"items": two, "confirm": true, "expected_total": 200}),
+        &json!({"items": two, "confirm": true, "expected_total": 200, "expected_currency": 23}),
     )
     .assert_error(400, "first_apply_single");
     assert!(
@@ -388,7 +394,7 @@ fn sell_flow_receipts_and_first_sale_rule() {
 
     let started = h.post(
         "/api/v1/auction/start",
-        &json!({"items": one, "confirm": true, "expected_total": 100}),
+        &json!({"items": one, "confirm": true, "expected_total": 100, "expected_currency": 23}),
     );
     assert_eq!(started.status, 202, "{}", started.text());
     let started = started.json();
@@ -422,7 +428,7 @@ fn sell_flow_receipts_and_first_sale_rule() {
     let started = h
         .post(
             "/api/v1/auction/start",
-            &json!({"items": three, "confirm": true, "expected_total": 300}),
+            &json!({"items": three, "confirm": true, "expected_total": 300, "expected_currency": 23}),
         )
         .json();
     let op = h.wait_operation(started["operation_id"].as_str().unwrap());

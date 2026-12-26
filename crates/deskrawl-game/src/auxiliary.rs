@@ -23,11 +23,13 @@ pub const LOCALIZATION_MANAGER: &str = "本地化管理器";
 
 const DICTIONARY: &str = "System.Collections.Generic.Dictionary";
 const STRING: &str = "System.String";
-const MAX_ASSET_ENTRIES: u64 = 1_000_000;
+const MAX_ASSET_ENTRIES: u64 = 200_000;
 const MAX_ASSET_CHARS: u64 = 4096;
-const MAX_LANGUAGES: u64 = 256;
-const MAX_TEXTS: u64 = 1_000_000;
-const MAX_TEXT_CHARS: u64 = 1 << 20;
+const MAX_LANGUAGES: u64 = 64;
+const MAX_TEXTS: u64 = 200_000;
+const MAX_TEXT_CHARS: u64 = 64 * 1024;
+/// 本地化表总文本字节预算（防止损坏字典指针触发 OOM）。
+const MAX_LOCALIZATION_BYTES: usize = 64 * 1024 * 1024;
 
 /// 一个已识别字段的名称与 metadata 偏移。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,14 +408,22 @@ impl AuxiliaryRuntime {
             return Err(aux(what, "语言字典尚未创建"));
         }
         let mut languages = Vec::new();
+        let mut total_bytes = 0usize;
         for (language, table) in rt.dictionary_entries(mem, dictionary, MAX_LANGUAGES)? {
             let language = rt.string(mem, language, MAX_ASSET_CHARS)?;
+            total_bytes = total_bytes.saturating_add(language.len());
+            if total_bytes > MAX_LOCALIZATION_BYTES {
+                return Err(aux(what, "本地化文本总字节数超出安全上限"));
+            }
             let mut texts = Vec::new();
             for (key, text) in rt.dictionary_entries(mem, table, MAX_TEXTS)? {
-                texts.push((
-                    rt.string(mem, key, MAX_ASSET_CHARS)?,
-                    rt.string(mem, text, MAX_TEXT_CHARS)?,
-                ));
+                let k = rt.string(mem, key, MAX_ASSET_CHARS)?;
+                let v = rt.string(mem, text, MAX_TEXT_CHARS)?;
+                total_bytes = total_bytes.saturating_add(k.len()).saturating_add(v.len());
+                if total_bytes > MAX_LOCALIZATION_BYTES {
+                    return Err(aux(what, "本地化文本总字节数超出安全上限"));
+                }
+                texts.push((k, v));
             }
             languages.push((language, texts));
         }

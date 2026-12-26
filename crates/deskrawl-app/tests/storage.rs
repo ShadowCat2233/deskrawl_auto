@@ -355,7 +355,7 @@ fn confirm_drag(h: &Harness) {
 fn move_call(h: &Harness, direction: &str, from: u32, to: u32, count: u32) -> Value {
     let resp = h.post(
         "/api/v1/storage/move",
-        &json!({ "direction": direction, "from": from, "to": to, "count": count }),
+        &json!({ "direction": direction, "from": from, "to": to, "count": count, "confirm": true }),
     );
     assert_eq!(resp.status, 200, "{}", resp.text());
     resp.json()
@@ -399,13 +399,14 @@ fn stored(h: &Harness, storage: bool, index: u32) -> Option<Slot> {
 fn invalid_requests_are_rejected() {
     let (h, fake) = setup("storage-invalid", true, true);
     let cases = [
-        json!({ "direction": "north", "from": 0, "to": 1, "count": 1 }),
-        json!({ "from": 0, "to": 1, "count": 1 }),
-        json!({ "direction": "inventory-to-storage", "to": 1, "count": 1 }),
-        json!({ "direction": "inventory-to-storage", "from": -1, "to": 1, "count": 1 }),
-        json!({ "direction": "inventory-to-storage", "from": 0, "to": 1, "count": 1.5 }),
-        json!({ "direction": "inventory-to-storage", "from": 0, "to": 1, "count": 0 }),
-        json!({ "direction": "storage-to-storage", "from": 2, "to": 2, "count": 1 }),
+        json!({ "direction": "inventory-to-storage", "from": 0, "to": 1, "count": 1 }),
+        json!({ "direction": "north", "from": 0, "to": 1, "count": 1, "confirm": true }),
+        json!({ "from": 0, "to": 1, "count": 1, "confirm": true }),
+        json!({ "direction": "inventory-to-storage", "to": 1, "count": 1, "confirm": true }),
+        json!({ "direction": "inventory-to-storage", "from": -1, "to": 1, "count": 1, "confirm": true }),
+        json!({ "direction": "inventory-to-storage", "from": 0, "to": 1, "count": 1.5, "confirm": true }),
+        json!({ "direction": "inventory-to-storage", "from": 0, "to": 1, "count": 0, "confirm": true }),
+        json!({ "direction": "storage-to-storage", "from": 2, "to": 2, "count": 1, "confirm": true }),
     ];
     for body in cases {
         h.post("/api/v1/storage/move", &body)
@@ -419,7 +420,7 @@ fn requires_connection() {
     let (h, fake) = setup("storage-disconnected", true, false);
     h.post(
         "/api/v1/storage/move",
-        &json!({ "direction": "inventory-to-storage", "from": 0, "to": 0, "count": 1 }),
+        &json!({ "direction": "inventory-to-storage", "from": 0, "to": 0, "count": 1, "confirm": true }),
     )
     .assert_error(409, "not_connected");
     assert_eq!(fake.opens.load(Ordering::SeqCst), 0);
@@ -434,7 +435,7 @@ fn online_character_requires_allow_online() {
     h.backend.online.store(true, Ordering::SeqCst);
     h.post(
         "/api/v1/storage/move",
-        &json!({ "direction": "inventory-to-storage", "from": 3, "to": 0, "count": 1 }),
+        &json!({ "direction": "inventory-to-storage", "from": 3, "to": 0, "count": 1, "confirm": true }),
     )
     .assert_error(403, "online_character");
     assert_eq!(fake.opens.load(Ordering::SeqCst), 0);

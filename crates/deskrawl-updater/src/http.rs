@@ -59,6 +59,9 @@ fn redirect(attempt: Attempt<'_>) -> reqwest::redirect::Action {
         let text = format!("拒绝重定向到非 HTTPS 地址 {url}");
         return attempt.error(text);
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return attempt.error("拒绝重定向到含有用户名或密码的地址".to_owned());
+    }
     if !host_allowed(host) {
         let text = format!("拒绝重定向到不在允许列表中的主机 {host}");
         return attempt.error(text);

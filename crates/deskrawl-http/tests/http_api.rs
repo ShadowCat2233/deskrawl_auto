@@ -138,15 +138,19 @@ fn origin_check_precedes_token_check() {
 fn accepted_origins_and_missing_origin_pass() {
     let server = TestServer::start();
     let with_port = format!("http://127.0.0.1:{}", server.port);
-    for origin in [
-        Some(with_port.as_str()),
-        Some("http://127.0.0.1"),
-        Some("null"),
-        None,
-    ] {
+    for origin in [Some(with_port.as_str()), None] {
         let headers: Vec<(&str, &str)> = origin.map(|o| ("Origin", o)).into_iter().collect();
         let r = server.send_authed("POST", "/api/v1/unknown", &headers, Some(b"{}"));
         r.assert_error(404, "not_found");
+    }
+    for rejected in ["http://127.0.0.1", "null"] {
+        let r = server.send_authed(
+            "POST",
+            "/api/v1/unknown",
+            &[("Origin", rejected)],
+            Some(b"{}"),
+        );
+        r.assert_error(403, "forbidden_origin");
     }
 }
 

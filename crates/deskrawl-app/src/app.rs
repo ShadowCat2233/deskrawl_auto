@@ -242,6 +242,8 @@ pub struct App {
     applied: Mutex<Option<bool>>,
     /// 本数据目录中是否已有成功的执行器 `apply`（与 M7 `applied` 隔离，首次只允许存入，D-023）。
     bulk_applied: Mutex<Option<bool>>,
+    /// 本数据目录中是否已有成功的仓库批量搬运（首次扫描回执后缓存，D-023）。
+    transfer_done: Mutex<Option<bool>>,
     /// 进程内执行器宿主端。
     executor: Arc<dyn Executor>,
     /// 本会话用户是否已确认“没有在拖拽物品”（D-023）。
@@ -434,6 +436,7 @@ impl App {
             update_wake: Notify::new(),
             applied: Mutex::new(None),
             bulk_applied: Mutex::new(None),
+            transfer_done: Mutex::new(None),
             executor: parts
                 .executor
                 .unwrap_or_else(|| Arc::new(Win32Executor::new())),
@@ -861,15 +864,20 @@ impl App {
         }))
     }
 
-    /// 向已连接的游戏主窗口发送 `WM_CLOSE` 正常关闭（M10c；保存中拒绝，绝不强杀）。
+    /// 向已连接的游戏主窗口发送 `WM_CLOSE` 正常关闭（M10c；保存中或无法确认存档状态时拒绝，绝不强杀）。
     pub fn close_game(&self) -> Result<Value, AppError> {
+        self.require_idle()?;
+        if lock(&self.managed).machine().state.status.is_active() {
+            return Err(AppError::Busy);
+        }
         let pid = match self.inner().game {
             GameState::Connected { pid, .. } => pid,
             _ => return Err(AppError::NotConnected),
         };
-        if let Ok(save) = self.backend.save_state()
-            && save.saving
-        {
+        let save = self.backend.save_state().map_err(|err| {
+            AppError::Conflict(format!("无法确认游戏存档状态，已拒绝关闭：{err}"))
+        })?;
+        if save.saving {
             return Err(AppError::Conflict(
                 "存档系统正在保存，请等待保存完成后再关闭游戏".to_owned(),
             ));
@@ -1099,8 +1107,8 @@ impl App {
             .unwrap_or("English");
         let lang = language.unwrap_or(default_lang);
 
-        let named = |kind: deskrawl_core::EnumKind, value: i32| -> Value {
-            let name = enums.name_of(kind, i64::from(value)).map(str::to_owned);
+        let named = |kind: deskrawl_core::EnumKind, value: i64| -> Value {
+            let name = enums.name_of(kind, value).map(str::to_owned);
             let label = name
                 .as_deref()
                 .and_then(|constant| item_catalog.and_then(|c| c.enum_label(kind, constant, lang)));
@@ -1180,7 +1188,7 @@ impl App {
                 let instance_view = view.instance.as_ref().map(|i| {
                     json!({
                         "item_level": i.item_level,
-                        "rarity": i.rarity,
+                        "rarity": named(deskrawl_core::EnumKind::Rarity, i.rarity.value),
                         "locked": i.locked,
                         "upgrade_level": i.upgrade_level,
                         "is_ancient": i.is_ancient,
@@ -1287,7 +1295,7 @@ impl App {
 
         Ok(json!({
             "hero": {
-                "class": equipment.hero_class.map(|v| named(deskrawl_core::EnumKind::HeroClass, v)),
+                "class": equipment.hero_class.map(|v| named(deskrawl_core::EnumKind::HeroClass, i64::from(v))),
                 "primary_stat": equipment.primary_stat.map(|v| json!({ "value": v, "name": equipment.primary_stat_name })),
                 "level": equipment.level,
                 "max_hp": equipment.max_hp,

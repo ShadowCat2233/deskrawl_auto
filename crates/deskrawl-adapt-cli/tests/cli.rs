@@ -419,7 +419,18 @@ fn trust_commands_use_the_data_directory_by_default() {
     );
     assert_eq!(code(&duplicate), 2);
 
-    let remove = cli!("trust", "remove", "--data-dir", data_dir, "maintainer");
+    // 非交互环境下未传 --yes 时拒绝移除。
+    let remove_no_yes = cli!("trust", "remove", "--data-dir", data_dir, "maintainer");
+    assert_eq!(code(&remove_no_yes), 2);
+
+    let remove = cli!(
+        "trust",
+        "remove",
+        "--data-dir",
+        data_dir,
+        "maintainer",
+        "--yes"
+    );
     assert_eq!(code(&remove), 0, "{}", stderr(&remove));
     let list = cli!("trust", "list", "--data-dir", data_dir, "--json");
     let value: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
@@ -430,7 +441,8 @@ fn trust_commands_use_the_data_directory_by_default() {
             "remove",
             "--data-dir",
             data_dir,
-            "maintainer"
+            "maintainer",
+            "--yes"
         )),
         2
     );

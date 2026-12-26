@@ -645,8 +645,7 @@ fn execute(
 impl App {
     /// 本数据目录中是否已有成功的 `apply`（结果缓存）。
     pub(super) fn applied_before(&self) -> Result<bool, AppError> {
-        let mut cached = lock(&self.applied);
-        if let Some(done) = *cached {
+        if let Some(done) = *lock(&self.applied) {
             return Ok(done);
         }
         let mut before: Option<String> = None;
@@ -674,7 +673,7 @@ impl App {
             }
             before = Some(last.id.clone());
         };
-        *cached = Some(done);
+        *lock(&self.applied) = Some(done);
         Ok(done)
     }
 
@@ -776,14 +775,15 @@ impl App {
         self: &Arc<Self>,
         request: WriteRequest,
     ) -> Result<(String, String), AppError> {
-        if self.connected_session().is_none() {
-            return Err(AppError::NotConnected);
-        }
+        let initial_session = self.connected_session().ok_or(AppError::NotConnected)?;
         if request.mode == WriteMode::Test && request.items.len() != 1 {
             return Err(AppError::InvalidRequest(format!(
                 "test 模式只能有一项（实际 {} 项）",
                 request.items.len()
             )));
+        }
+        if lock(&self.managed).machine().state.status.is_active() {
+            return Err(AppError::Busy);
         }
         self.require_idle()?;
         let backend = Arc::clone(&self.backend);
@@ -796,13 +796,24 @@ impl App {
                 .map_err(|e| AppError::WriteFailed(format!("无法读取游戏状态：{e}")))
         })
         .await?;
-        let allow_online = self.inner().settings.writes.allow_online;
-        self.inner().save_state = Some(Ok(state.clone()));
+        let allow_online = {
+            let mut inner = self.inner();
+            if inner.session != initial_session
+                || !matches!(inner.game, super::GameState::Connected { .. })
+            {
+                return Err(AppError::NotConnected);
+            }
+            inner.save_state = Some(Ok(state.clone()));
+            inner.settings.writes.allow_online
+        };
         if state.online && !allow_online {
             return Err(AppError::OnlineCharacter);
         }
         if request.mode == WriteMode::Apply && request.items.len() != 1 && !self.applied_before()? {
             return Err(AppError::FirstApplySingle(request.items.len()));
+        }
+        if lock(&self.managed).machine().state.status.is_active() {
+            return Err(AppError::Busy);
         }
         let receipt_id = self.store.new_receipt_id()?;
         let game = self.game_info(&state);

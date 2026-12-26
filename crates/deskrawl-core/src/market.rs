@@ -127,10 +127,19 @@ pub struct FeeBreakdown {
     pub buyer: u64,
 }
 
-fn fee_with_min(seller: u64, ppm: u64, min_fee: u64) -> u64 {
+fn fee_with_min(seller: u64, ppm: u64, min_fee: u64, step: u64) -> u64 {
+    if ppm == 0 {
+        return 0;
+    }
     let raw = u128::from(seller) * u128::from(ppm) / u128::from(RATE_SCALE);
     // seller 不超过 MAX_PRICE、费率不超过 0.5，结果小于 seller，可以安全转换。
-    u64::try_from(raw).unwrap_or(u64::MAX).max(min_fee.max(1))
+    let mut fee = u64::try_from(raw).unwrap_or(u64::MAX);
+    // 非分货币（例如 JPY/KRW，步长 100 且最低手续费也是步长整数倍）按步长向下量化，
+    // 保证每项手续费与买家总价均落在合法货币步长上。
+    if step > 1 && min_fee >= step && min_fee.is_multiple_of(step) {
+        fee = (fee / step) * step;
+    }
+    fee.max(min_fee.max(1))
 }
 
 /// 按动态费率策略由卖家实得计算两项手续费与买家支付价。
@@ -142,8 +151,8 @@ pub fn buyer_price_with_policy(seller: u64, policy: FeePolicy) -> Option<FeeBrea
     if !seller.is_multiple_of(step) {
         return None;
     }
-    let steam_fee = fee_with_min(seller, policy.rates.steam_ppm, policy.min_fee);
-    let publisher_fee = fee_with_min(seller, policy.rates.publisher_ppm, policy.min_fee);
+    let steam_fee = fee_with_min(seller, policy.rates.steam_ppm, policy.min_fee, step);
+    let publisher_fee = fee_with_min(seller, policy.rates.publisher_ppm, policy.min_fee, step);
     Some(FeeBreakdown {
         seller,
         steam_fee,
@@ -290,6 +299,25 @@ mod tests {
         assert_eq!(seller_price_with_policy(230, policy).unwrap().seller, 200);
         assert_eq!(currency_label(23), "人民币 (CNY)");
         assert_eq!(currency_label(999), "货币 #999");
+
+        // 0% 费率不应收取最低手续费。
+        let zero_pub = FeePolicy {
+            rates: FeeRates::from_fractions(0.05, 0.0).unwrap(),
+            min_fee: 1,
+            increment: 1,
+        };
+        let z = buyer_price_with_policy(100, zero_pub).unwrap();
+        assert_eq!((z.steam_fee, z.publisher_fee, z.buyer), (5, 0, 105));
+
+        // 日元/韩元等步长 100、最低手续费 100 的货币，手续费与买家价应严格对齐步长 100。
+        let jpy = FeePolicy {
+            rates: FeeRates::DEFAULT,
+            min_fee: 100,
+            increment: 100,
+        };
+        let j = buyer_price_with_policy(3000, jpy).unwrap();
+        assert_eq!((j.steam_fee, j.publisher_fee, j.buyer), (100, 300, 3400));
+        assert_eq!(j.buyer % 100, 0);
     }
 
     #[test]
@@ -323,7 +351,16 @@ mod tests {
                     forward.buyer,
                     forward.seller + forward.steam_fee + forward.publisher_fee
                 );
-                assert!(forward.steam_fee >= 1 && forward.publisher_fee >= 1);
+                if rates.steam_ppm == 0 {
+                    assert_eq!(forward.steam_fee, 0);
+                } else {
+                    assert!(forward.steam_fee >= 1);
+                }
+                if rates.publisher_ppm == 0 {
+                    assert_eq!(forward.publisher_fee, 0);
+                } else {
+                    assert!(forward.publisher_fee >= 1);
+                }
                 // 正向换算的买家价再反推，必须回到同一个卖家实得。
                 assert_eq!(seller_price(forward.buyer, rates), Some(forward));
                 let buyer = 3 + rng.below(1_000_000_000);

@@ -15,6 +15,39 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 
 const COPY_BUFFER: usize = 64 * 1024;
 const MAX_DEPTH: usize = 16;
+const MAX_BACKUP_FILES: usize = 50_000;
+const MAX_BACKUP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Windows 上同时拦截符号链接与 NTFS 目录联接（`FILE_ATTRIBUTE_REPARSE_POINT`）。
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Windows 目录重命名遇杀软/索引器短暂占用时重试。
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for attempt in 0..6u64 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) && attempt < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    fs::rename(from, to)
+}
 
 /// 一次游戏存档备份的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +143,18 @@ pub(crate) fn backup(
         }
     }
     fs::create_dir_all(root).map_err(io_error(root))?;
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        for source in sources {
+            if let Ok(canon_src) = fs::canonicalize(source)
+                && (canon_root.starts_with(&canon_src) || canon_src.starts_with(&canon_root))
+            {
+                return Err(failure(format!(
+                    "备份目录与存档目录互相包含，已拒绝备份：{}",
+                    source.display()
+                )));
+            }
+        }
+    }
     let mut id = new_id(now)?;
     while root.join(&id).exists() || root.join(format!(".tmp-{id}")).exists() {
         id = new_id(now)?;
@@ -118,7 +163,7 @@ pub(crate) fn backup(
     let target = root.join(&id);
     fs::create_dir(&tmp).map_err(io_error(&tmp))?;
     let result = fill(&tmp, sources, context, &id, now).and_then(|totals| {
-        fs::rename(&tmp, &target)
+        rename_with_retry(&tmp, &target)
             .map_err(io_error(&target))
             .map(|()| totals)
     });
@@ -188,10 +233,24 @@ fn copy_tree(
         .map_err(io_error(source))?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        let kind = entry.file_type().map_err(io_error(&entry.path()))?;
-        // 不跟随符号链接与目录联接，避免备份到存档目录以外的内容。
-        if kind.is_symlink() {
+        let path = entry.path();
+        let sym_meta = fs::symlink_metadata(&path).map_err(io_error(&path))?;
+        // 不跟随符号链接与 NTFS 目录联接（Windows 上检查 FILE_ATTRIBUTE_REPARSE_POINT），
+        // 避免备份到存档目录以外的内容。
+        if is_reparse_or_symlink(&sym_meta) {
             continue;
+        }
+        let kind = sym_meta.file_type();
+        if files.len() >= MAX_BACKUP_FILES {
+            return Err(failure(format!(
+                "存档备份文件数超过安全上限（{MAX_BACKUP_FILES}）"
+            )));
+        }
+        let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+        if total_bytes > MAX_BACKUP_BYTES {
+            return Err(failure(format!(
+                "存档备份总大小超过安全上限（{MAX_BACKUP_BYTES} 字节）"
+            )));
         }
         let name = entry.file_name();
         let Some(name_text) = name.to_str() else {

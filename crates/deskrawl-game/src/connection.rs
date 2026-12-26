@@ -493,7 +493,12 @@ impl GameConnection {
             Some(1) => Ok(false),
             Some(0) => {
                 writer.write_raw(address, &[1]).map_err(sanitize)?;
-                Ok(true)
+                match read_bytes(&writer, address, 1).map_err(sanitize)?.first() {
+                    Some(1) => Ok(true),
+                    other => Err(GameError::WriteTarget {
+                        reason: format!("写入待保存标志后读回不一致：{other:?}"),
+                    }),
+                }
             }
             other => Err(GameError::WriteTarget {
                 reason: format!("待保存标志的值 {other:?} 不是布尔值"),

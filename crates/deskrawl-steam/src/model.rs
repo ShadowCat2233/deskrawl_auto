@@ -140,7 +140,7 @@ fn number(value: Option<&Value>) -> Option<u64> {
 }
 
 /// `1`、`"1"`、`true` 为真。
-fn flag(value: Option<&Value>) -> bool {
+pub(crate) fn flag(value: Option<&Value>) -> bool {
     match value {
         Some(Value::Bool(b)) => *b,
         Some(other) => number(Some(other)).is_some_and(|n| n != 0),

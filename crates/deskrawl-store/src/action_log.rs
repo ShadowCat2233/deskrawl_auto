@@ -189,12 +189,15 @@ impl ActionLog {
         }
         let mut fields = record.fields;
         redact_map(&mut fields);
+        let message = truncate_chars(record.message, MAX_MESSAGE_CHARS);
+
+        let _guard = APPEND_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = LogEntry {
             ts: self.clock.now(),
             level: record.level,
             category: record.category,
             event: record.event,
-            message: truncate_chars(record.message, MAX_MESSAGE_CHARS),
+            message,
             fields,
         };
         let mut line = serde_json::to_vec(&entry).map_err(|e| StoreError::InvalidLogRecord {
@@ -203,7 +206,6 @@ impl ActionLog {
         line.push(b'\n');
 
         let path = self.file_path(entry.ts);
-        let _guard = APPEND_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         fs::create_dir_all(&self.dir).map_err(io_error(&self.dir))?;
         let mut file = OpenOptions::new()
             .append(true)

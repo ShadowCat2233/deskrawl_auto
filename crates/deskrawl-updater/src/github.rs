@@ -137,9 +137,9 @@ pub fn evaluate_release(
     let version = Version::parse(tag).map_err(|e| {
         UpdateError::InvalidRelease(format!("标签 {:?} 不是语义化版本：{e}", raw.tag_name))
     })?;
-    if !version.pre.is_empty() || version <= *current {
+    if !version.pre.is_empty() || !version.build.is_empty() || version <= *current {
         return Ok(CheckOutcome::UpToDate {
-            latest: version.pre.is_empty().then_some(version),
+            latest: (version.pre.is_empty() && version.build.is_empty()).then_some(version),
         });
     }
     let zip_name = zip_asset_name(&version);

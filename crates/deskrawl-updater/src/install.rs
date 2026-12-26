@@ -95,6 +95,12 @@ fn install_steps(
         let target = install_dir.join(name);
         let incoming = suffixed(install_dir, name, NEW_MARKER, next);
         fs::copy(&source, &incoming).map_err(|e| describe("复制", &incoming, e))?;
+        // 替换原程序前先刷盘（Windows 上 FlushFileBuffers 需要写权限句柄），避免刚重命名后断电留下零字节文件。
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&incoming)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| describe("刷盘", &incoming, e))?;
         if target.exists() {
             let backup = suffixed(install_dir, name, OLD_MARKER, current);
             match fs::remove_file(&backup) {

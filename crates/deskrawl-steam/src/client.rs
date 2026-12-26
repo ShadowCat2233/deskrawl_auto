@@ -372,15 +372,29 @@ impl SteamClient {
             )
             .await?;
         if status == StatusCode::OK {
-            // Steam 的撤单接口有时在 HTTP 200 下返回 {"success": false, ...}。
-            if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&body)
-                && root.get("success").and_then(Value::as_bool) == Some(false)
-            {
-                return Err(SteamError::Rejected {
-                    message: model::steam_message(&root),
-                });
+            // Steam 撤单成功通常返回空数组 `[]` 或 `{"success": true/1}`；
+            // 严禁把非 JSON（如错误页/HTML）或 `{"success": false/0}` 误判为成功。
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(Value::Array(items)) if items.is_empty() => return Ok(()),
+                Ok(Value::Object(root)) => {
+                    let ok = match root.get("success") {
+                        Some(v) => model::flag(Some(v)),
+                        None => true,
+                    };
+                    if !ok {
+                        return Err(SteamError::Rejected {
+                            message: model::steam_message(&root),
+                        });
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    return Err(SteamError::Parse {
+                        endpoint: "removelisting",
+                        reason: "撤单接口返回了非预期的非 JSON 响应".to_owned(),
+                    });
+                }
             }
-            return Ok(());
         }
         match serde_json::from_slice::<Value>(&body) {
             Ok(Value::Object(root)) => Err(SteamError::Rejected {

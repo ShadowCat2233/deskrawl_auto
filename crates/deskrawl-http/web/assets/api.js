@@ -105,7 +105,9 @@ function bytesToBase64(bytes) {
 }
 
 // 携带令牌拉取运行时图标并转为 data: URL（适配 img-src 'self' data: CSP）。
-// 不存在或失败时缓存 null 避免重复请求。
+// 合并并发请求；仅 404 等确定不存在的结果缓存 null，瞬时网络/会话错误不永久缓存。
+const iconPending = new Map();
+
 export async function fetchIconDataUrl(asset) {
   if (!asset) {
     return null;
@@ -113,28 +115,47 @@ export async function fetchIconDataUrl(asset) {
   if (iconCache.has(asset)) {
     return iconCache.get(asset);
   }
+  if (iconPending.has(asset)) {
+    return iconPending.get(asset);
+  }
+  const job = (async () => {
+    try {
+      const response = await request("GET", `/catalog/icon/${encodeURIComponent(asset)}`);
+      if (!response.ok) {
+        if (response.status === 404 || response.status === 400) {
+          cacheIcon(asset, null);
+        } else if (response.status === 403) {
+          for (const fn of expiredListeners) {
+            fn();
+          }
+        }
+        return null;
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const url = `data:image/png;base64,${bytesToBase64(bytes)}`;
+      cacheIcon(asset, url);
+      return url;
+    } catch {
+      return null;
+    } finally {
+      iconPending.delete(asset);
+    }
+  })();
+  iconPending.set(asset, job);
+  return job;
+}
+
+function cacheIcon(asset, value) {
   if (iconCache.size >= ICON_CACHE_LIMIT) {
     const oldest = iconCache.keys().next().value;
     iconCache.delete(oldest);
   }
-  try {
-    const response = await request("GET", `/catalog/icon/${encodeURIComponent(asset)}`);
-    if (!response.ok) {
-      iconCache.set(asset, null);
-      return null;
-    }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    const url = `data:image/png;base64,${bytesToBase64(bytes)}`;
-    iconCache.set(asset, url);
-    return url;
-  } catch (err) {
-    iconCache.set(asset, null);
-    return null;
-  }
+  iconCache.set(asset, value);
 }
 
 export function clearIconCache() {
   iconCache.clear();
+  iconPending.clear();
 }
 
 // 订阅 /api/v1/events。EventSource 不能附加令牌请求头，因此用 fetch 读取事件流；

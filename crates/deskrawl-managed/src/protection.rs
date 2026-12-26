@@ -18,6 +18,20 @@ pub fn action_requires_protection(action: BulkAction) -> bool {
     matches!(action, BulkAction::Sell | BulkAction::Salvage)
 }
 
+/// 批量操作是否会触及该格子。分解作用于所选品质的装备实例，数据不完整/实例缺失时保守视为有风险；
+/// 出售与存入按全部计（上限）。
+pub fn slot_at_risk(slot: &Slot, salvage_rarity: Option<i64>, action: BulkAction) -> bool {
+    match action {
+        BulkAction::Salvage => match (&slot.instance, salvage_rarity) {
+            (InstanceState::Present(i), Some(value)) => i64::from(i.rarity) == value,
+            (InstanceState::Missing, _) => true,
+            _ if !slot.issues.is_empty() || slot.item.is_none() => true,
+            _ => false,
+        },
+        BulkAction::Sell | BulkAction::Deposit => true,
+    }
+}
+
 /// 判断一个背包格子是否命中不可关闭的高阶物品硬保护，命中时返回简短中文原因。
 pub fn hard_protection_reason(
     slot: &Slot,
@@ -34,7 +48,10 @@ pub fn hard_protection_reason(
         return Some("装备实例缺失");
     }
     if let InstanceState::Present(inst) = &slot.instance
-        && inst.affixes.iter().any(|a| a.value.is_none())
+        && inst
+            .affixes
+            .iter()
+            .any(|a| a.value.is_none_or(|v| !v.is_finite()))
     {
         return Some("词条数值无法确认");
     }
@@ -47,26 +64,37 @@ pub fn hard_protection_reason(
         return Some("品质无法确认");
     };
 
-    let item_type_name = catalog.name_of(EnumKind::ItemType, i64::from(def.item_type));
-    let category = def
+    let Some(item_type_name) = catalog.name_of(EnumKind::ItemType, i64::from(def.item_type)) else {
+        return Some("物品类型无法确认");
+    };
+    let catalog_category = def
         .asset
         .as_deref()
-        .and_then(|a| item_catalog.and_then(|c| c.item_category(a)))
-        .or_else(|| item_type_name.map(ItemCategory::from_item_type_name))
-        .unwrap_or(ItemCategory::Other);
+        .and_then(|a| item_catalog.and_then(|c| c.item_category(a)));
+    let category =
+        catalog_category.unwrap_or_else(|| ItemCategory::from_item_type_name(item_type_name));
 
-    // 装备类：神圣品质或黑雾标记强制保护。
+    // 物品目录尚未就绪或缺少资源名时，无法细分辨认传说缰绳（属 Consumable），
+    // 保守将传说/神圣消耗品纳入硬保护，避免漏保护高阶非装备物品。
+    if catalog_category.is_none()
+        && category == ItemCategory::Consumable
+        && matches!(rarity_name, "Legendary" | "Divine")
+    {
+        return Some("物品目录未就绪（保守保护传说消耗品）");
+    }
+
+    // 装备类：神圣品质、黑雾标记或黑雾标记无法确认时强制保护。
     if matches!(
         category,
         ItemCategory::Equipment | ItemCategory::RandomEquipment
     ) || matches!(slot.instance, InstanceState::Present(_))
     {
-        if slot
-            .instance
-            .instance()
-            .is_some_and(|i| i.is_black_mist == Some(true))
-        {
-            return Some("黑雾装备");
+        if let Some(inst) = slot.instance.instance() {
+            match inst.is_black_mist {
+                Some(true) => return Some("黑雾装备"),
+                None => return Some("黑雾标记无法确认"),
+                Some(false) => {}
+            }
         }
         if rarity_name == "Divine" {
             return Some("神圣品质装备");
@@ -108,25 +136,10 @@ pub fn unprotected_hard_items(
     }
     let mut out = Vec::new();
     for slot in &inventory.slots {
-        let at_risk = match action {
-            BulkAction::Salvage => match (&slot.instance, salvage_rarity) {
-                (InstanceState::Present(i), Some(value)) => i64::from(i.rarity) == value,
-                // 数据不完整/缺失实例时无法排除被分解，保守纳入复核。
-                (InstanceState::Missing, _) => true,
-                _ if !slot.issues.is_empty() || slot.item.is_none() => true,
-                _ => false,
-            },
-            BulkAction::Sell => true,
-            BulkAction::Deposit => false,
-        };
-        if !at_risk {
+        if !slot_at_risk(slot, salvage_rarity, action) {
             continue;
         }
-        let locked = match &slot.instance {
-            InstanceState::Present(i) => i.locked,
-            _ => slot.slot_locked,
-        };
-        if locked {
+        if slot.is_locked() {
             continue;
         }
         if let Some(reason) = hard_protection_reason(slot, catalog, item_catalog) {

@@ -234,21 +234,20 @@ export function createCharacter(ctx, root) {
       return;
     }
     const rules = store.rules?.document?.rules ?? [];
-    const revision = store.rules?.revision ?? "";
+    const sharedSelect = ruleSelect();
     const rows = candidates.slice(0, MAX_CANDIDATES).map((cand) => {
-      const itemSelect = ruleSelect();
       const comparisons = (cand.comparisons ?? []).map((cmp) => {
         const slotLabel = equipSlotText(cmp.slot);
-        const copyButton = itemSelect
+        const copyButton = sharedSelect
           ? button(
               `复制规则到${slotLabel}`,
               (e) =>
                 ctx.run(e.currentTarget, async () => {
                   try {
                     const result = await api.post("/rules/copy", {
-                      rule_id: itemSelect.value,
+                      rule_id: sharedSelect.value,
                       equip_slot: slotTypeName(cmp.slot),
-                      expected_revision: revision,
+                      expected_revision: store.rules?.revision ?? "",
                     });
                     toast(`已复制为规则“${result.rule?.name ?? ""}”（${slotLabel}）。`, "ok");
                     await ctx.loadRules();
@@ -286,7 +285,9 @@ export function createCharacter(ctx, root) {
         "section",
         { class: "card" },
         header,
-        rules.length ? null : el("p", { class: "muted small", text: "还没有规则可复制；先在“规则”页新建一条规则。" }),
+        sharedSelect
+          ? el("div", { class: "toolbar" }, el("label", { class: "form-row" }, el("span", { text: "复制来源规则" }), sharedSelect))
+          : el("p", { class: "muted small", text: "还没有规则可复制；先在“规则”页新建一条规则。" }),
         el("ul", { class: "candidate-list" }, ...rows),
         candidates.length > MAX_CANDIDATES ? el("p", { class: "muted small", text: `只列出前 ${MAX_CANDIDATES} 件。` }) : null,
       ),

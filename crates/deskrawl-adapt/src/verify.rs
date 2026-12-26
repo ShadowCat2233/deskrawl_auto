@@ -416,6 +416,9 @@ pub fn check_tool_version(manifest: &Manifest, version: Version) -> Result<(), A
 pub fn check_game_files(game: &GameFingerprint, game_dir: &Path) -> Result<(), AdaptError> {
     let reject = |reason: String| AdaptError::rejected(Step::GameFiles, reason);
     for (name, expected) in &game.files {
+        if !crate::manifest::GAME_FILE_KEYS.contains(&name.as_str()) {
+            return Err(reject(format!("不允许的游戏文件键：{name}")));
+        }
         let path = game_dir.join(name.replace('/', "\\"));
         let actual = deskrawl_game::sha256_file(&path)
             .map_err(|e| reject(format!("无法计算 {name} 的 SHA-256：{e}")))?;

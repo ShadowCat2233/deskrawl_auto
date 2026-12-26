@@ -191,6 +191,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     };
     let restart = app.restart_requested();
     drop(app);
+    drop(_listener);
     drop(lock);
     served?;
     if restart {

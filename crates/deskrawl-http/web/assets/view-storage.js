@@ -412,30 +412,34 @@ export function createStorage(ctx, root) {
       type: "button",
       class: "btn btn-primary",
       text: "确认并执行搬运",
-      disabled: stale || busy,
+      disabled: stale || busy || summary.steps === 0,
       on: {
         click: async (event) => {
+          if (busy || stale || summary.steps === 0 || !previewData) return;
+          const node = event.currentTarget;
+          const payload = {
+            direction: previewData.direction,
+            indices: [...selected],
+            include_locked: includeLocked,
+            confirm: true,
+            plan_hash: previewData.plan_hash,
+          };
           const ok = await confirmDialog({
             title: "确认执行仓库搬运",
             body: [
-              transferDirectionText(previewData.direction),
+              transferDirectionText(payload.direction),
               `将按计划执行 ${summary.steps} 个步骤、共 ${summary.movedCount} 件物品。`,
               summary.leftoverCount > 0 ? `注意：目标页已满，预计有 ${summary.leftoverCount} 件物品留在源格。` : "",
               "执行前会完整备份存档目录；每一步执行后都会读回核对，不一致立即停止。",
             ].filter(Boolean),
             confirmText: "备份并执行",
           });
-          if (!ok) return;
-          await ctx.run(event.currentTarget, async () => {
+          if (!ok || busy) return;
+          await ctx.run(node, async () => {
             busy = true;
+            if (node) node.disabled = true;
             try {
-              const receipt = await api.post("/storage/transfer/execute", {
-                direction: previewData.direction,
-                indices: [...selected],
-                include_locked: includeLocked,
-                confirm: true,
-                plan_hash: previewData.plan_hash,
-              });
+              const receipt = await api.post("/storage/transfer/execute", payload);
               lastReceipt = receipt;
               toast(`搬运结果：${receiptTitle(receipt)}`, receipt.outcome === "ok" ? "ok" : "info");
               resetPreview();
@@ -445,6 +449,7 @@ export function createStorage(ctx, root) {
               ctx.reportError(err);
             } finally {
               busy = false;
+              if (node && node.isConnected) node.disabled = false;
             }
           });
         },

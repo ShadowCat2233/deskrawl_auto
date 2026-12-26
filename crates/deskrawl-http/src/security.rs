@@ -97,12 +97,7 @@ pub(crate) fn check_headers(expect: &Expectations, parts: &Parts) -> Result<(), 
     if !is_safe_method(&parts.method) {
         let origin_ok = match single_header(&parts.headers, header::ORIGIN) {
             Single::Missing => true,
-            Single::One(value) => {
-                let value = value.as_bytes();
-                value == expect.origin_with_port.as_bytes()
-                    || value == b"http://127.0.0.1"
-                    || value == b"null"
-            }
+            Single::One(value) => value.as_bytes() == expect.origin_with_port.as_bytes(),
             Single::Many => false,
         };
         if !origin_ok {
@@ -141,25 +136,31 @@ fn declared_length_exceeds_limit(headers: &HeaderMap) -> bool {
     })
 }
 
-/// 读取请求体并按实际字节数执行 1 MiB 上限（不信任 `Content-Length`）。
+/// 读取请求体并按实际字节数执行 1 MiB 上限与 15 秒读超时（不信任 `Content-Length`）。
 pub(crate) async fn read_body(mut body: Body) -> Result<Bytes, ApiError> {
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        match body.frame().await {
-            None => return Ok(Bytes::from(buf)),
-            Some(Err(_)) => return Err(ApiError::InvalidRequest),
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    if buf.len() + data.len() > MAX_BODY_BYTES {
-                        let seen = buf.len() + data.len();
-                        drain(body, seen).await;
-                        return Err(ApiError::PayloadTooLarge);
+    const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    let read_all = async {
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match body.frame().await {
+                None => return Ok(Bytes::from(buf)),
+                Some(Err(_)) => return Err(ApiError::InvalidRequest),
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if buf.len() + data.len() > MAX_BODY_BYTES {
+                            let seen = buf.len() + data.len();
+                            drain(body, seen).await;
+                            return Err(ApiError::PayloadTooLarge);
+                        }
+                        buf.extend_from_slice(&data);
                     }
-                    buf.extend_from_slice(&data);
                 }
             }
         }
-    }
+    };
+    tokio::time::timeout(BODY_READ_TIMEOUT, read_all)
+        .await
+        .unwrap_or(Err(ApiError::InvalidRequest))
 }
 
 async fn drain(mut body: Body, mut seen: usize) {
@@ -256,13 +257,26 @@ mod tests {
             ],
         );
         assert_eq!(check_headers(&e, &post), Err(ApiError::ForbiddenOrigin));
-        for origin in ["http://127.0.0.1:4321", "http://127.0.0.1", "null"] {
+        let ok_post = parts(
+            Method::POST,
+            "/",
+            &[
+                ("host", "127.0.0.1:4321"),
+                ("origin", "http://127.0.0.1:4321"),
+            ],
+        );
+        assert_eq!(check_headers(&e, &ok_post), Ok(()));
+        for origin in ["http://127.0.0.1", "null"] {
             let p = parts(
                 Method::POST,
                 "/",
                 &[("host", "127.0.0.1:4321"), ("origin", origin)],
             );
-            assert_eq!(check_headers(&e, &p), Ok(()), "{origin}");
+            assert_eq!(
+                check_headers(&e, &p),
+                Err(ApiError::ForbiddenOrigin),
+                "{origin}"
+            );
         }
     }
 

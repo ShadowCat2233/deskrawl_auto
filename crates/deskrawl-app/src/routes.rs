@@ -1,7 +1,8 @@
 //! `docs/app-spec.md` 第 3.2 节的接口。由 `deskrawl-http` 挂到 `/api/v1/` 下，
 //! 安全检查、请求体规范化（POST 请求体总是 JSON 对象）与通用响应头由其统一处理。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -14,7 +15,7 @@ use deskrawl_core::transfer::SlotCategory;
 use deskrawl_http::json_value_response;
 use deskrawl_managed::{BulkAction, BulkMode, Command};
 use serde_json::{Map, Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::HOTKEY_CAPTURE_TIMEOUT;
 use crate::app::{
@@ -24,7 +25,7 @@ use crate::app::{
 };
 use crate::error::AppError;
 use crate::hotkey::HotkeyCapture;
-use crate::query::parse_log_query;
+use crate::query::{decode_component, parse_log_query};
 use crate::rules_ops::{self, ImportMode};
 use crate::settings::{MonitorSettings, Settings, check_interval};
 use crate::sse::{self, SseBody};
@@ -33,6 +34,13 @@ type AppState = State<Arc<App>>;
 type ApiResult = Result<Response, AppError>;
 
 const SSE_BUFFER: usize = 16;
+const MAX_SSE_CONNECTIONS: usize = 32;
+const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn sse_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)))
+}
 
 /// 构造全部接口的路由（路径相对 `/api/v1`）。
 pub fn router(app: Arc<App>) -> Router {
@@ -191,13 +199,38 @@ async fn state(State(app): AppState) -> ApiResult {
     ok(&app.state_json())
 }
 
+async fn send_sse_frame(
+    sender: &mpsc::Sender<Bytes>,
+    shutdown: &deskrawl_http::ShutdownHandle,
+    frame: Bytes,
+) -> bool {
+    tokio::select! {
+        () = shutdown.triggered() => false,
+        res = tokio::time::timeout(SSE_SEND_TIMEOUT, sender.send(frame)) => {
+            matches!(res, Ok(Ok(())))
+        }
+    }
+}
+
 async fn events(State(app): AppState) -> Response {
+    let Ok(permit) = Arc::clone(sse_semaphore()).try_acquire_owned() else {
+        return json_value_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "error": {
+                    "code": "too_many_connections",
+                    "message": "事件流连接数已达上限，请稍后再试",
+                }
+            }),
+        );
+    };
     let mut receiver = app.subscribe();
     let (sender, body) = mpsc::channel(SSE_BUFFER);
     let initial = sse::frame("state", &app.state_json().to_string());
     let shutdown = app.shutdown_handle();
     tokio::spawn(async move {
-        if sender.send(initial).await.is_err() {
+        let _permit = permit;
+        if !send_sse_frame(&sender, &shutdown, initial).await {
             return;
         }
         let start = tokio::time::Instant::now() + sse::HEARTBEAT;
@@ -215,7 +248,7 @@ async fn events(State(app): AppState) -> Response {
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
             };
-            if sender.send(frame).await.is_err() {
+            if !send_sse_frame(&sender, &shutdown, frame).await {
                 break;
             }
         }
@@ -253,7 +286,11 @@ async fn game_launch(State(app): AppState, body: Bytes) -> ApiResult {
     if !boolean(&map, "confirm")? {
         return Err(AppError::InvalidRequest("必须传 confirm: true".to_owned()));
     }
-    ok(&app.launch_game()?)
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.launch_game())
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
 }
 
 async fn game_close(State(app): AppState, body: Bytes) -> ApiResult {
@@ -261,7 +298,11 @@ async fn game_close(State(app): AppState, body: Bytes) -> ApiResult {
     if !boolean(&map, "confirm")? {
         return Err(AppError::InvalidRequest("必须传 confirm: true".to_owned()));
     }
-    ok(&app.close_game()?)
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.close_game())
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
 }
 
 async fn game_snapshot(State(app): AppState) -> ApiResult {
@@ -720,14 +761,18 @@ async fn receipts(State(app): AppState, uri: Uri) -> ApiResult {
         .split('&')
         .filter(|p| !p.is_empty())
     {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match key {
-            "limit" => {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_component(raw_key)?;
+        let value = decode_component(raw_value)?;
+        match key.as_str() {
+            "limit" if !value.is_empty() => {
                 limit = value.parse().map_err(|_| {
                     AppError::InvalidRequest(format!("limit 应为正整数，实际为 {value}"))
                 })?;
             }
-            "before" => before = Some(value.to_owned()),
+            "limit" => {}
+            "before" if !value.is_empty() => before = Some(value),
+            "before" => {}
             other => {
                 return Err(AppError::InvalidRequest(format!("未知参数 {other}")));
             }
@@ -887,11 +932,16 @@ async fn storage_receipts(State(app): AppState, uri: Uri) -> ApiResult {
         .split('&')
         .filter(|p| !p.is_empty())
     {
-        let (key, value) = pair
+        let (raw_key, raw_value) = pair
             .split_once('=')
             .ok_or_else(|| AppError::InvalidRequest("查询参数应为 key=value".to_owned()))?;
+        let key = decode_component(raw_key)?;
+        let value = decode_component(raw_value)?;
         if key != "limit" {
             return Err(AppError::InvalidRequest(format!("未知参数 {key}")));
+        }
+        if value.is_empty() {
+            continue;
         }
         limit = value
             .parse::<usize>()
@@ -947,9 +997,10 @@ async fn storage_transfer_execute(State(app): AppState, body: Bytes) -> ApiResul
         .await?)
 }
 
-/// `POST /api/v1/storage/move`：单步搬运（宿主接入 `MoveSlot`，M11b-3 第一步）。
+/// `POST /api/v1/storage/move`：单步搬运（宿主接入 `MoveSlot`，强制要求确认、备份存档并写回执）。
 async fn storage_move(State(app): AppState, body: Bytes) -> ApiResult {
     let map = object(&body)?;
+    require_confirm(&map, "单步搬运")?;
     let direction = parse_direction(string(&map, "direction")?).ok_or_else(|| {
         AppError::InvalidRequest(
             "direction 应为 inventory-to-storage、storage-to-inventory 或 storage-to-storage"
@@ -1007,15 +1058,18 @@ fn flag_query(uri: &Uri, name: &str) -> Result<bool, AppError> {
         .split('&')
         .filter(|p| !p.is_empty())
     {
-        match pair.split_once('=').unwrap_or((pair, "")) {
-            (key, "1") if key == name => value = true,
-            (key, "0") if key == name => value = false,
-            (key, other) if key == name => {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_component(raw_key)?;
+        let val = decode_component(raw_value)?;
+        match (key.as_str(), val.as_str()) {
+            (k, "1") if k == name => value = true,
+            (k, "0") if k == name => value = false,
+            (k, other) if k == name => {
                 return Err(AppError::InvalidRequest(format!(
                     "{name} 应为 0 或 1，实际为 {other}"
                 )));
             }
-            (key, _) => return Err(AppError::InvalidRequest(format!("未知参数 {key}"))),
+            (k, _) => return Err(AppError::InvalidRequest(format!("未知参数 {k}"))),
         }
     }
     Ok(value)
@@ -1129,18 +1183,12 @@ async fn auction_start(State(app): AppState, body: Bytes) -> ApiResult {
     let expected_total = required(&map, "expected_total")?
         .as_u64()
         .ok_or_else(|| AppError::InvalidRequest("expected_total 应为非负整数".to_owned()))?;
-    let expected_currency = match map.get("expected_currency") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| {
-                    AppError::InvalidRequest("expected_currency 应为非负整数".to_owned())
-                })?,
-        ),
-    };
+    let expected_currency = required(&map, "expected_currency")?
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| AppError::InvalidRequest("expected_currency 应为非负整数".to_owned()))?;
     write_accepted(
-        &app.start_auction_checked(&items, expected_total, expected_currency)
+        &app.start_auction_checked(&items, expected_total, Some(expected_currency))
             .await?,
     )
 }

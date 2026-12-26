@@ -147,7 +147,12 @@ export function createSteam(ctx, root) {
         danger: true,
       });
       if (!ok) return;
-      await api.post("/auction/start", { ...body, confirm: true, expected_total: preview.total_seller });
+      await api.post("/auction/start", {
+        ...body,
+        confirm: true,
+        expected_total: preview.total_seller,
+        expected_currency: preview.currency,
+      });
       selected.clear();
       toast("已开始上架，结果见回执页。", "ok");
       renderInventory();
@@ -295,7 +300,60 @@ export function createSteam(ctx, root) {
       return;
     }
     const focus = store.steamFocus ?? null;
-    const items = filterItems(inventory.items, { query, focus, marketableOnly });
+    const listHost = el("div");
+    const renderList = () => {
+      const items = filterItems(inventory.items, { query, focus, marketableOnly });
+      const list = el("ul", { class: "steam-items" });
+      for (const item of items) {
+        const isSelected = selected.has(item.assetid);
+        const quote = item.market_hash_name ? quotes.get(item.market_hash_name) : null;
+        const check = el("input", {
+          type: "checkbox",
+          checked: isSelected,
+          disabled: !item.marketable,
+          attrs: { "aria-label": `选择 ${itemLabel(item)}` },
+          on: {
+            change: (e) => {
+              if (e.target.checked) selected.set(item.assetid, "");
+              else selected.delete(item.assetid);
+              renderInventory();
+            },
+          },
+        });
+        const price = isSelected
+          ? el("input", {
+              type: "text",
+              inputMode: "decimal",
+              class: "price-input",
+              value: selected.get(item.assetid),
+              placeholder: "买家价",
+              attrs: { "aria-label": `${itemLabel(item)} 的买家价` },
+              on: { input: (e) => selected.set(item.assetid, e.target.value) },
+            })
+          : null;
+        const undercut = isSelected ? undercutText(quote) : null;
+        const fill = undercut
+          ? button(
+              "最低价减 1",
+              () => {
+                selected.set(item.assetid, undercut);
+                renderInventory();
+              },
+              { kind: "ghost", title: `填入 ${undercut}` },
+            )
+          : null;
+        list.append(
+          el(
+            "li",
+            { data: { selected: isSelected ? "true" : null } },
+            el("label", { class: "steam-item" }, check, el("span", { text: itemLabel(item) })),
+            el("span", { class: "muted small", text: item.marketable ? (quote ? quoteText(quote) : "") : "不可在市场出售" }),
+            el("span", { class: "steam-price" }, price, fill),
+          ),
+        );
+      }
+      replace(listHost, items.length ? list : el("p", { class: "muted", text: "没有符合条件的物品。" }));
+    };
     const search = el("input", {
       type: "search",
       value: query,
@@ -303,10 +361,7 @@ export function createSteam(ctx, root) {
       on: {
         input: (e) => {
           query = e.target.value;
-          renderInventory();
-          const again = inventoryCard.querySelector("input[type=search]");
-          again?.focus();
-          again?.setSelectionRange(query.length, query.length);
+          renderList();
         },
       },
     });
@@ -316,59 +371,11 @@ export function createSteam(ctx, root) {
       on: {
         change: (e) => {
           marketableOnly = e.target.checked;
-          renderInventory();
+          renderList();
         },
       },
     });
-    const list = el("ul", { class: "steam-items" });
-    for (const item of items) {
-      const isSelected = selected.has(item.assetid);
-      const quote = item.market_hash_name ? quotes.get(item.market_hash_name) : null;
-      const check = el("input", {
-        type: "checkbox",
-        checked: isSelected,
-        disabled: !item.marketable,
-        attrs: { "aria-label": `选择 ${itemLabel(item)}` },
-        on: {
-          change: (e) => {
-            if (e.target.checked) selected.set(item.assetid, "");
-            else selected.delete(item.assetid);
-            renderInventory();
-          },
-        },
-      });
-      const price = isSelected
-        ? el("input", {
-            type: "text",
-            inputMode: "decimal",
-            class: "price-input",
-            value: selected.get(item.assetid),
-            placeholder: "买家价",
-            attrs: { "aria-label": `${itemLabel(item)} 的买家价` },
-            on: { input: (e) => selected.set(item.assetid, e.target.value) },
-          })
-        : null;
-      const undercut = isSelected ? undercutText(quote) : null;
-      const fill = undercut
-        ? button(
-            "最低价减 1",
-            () => {
-              selected.set(item.assetid, undercut);
-              renderInventory();
-            },
-            { kind: "ghost", title: `填入 ${undercut}` },
-          )
-        : null;
-      list.append(
-        el(
-          "li",
-          { data: { selected: isSelected ? "true" : null } },
-          el("label", { class: "steam-item" }, check, el("span", { text: itemLabel(item) })),
-          el("span", { class: "muted small", text: item.marketable ? (quote ? quoteText(quote) : "") : "不可在市场出售" }),
-          el("span", { class: "steam-price" }, price, fill),
-        ),
-      );
-    }
+    renderList();
     replace(
       inventoryCard,
       ...header,
@@ -390,7 +397,7 @@ export function createSteam(ctx, root) {
           )
         : null,
       el("div", { class: "toolbar" }, search, el("label", { class: "check" }, onlyMarketable, el("span", { text: "只看可出售" }))),
-      items.length ? list : el("p", { class: "muted", text: "没有符合条件的物品。" }),
+      listHost,
       el(
         "div",
         { class: "button-row" },

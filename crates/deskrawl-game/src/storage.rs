@@ -568,13 +568,46 @@ fn read_slots(
     let class_addr = runtime.class(mem, rt)?;
     let class = read_class(mem, rt.offsets(), class_addr)?;
     check_fields(WHAT, &class, &[&meta.selected, &meta.slots])?;
-    let selected = read_u32(mem, object + meta.selected.offset)?;
-    let array = read_u64(mem, object + meta.slots.offset)?;
+    let selected = read_u32(
+        mem,
+        object
+            .checked_add(meta.selected.offset)
+            .ok_or_else(|| invalid("已选页字段地址溢出"))?,
+    )?;
+    let array = read_u64(
+        mem,
+        object
+            .checked_add(meta.slots.offset)
+            .ok_or_else(|| invalid("格位数组字段地址溢出"))?,
+    )?;
     if array == 0 {
         return Err(invalid("格位数组为空"));
     }
     let offsets = rt.offsets();
-    let length = read_u64(mem, array + offsets.array_length)?;
+    let expected_slot_class = rt.class_of(crate::identify::LogicalKey::Slot);
+    if let Some(expected_slot) = expected_slot_class {
+        let array_class = read_u64(
+            mem,
+            array
+                .checked_add(offsets.object_class)
+                .ok_or_else(|| invalid("格位数组类地址溢出"))?,
+        )?;
+        let elem_class = read_u64(
+            mem,
+            array_class
+                .checked_add(offsets.class_element_class)
+                .ok_or_else(|| invalid("格位数组元素类地址溢出"))?,
+        )?;
+        if elem_class != expected_slot {
+            return Err(invalid("格位数组元素类与 Slot 不匹配"));
+        }
+    }
+    let length = read_u64(
+        mem,
+        array
+            .checked_add(offsets.array_length)
+            .ok_or_else(|| invalid("格位数组长度地址溢出"))?,
+    )?;
     if length == 0 || length > MAX_SLOTS {
         return Err(invalid("格位数组长度不合理"));
     }
@@ -584,13 +617,29 @@ fn read_slots(
             "格位总数 {capacity} 不是 {PAGE_SIZE} 的整数倍或超过 {MAX_PAGES} 页"
         )));
     }
-    let pointers = read_bytes(mem, array + offsets.array_data, length * 8)?;
+    let pointers_addr = array
+        .checked_add(offsets.array_data)
+        .ok_or_else(|| invalid("格位数组数据地址溢出"))?;
+    let pointers_len = length
+        .checked_mul(8)
+        .ok_or_else(|| invalid("格位数组字节数溢出"))?;
+    let pointers = read_bytes(mem, pointers_addr, pointers_len)?;
     let plan = &rt.plan().slot;
     let mut used = vec![0u32; (capacity / PAGE_SIZE) as usize];
     for (index, chunk) in pointers.as_chunks::<8>().0.iter().enumerate() {
         let slot = u64::from_le_bytes(*chunk);
         if slot == 0 {
             continue;
+        }
+        if let Some(expected_slot) = expected_slot_class {
+            let slot_class = read_u64(
+                mem,
+                slot.checked_add(offsets.object_class)
+                    .ok_or_else(|| invalid("格子对象类地址溢出"))?,
+            )?;
+            if slot_class != expected_slot {
+                return Err(invalid(format!("第 {index} 个格子对象类与 Slot 不匹配")));
+            }
         }
         let bytes = read_bytes(mem, slot, plan.size)?;
         let item_at =

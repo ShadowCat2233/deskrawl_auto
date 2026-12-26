@@ -417,10 +417,24 @@ impl App {
                     steam.wallet_checked_at = Some(now());
                 }
                 Err(error) => {
-                    let mut steam = self.steam();
-                    steam.wallet = None;
-                    steam.wallet_error = Some(error.to_string());
-                    steam.wallet_checked_at = Some(now());
+                    let invalid = matches!(error, SteamError::SessionInvalid);
+                    {
+                        let mut steam = self.steam();
+                        steam.wallet = None;
+                        steam.wallet_error = Some(error.to_string());
+                        steam.wallet_checked_at = Some(now());
+                        if invalid {
+                            steam.valid = Some(false);
+                        }
+                    }
+                    if invalid {
+                        self.log(
+                            "steam",
+                            "session_invalid",
+                            "核验钱包时发现 Steam 会话已失效，请重新登录".to_owned(),
+                            json!({}),
+                        );
+                    }
                 }
             }
         } else {
@@ -517,20 +531,27 @@ impl App {
         Ok(true)
     }
 
-    /// 登录窗口已关闭（登录完成或用户关闭）。
-    pub fn steam_login_closed(&self) {
+    /// 登录窗口已关闭（登录完成或用户关闭）。清理 WebView2 目录在后台线程异步重试，不阻塞 UI 线程。
+    pub fn steam_login_closed(self: &Arc<Self>) {
         let retry_clear = {
             let mut steam = self.steam();
             steam.login_open = false;
             std::mem::take(&mut steam.pending_webview_clear)
         };
-        if retry_clear && let Err(error) = self.clear_webview_with_retry() {
-            self.log(
-                "steam",
-                "webview_clear_failed",
-                format!("无法删除 Steam 登录窗口的数据目录：{error}"),
-                json!({}),
-            );
+        if retry_clear {
+            let app = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name("steam-webview-clear".to_owned())
+                .spawn(move || {
+                    if let Err(error) = app.clear_webview_with_retry() {
+                        app.log(
+                            "steam",
+                            "webview_clear_failed",
+                            format!("无法删除 Steam 登录窗口的数据目录：{error}"),
+                            json!({}),
+                        );
+                    }
+                });
         }
         self.publish_steam();
     }
@@ -751,7 +772,13 @@ impl App {
                     .join("、")
             )));
         }
-        let currency = self.inner().settings.market.currency;
+        // 优先使用已核验的真实钱包币种查询行情，避免与出售预览币种不一致导致低价提醒失效。
+        let currency = self
+            .steam()
+            .wallet
+            .as_ref()
+            .map(|w| w.currency)
+            .unwrap_or_else(|| self.inner().settings.market.currency);
         let mut results = Vec::new();
         // 遇到限速、离线或重定向后不再发请求，其余名称标记同一原因。
         let mut stop: Option<String> = None;
@@ -1046,8 +1073,12 @@ impl App {
             currency: Some(plan.currency),
         };
         let receipt = SteamReceipt::new(receipt_id.clone(), "sell", account, actions);
-        self.store.write_receipt(&receipt_id, &receipt.to_value())?;
+        // 先占操作槽再写回执，避免并发冲突在磁盘遗留孤儿 running 回执。
         let op = self.begin_with_receipt("steam_sell", &receipt_id)?;
+        if let Err(err) = self.store.write_receipt(&receipt_id, &receipt.to_value()) {
+            self.finish(&op.id, Err(format!("无法写入出售回执：{err}")));
+            return Err(AppError::from_store(err));
+        }
         let app = Arc::clone(self);
         let id = op.id.clone();
         tokio::spawn(async move {
@@ -1169,9 +1200,10 @@ impl App {
             .listings(&session)
             .await
             .map_err(|e| self.steam_failure(e))?;
+        // 严格只保留 app_id 明确等于本游戏的挂单，缺失 app_id 时绝不放行。
         let listings: Vec<Listing> = listings
             .into_iter()
-            .filter(|l| l.app_id.is_none_or(|id| id == app_id))
+            .filter(|l| l.app_id == Some(app_id))
             .collect();
         let fetched_at = now();
         let value = json!({ "app_id": app_id, "fetched_at": fetched_at, "listings": listings });
@@ -1230,8 +1262,11 @@ impl App {
             currency: None,
         };
         let receipt = SteamReceipt::new(receipt_id.clone(), "cancel_listing", account, actions);
-        self.store.write_receipt(&receipt_id, &receipt.to_value())?;
         let op = self.begin_with_receipt("steam_cancel", &receipt_id)?;
+        if let Err(err) = self.store.write_receipt(&receipt_id, &receipt.to_value()) {
+            self.finish(&op.id, Err(format!("无法写入撤单回执：{err}")));
+            return Err(AppError::from_store(err));
+        }
         let app = Arc::clone(self);
         let id = op.id.clone();
         tokio::spawn(async move {

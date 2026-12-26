@@ -135,34 +135,30 @@ impl App {
         self.publish_update();
     }
 
-    /// 检查前的条件：未在检查或安装、未离线、已设置仓库。
-    fn update_preconditions(&self) -> Result<String, AppError> {
-        let (repository, busy) = {
-            let inner = self.inner();
-            (
-                inner.settings.update.repository.clone(),
-                inner.update.busy(),
-            )
-        };
+    /// 在同一把锁内校验并切换到 `Checking` 状态，防止手动与自动检查并发竞态。
+    fn begin_update_check(&self) -> Result<String, AppError> {
         if self.offline() {
             return Err(offline_error());
         }
-        if repository.is_empty() {
-            return Err(unconfigured_error());
-        }
-        if busy {
-            return Err(AppError::Busy);
-        }
+        let repository = {
+            let mut inner = self.inner();
+            if inner.settings.update.repository.is_empty() {
+                return Err(unconfigured_error());
+            }
+            if inner.update.busy() {
+                return Err(AppError::Busy);
+            }
+            inner.update.status = UpdateStatus::Checking;
+            inner.update.message = None;
+            inner.settings.update.repository.clone()
+        };
+        self.publish_update();
         Ok(repository)
     }
 
-    /// 开始一次更新检查（`POST /api/v1/update/check`）。
+    /// 开始一次更新检查（`POST /api/v1/update/check`）。在同一锁内校验并切换状态，防止并发竞态。
     pub fn start_update_check(self: &Arc<Self>) -> Result<Value, AppError> {
-        let repository = self.update_preconditions()?;
-        self.set_update(|update| {
-            update.status = UpdateStatus::Checking;
-            update.message = None;
-        });
+        let repository = self.begin_update_check()?;
         let app = Arc::clone(self);
         tokio::spawn(async move { app.run_update_check(&repository).await });
         Ok(self.update_json())
@@ -218,6 +214,20 @@ impl App {
         if self.offline() {
             return Err(offline_error());
         }
+        if super::lock(&self.managed)
+            .machine()
+            .state
+            .status
+            .is_active()
+        {
+            return Err(AppError::Busy);
+        }
+        let install_dir = self
+            .executable
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .ok_or_else(|| AppError::Internal("无法确定当前可执行文件所在目录".to_owned()))?;
         let candidate = {
             let inner = self.inner();
             if inner.update.busy() {
@@ -230,17 +240,18 @@ impl App {
                 "请先检查更新；只有发现可安装的新版本后才能安装".to_owned(),
             ));
         };
-        let install_dir = self
-            .executable
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .ok_or_else(|| AppError::Internal("无法确定当前可执行文件所在目录".to_owned()))?;
         let op = self.begin("update_install")?;
-        self.set_update(|update| {
-            update.status = UpdateStatus::Downloading;
-            update.message = Some(format!("正在下载并校验 {}", candidate.version));
-        });
+        {
+            let mut inner = self.inner();
+            if inner.update.busy() {
+                drop(inner);
+                self.finish(&op.id, Err("更新任务冲突".to_owned()));
+                return Err(AppError::Busy);
+            }
+            inner.update.status = UpdateStatus::Downloading;
+            inner.update.message = Some(format!("正在下载并校验 {}", candidate.version));
+        }
+        self.publish_update();
         let app = Arc::clone(self);
         let id = op.id.clone();
         tokio::spawn(async move {
@@ -346,11 +357,7 @@ impl App {
                 if !enabled {
                     continue;
                 }
-                if let Ok(repository) = app.update_preconditions() {
-                    app.set_update(|update| {
-                        update.status = UpdateStatus::Checking;
-                        update.message = None;
-                    });
+                if let Ok(repository) = app.begin_update_check() {
                     app.run_update_check(&repository).await;
                 }
             }

@@ -199,7 +199,9 @@ async fn handle(shared: &Shared, request: Request) -> Response {
         Err(err) => return err.into_response(),
     };
     let path = parts.uri.path();
-    if parts.method == Method::POST && path.starts_with(API_PREFIX) {
+    if matches!(parts.method, Method::POST | Method::PUT | Method::PATCH)
+        && path.starts_with(API_PREFIX)
+    {
         body = match security::normalize_api_post_body(body) {
             Ok(body) => body,
             Err(err) => return err.into_response(),

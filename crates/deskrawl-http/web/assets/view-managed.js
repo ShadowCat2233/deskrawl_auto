@@ -391,7 +391,9 @@ export function createManaged(ctx, root) {
       return;
     }
     renderStatus();
-    renderSettings();
+    if (!settingsCard.contains(document.activeElement)) {
+      renderSettings();
+    }
     renderPreview();
     renderRounds();
   }

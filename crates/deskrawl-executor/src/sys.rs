@@ -3,10 +3,13 @@
 //! - `DllMain` 只对 `DLL_PROCESS_ATTACH` 调用 `DisableThreadLibraryCalls`；
 //! - 导出 `deskrawl_executor_hook_proc`（`WH_GETMESSAGE` 的 `GetMsgProc`）与 `deskrawl_executor_version`；
 //! - 共享内存只读写映射宿主创建的 `Local\deskrawl_auto.executor.<宿主进程编号>`；
-//! - IL2CPP 只经 `GameAssembly.dll` 的公开导出访问，不解引用任何托管对象的字段。
+//! - IL2CPP 只经 `GameAssembly.dll` 的公开导出与字段句柄访问；数组元素仅在核对数组头与元素步长后读取。
 //!
 //! 不创建线程，不写游戏内存，不修改游戏文件、注册表或 PlayerPrefs。
 #![allow(unsafe_code)]
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+compile_error!("deskrawl-executor 仅支持 Windows x86_64");
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::iter;
@@ -18,10 +21,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, Once, OnceLock, TryLockError};
 use std::time::{Instant, UNIX_EPOCH};
 
-use deskrawl_exec_proto::layout::OFF_STATE;
+use deskrawl_exec_proto::layout::{OFF_HOST_PID, OFF_STATE};
 use deskrawl_exec_proto::{SHM_SIZE, ShmBuf, State};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, STILL_ACTIVE,
+    WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
@@ -35,7 +39,8 @@ use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEI
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
@@ -72,13 +77,15 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_
         unsafe { DisableThreadLibraryCalls(module as HMODULE) };
     } else if reason == DLL_PROCESS_DETACH && reserved.is_null() {
         // 仅在动态卸载（reserved 为空）时尝试释放共享内存视图与句柄；使用 try_lock 避免在
-        // 加载器锁下阻塞，进程退出（reserved 非空）时由操作系统回收。
-        let dropped = match SESSION.try_lock() {
-            Ok(mut guard) => guard.take(),
-            Err(TryLockError::Poisoned(p)) => p.into_inner().take(),
-            Err(TryLockError::WouldBlock) => None,
-        };
-        drop(dropped);
+        // 加载器锁下阻塞，并捕获任何 panic 防止跨越 FFI 边界。
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let dropped = match SESSION.try_lock() {
+                Ok(mut guard) => guard.take(),
+                Err(TryLockError::Poisoned(p)) => p.into_inner().take(),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            drop(dropped);
+        }));
     }
     1
 }
@@ -130,12 +137,12 @@ fn on_message(lparam: LPARAM) {
     if msg.message != id {
         return;
     }
-    // 嵌套进入时原样放行：外层处理结束前不碰共享内存与运行时。
+    // 改成 WM_NULL，游戏的窗口过程只会看到一条空消息（即使重入也先吞掉注册消息）。
+    msg.message = WM_NULL;
+    // 嵌套进入时不再处理：外层处理结束前不碰共享内存与运行时。
     let Some(_token) = REENTRY.try_enter() else {
         return;
     };
-    // 改成 WM_NULL，游戏的窗口过程只会看到一条空消息。
-    msg.message = WM_NULL;
     let Ok(host_pid) = u32::try_from(msg.lParam) else {
         return;
     };
@@ -147,6 +154,20 @@ fn on_message(lparam: LPARAM) {
     process(host_pid);
 }
 
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: 只申请 PROCESS_QUERY_LIMITED_INFORMATION 查询进程退出码，不修改目标进程。
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code = 0u32;
+    // SAFETY: handle 有效且在本函数内关闭，code 指向局部变量。
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    // SAFETY: handle 由上方 OpenProcess 返回，只关闭一次。
+    unsafe { CloseHandle(handle) };
+    ok != 0 && code == STILL_ACTIVE as u32
+}
+
 fn process(host_pid: u32) {
     let mut guard = match SESSION.try_lock() {
         Ok(g) => g,
@@ -154,9 +175,16 @@ fn process(host_pid: u32) {
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
         Err(TryLockError::WouldBlock) => return,
     };
-    if guard.as_ref().map(|s| s.host_pid) != Some(host_pid) {
-        // 宿主进程编号变化：释放旧映射与缓存，打开新宿主的共享内存。
+    if let Some(active_pid) = guard.as_ref().map(|s| s.host_pid)
+        && active_pid != host_pid
+    {
+        // 当前宿主仍在运行时，绝不被陌生 lParam 顶掉会话或重置序号，防止本地会话劫持与 DoS。
+        if pid_alive(active_pid) {
+            return;
+        }
         *guard = None;
+    }
+    if guard.is_none() {
         match SharedView::open(host_pid) {
             Ok(view) => {
                 *guard = Some(Session {
@@ -194,8 +222,34 @@ impl Session {
         if !self.view.try_claim() {
             return false;
         }
+        // RAII 守卫：若 publish 前任何路径发生 panic，自动释放 Executing 状态避免共享内存永久卡死。
+        struct ClaimGuard<'a> {
+            view: &'a SharedView,
+            armed: bool,
+        }
+        impl Drop for ClaimGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.view.release_claim();
+                }
+            }
+        }
+        let mut claim = ClaimGuard {
+            view: &self.view,
+            armed: true,
+        };
         let mut local: ShmBuf = [0u8; SHM_SIZE];
-        self.view.copy_out(&mut local);
+        claim.view.copy_out(&mut local);
+        // 核对共享内存头部的 host_pid 与本会话绑定的宿主 PID 一致。
+        let claimed_pid = u32::from_le_bytes([
+            local[OFF_HOST_PID],
+            local[OFF_HOST_PID + 1],
+            local[OFF_HOST_PID + 2],
+            local[OFF_HOST_PID + 3],
+        ]);
+        if claimed_pid != self.host_pid {
+            return false;
+        }
         // 本地副本恢复为“已请求”，由 handle_request 按 proto 的状态转换再领取并校验一次。
         local[OFF_STATE..OFF_STATE + 4].copy_from_slice(&State::Requested.code().to_le_bytes());
         let report = handle_request(
@@ -206,14 +260,11 @@ impl Session {
         );
         match report {
             HandleReport::Responded { unload, .. } => {
-                self.view.publish(&local);
+                claim.armed = false;
+                claim.view.publish(&local);
                 unload
             }
-            HandleReport::Skipped(_) => {
-                // 没有执行：把状态还原为“已请求”，宿主超时后会撤销。
-                self.view.release_claim();
-                false
-            }
+            HandleReport::Skipped(_) => false,
             HandleReport::RespondFailed(_) => true,
         }
     }
@@ -363,25 +414,28 @@ struct WindowSearch {
 }
 
 unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam 是 window_thread_id 传入的 WindowSearch 指针，EnumWindows 返回前一直有效，
-    // 且只在本线程同步访问。
-    let search = unsafe { &mut *(lparam as *mut WindowSearch) };
-    let mut pid = 0u32;
-    // SAFETY: hwnd 由 EnumWindows 提供；pid 指向本函数的局部变量。
-    let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    if pid != search.pid || tid == 0 {
-        return 1;
-    }
-    // SAFETY: hwnd 由 EnumWindows 提供，两个查询都只读窗口属性。
-    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
-    // SAFETY: 同上。
-    let owned = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
-    if visible && !owned {
-        search.thread = Some(tid);
-        // 返回 0 停止枚举：取第一个可见、无所有者的顶层窗口。
-        return 0;
-    }
-    1
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: lparam 是 window_thread_id 传入的 WindowSearch 指针，EnumWindows 返回前一直有效，
+        // 且只在本线程同步访问。
+        let search = unsafe { &mut *(lparam as *mut WindowSearch) };
+        let mut pid = 0u32;
+        // SAFETY: hwnd 由 EnumWindows 提供；pid 指向本函数的局部变量。
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != search.pid || tid == 0 {
+            return 1;
+        }
+        // SAFETY: hwnd 由 EnumWindows 提供，两个查询都只读窗口属性。
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        // SAFETY: 同上。
+        let owned = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+        if visible && !owned {
+            search.thread = Some(tid);
+            // 返回 0 停止枚举：取第一个可见、无所有者的顶层窗口。
+            return 0;
+        }
+        1
+    }))
+    .unwrap_or(0)
 }
 
 impl Platform for ProcessPlatform {

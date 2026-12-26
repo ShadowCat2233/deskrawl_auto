@@ -177,6 +177,9 @@ pub struct MachineState {
     /// 运行中规则或设置已变更、待下一安全规划点重新规划（M10b）。
     #[serde(default)]
     pub pending_replan: bool,
+    /// 重启或暂停前是否正处于回滚中：恢复后点击继续应完成回滚，而非重新规划。
+    #[serde(default)]
+    pub rolling_back: bool,
     /// 最近一次改变的时间。
     pub updated_at: Option<String>,
     /// M13 深度托管运行时状态（仅 `settings.deep.enabled` 时使用）。
@@ -198,17 +201,23 @@ pub fn restore_state(mut state: MachineState, now: &str) -> MachineState {
         state.deep.equip_queue.clear();
         state.deep.equip_initialized = false;
         state.deep.equip_index = 0;
+        state.deep.bucket = None;
         state.status = Status::Paused;
         state.reason = Some("应用重启，已安全暂停，请确认游戏状态后点击继续".to_owned());
         state.updated_at = Some(now.to_owned());
         return state;
     }
     if state.status.is_active() || state.status == Status::Paused {
+        if state.status == Status::RollingBack {
+            state.rolling_back = true;
+        }
         // 重启前可能正在执行（`perform` 已返回但状态未保存）：继续时 `ExecutingBulk` 会先比对背包，
         // 背包已变化就直接核验，不会再次调用执行器。
         let reason = if state.status == Status::ExecutingBulk {
             "程序重启时正在自动执行：继续时会先读回背包，背包已变化就直接核验，不会重复执行"
                 .to_owned()
+        } else if state.rolling_back {
+            "程序重启时正在回滚托管锁：点击“继续”将继续完成剩余回滚".to_owned()
         } else {
             "程序重启后暂停：点击“继续”会重新检查并重新计划".to_owned()
         };
@@ -229,6 +238,7 @@ pub fn restore_state(mut state: MachineState, now: &str) -> MachineState {
         state.run_started_at = None;
         state.run_started_ms = None;
         state.game_build = None;
+        state.rolling_back = false;
     }
     state.updated_at = Some(now.to_owned());
     state
@@ -374,6 +384,8 @@ impl Machine {
         if let Some(next) = self.state.pending_settings.take() {
             self.settings = next;
             self.state.pending_replan = false;
+            // 清除基线，确保处于 Observing 时立即按新设置重新规划而非死等背包变化。
+            self.state.baseline = None;
             self.state.updated_at = Some(now.text.clone());
             report.note(
                 "settings_applied",
@@ -384,6 +396,7 @@ impl Machine {
             && matches!(self.state.status, Status::Observing | Status::Planning)
         {
             self.state.pending_replan = false;
+            self.state.baseline = None;
             report.note(
                 "rules_applied",
                 "新规则已生效，将按新规则重新规划（已保留运行时间与轮次统计）".to_owned(),
@@ -457,6 +470,7 @@ impl Machine {
         self.state.stop = Some(outcome);
         self.state.reason = Some(reason);
         self.state.step = None;
+        self.state.rolling_back = false;
         let open = self
             .state
             .round
@@ -601,6 +615,7 @@ impl Machine {
                                 .note("rollback", format!("开始回滚 {} 把托管锁", r.locked.len()));
                             self.state.reason = Some("用户请求回滚".to_owned());
                             self.state.step = None;
+                            self.state.rolling_back = true;
                             self.set(Status::RollingBack, now, &mut report);
                         }
                         _ => self.stop(
@@ -645,6 +660,7 @@ impl Machine {
                 self.state.run_started_ms = None;
                 self.state.game_build = None;
                 self.state.baseline = None;
+                self.state.rolling_back = false;
                 self.set(Status::Idle, now, &mut report);
             }
             Command::ReturnTownAndStop => {}
@@ -760,7 +776,27 @@ impl Machine {
         now: &Now,
         report: &mut Report,
     ) {
-        self.apply_pending_settings(now, report);
+        // 若重启前正处于回滚中，优先完成剩余回滚，绝不重新进入规划。
+        if self.state.rolling_back {
+            if self
+                .state
+                .round
+                .as_ref()
+                .is_some_and(|r| r.outcome.is_none() && r.commit.is_none())
+            {
+                self.set(Status::RollingBack, now, report);
+                return;
+            }
+            self.state.rolling_back = false;
+        }
+        let has_committed_round = self
+            .state
+            .round
+            .as_ref()
+            .is_some_and(|r| r.outcome.is_none() && r.commit.is_some());
+        if !has_committed_round {
+            self.apply_pending_settings(now, report);
+        }
         if let Err(reason) = static_checks(obs, &self.settings) {
             self.pause(reason, now, report);
             return;
@@ -796,6 +832,7 @@ impl Machine {
     /// 是否可以自动执行；不可以时返回原因。顺序即界面显示的优先级。
     fn bulk_gate(
         &self,
+        action: BulkAction,
         obs: &Observation,
         backend: &mut dyn ManagedBackend,
     ) -> Result<(), ManualReason> {
@@ -807,8 +844,8 @@ impl Machine {
         if online && !backend.writes_allow_online() {
             return Err(ManualReason::OnlineNotAllowed);
         }
-        // 分解与出售不可逆：首次成功执行之前只允许可逆的存入（D-023）。
-        if self.settings.action != BulkAction::Deposit && !backend.bulk_applied_before() {
+        // 分解与出售不可逆：首次成功执行之前只允许可逆的存入（D-023），必须校验本轮实际提交的动作。
+        if action != BulkAction::Deposit && !backend.bulk_applied_before() {
             return Err(ManualReason::FirstApplyDepositOnly);
         }
         if let ExecutorStatus::Unavailable(reason) = backend.executor_status() {
@@ -828,7 +865,13 @@ impl Machine {
         now: &Now,
         report: &mut Report,
     ) {
-        let gate = self.bulk_gate(obs, backend);
+        let action = self
+            .state
+            .round
+            .as_ref()
+            .and_then(|r| r.commit.as_ref())
+            .map_or(self.settings.action, |c| c.action);
+        let gate = self.bulk_gate(action, obs, backend);
         self.apply_route(gate, now, report);
     }
 
@@ -1006,6 +1049,36 @@ impl Machine {
             self.finish_round(RoundOutcome::NothingToDo, signature, now, report);
             return;
         }
+        // 提交点前统一复核硬保护（无论人工等待还是自动执行），防止新入包或未锁定的高阶/不完整物品进入出售或分解。
+        if let Ok(inv) = inventory(obs) {
+            let salvage_val = plan
+                .rarity
+                .as_deref()
+                .and_then(|name| obs.catalog.value_of(deskrawl_core::EnumKind::Rarity, name));
+            let exposed = unprotected_hard_items(
+                inv,
+                plan.action,
+                salvage_val,
+                &obs.catalog,
+                obs.item_catalog.as_ref(),
+            );
+            if !exposed.is_empty() {
+                let (first_idx, first_reason) = exposed[0];
+                self.state.step = None;
+                self.pause(
+                    format!(
+                        "硬保护拦截：提交前发现背包中仍有 {} 件未锁定的受保护物品（如第 {} 格：{}）可能被{}触及，已暂停等待重新规划",
+                        exposed.len(),
+                        first_idx + 1,
+                        first_reason,
+                        plan.action.label()
+                    ),
+                    now,
+                    report,
+                );
+                return;
+            }
+        }
         let commit = Commit {
             at: now.text.clone(),
             since_ms: now.ms,
@@ -1050,6 +1123,22 @@ impl Machine {
             return;
         }
         let signature = inventory_signature(inventory);
+        let plan_signature = self
+            .state
+            .round
+            .as_ref()
+            .and_then(|r| r.plan.as_ref())
+            .map(|p| p.plan_signature.as_str())
+            .unwrap_or("");
+        if !plan_signature.is_empty() && signature != plan_signature {
+            self.state.step = None;
+            self.pause(
+                "锁定期间背包内容已变化（可能有新物品入包或移格），已暂停等待重新规划".to_owned(),
+                now,
+                report,
+            );
+            return;
+        }
         let index = self.state.step.unwrap_or(0) as usize;
         let Some(round) = &mut self.state.round else {
             self.set(Status::Observing, now, report);
@@ -1215,13 +1304,17 @@ impl Machine {
             }
         };
         let signature = inventory_signature(inventory);
-        let Some((round_id, commit, rarity, already_done, unlocked_count)) =
+        let Some((round_id, commit, rarity, already_done, has_unknown, unlocked_count)) =
             self.state.round.as_ref().and_then(|r| {
                 let rarity = r.plan.as_ref().and_then(|p| p.rarity.clone());
                 let already_done = r
                     .bulk
                     .iter()
                     .any(|a| matches!(a.outcome, Some(BulkOutcome::Ok | BulkOutcome::NoOp)));
+                let has_unknown = r
+                    .bulk
+                    .iter()
+                    .any(|a| matches!(a.outcome, Some(BulkOutcome::Unknown)));
                 let find = |index: u32| inventory.slots.iter().find(|s| s.index == index);
                 // 执行前逐项核对保留物品仍在原格且保持锁定（inventory_signature 不含锁定位）。
                 let unlocked_count = r
@@ -1231,14 +1324,32 @@ impl Machine {
                         !find(rec.item.index).is_some_and(|s| rec.item.same_as(s) && slot_locked(s))
                     })
                     .count();
-                r.commit
-                    .clone()
-                    .map(|c| (r.id.clone(), c, rarity, already_done, unlocked_count))
+                r.commit.clone().map(|c| {
+                    (
+                        r.id.clone(),
+                        c,
+                        rarity,
+                        already_done,
+                        has_unknown,
+                        unlocked_count,
+                    )
+                })
             })
         else {
             self.set(Status::Observing, now, report);
             return;
         };
+        // 若本轮已有结果未知（Unknown）的执行记录，绝不允许再次调用 perform，立即停止请用户核对。
+        if has_unknown {
+            self.stop(
+                StopOutcome::ExecutorUnknown,
+                RoundOutcome::Stopped,
+                "本轮已有结果未知的批量执行记录：禁止重复执行，请先在游戏中检查背包".to_owned(),
+                now,
+                report,
+            );
+            return;
+        }
         // 若本轮已有 Ok/NoOp 执行记录（如 NoOp 后重启），绝不二次调用 perform，直接进入核验。
         if already_done {
             report.note(
@@ -1298,7 +1409,7 @@ impl Machine {
             return;
         }
         // 提交后条件可能变化（执行器被卸载、在线状态变化等）：不满足就退回人工步骤。
-        if let Err(reason) = self.bulk_gate(obs, backend) {
+        if let Err(reason) = self.bulk_gate(commit.action, obs, backend) {
             self.apply_route(Err(reason), now, report);
             self.emit_receipt(now, report);
             return;

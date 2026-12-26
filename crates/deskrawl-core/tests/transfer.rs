@@ -248,7 +248,8 @@ fn reshelve_moves_only_items_outside_their_zone_page() {
     };
     let plan = plan_transfer(&request).expect("计划应成功");
     assert_eq!(plan.moves.len(), 1);
-    assert_eq!((plan.moves[0].from, plan.moves[0].to), (0, 9));
+    assert_eq!((plan.moves[0].from, plan.moves[0].to), (0, 8));
+    assert!(plan.moves[0].merge);
     assert_eq!(plan.moves[0].page, 2);
     assert_eq!(plan.moved_count, 5);
     assert!(plan.leftovers.is_empty());

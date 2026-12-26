@@ -21,7 +21,7 @@
    脚本依次：
    1. 运行全部质量门槛：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo build --release --workspace --locked`、`cargo deny check`、`node --test "crates/deskrawl-http/web-tests/*.test.mjs"`；
    2. `cargo build --release --locked` 构建 `deskrawl_auto.exe`、`deskrawl-adapt.exe` 与 `deskrawl_executor.dll`。构建目录是 `cargo metadata` 给出的 `target_directory` 下的 `package-release`，每次先删除再从头构建：cargo 按修改时间判断产物是否过期，构建目录与其他检出（例如 `git worktree`）共用时，可能把别的检出构建的可执行文件当作最新；
-   3. 组装 `dist/deskrawl_auto-<版本>-windows-x64/`：三个构建产物（两个可执行文件与 `deskrawl_executor.dll`）、`deskrawl_executor.dll.sha256`（程序运行时加载执行器前核对其 SHA-256）、`LICENSE-MIT`、`LICENSE-APACHE`、`README.md`、`README.en.md`（若有）、`CHANGELOG.md` 与生成的 `THIRD_PARTY_LICENSES.md`；
+   3. 组装 `dist/deskrawl_auto-<版本>-windows-x64/`：三个构建产物（两个可执行文件与 `deskrawl_executor.dll`）、`deskrawl_executor.dll.sha256`（程序运行时加载执行器前核对其 SHA-256）、`LICENSE-MIT`、`LICENSE-APACHE`、`NOTICE`、`README.md`、`README.en.md`（若有）、`CHANGELOG.md` 与生成的 `THIRD_PARTY_LICENSES.md`；
    4. 打成 `dist/deskrawl_auto-<版本>-windows-x64.zip`；
    5. 写出 `dist/SHA256SUMS`，每行 `<SHA-256 小写十六进制><两个空格><文件名>`，UTF-8、LF 换行，覆盖 zip。
 

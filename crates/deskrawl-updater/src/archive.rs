@@ -14,13 +14,14 @@ use zip::{CompressionMethod, ZipArchive};
 use crate::error::{UpdateError, io_error};
 
 /// 发布包中允许出现的文件（`app-spec.md` 第 6 节、`executor-spec.md` 第 8 节）。
-pub const BUNDLE_FILES: [&str; 10] = [
+pub const BUNDLE_FILES: [&str; 11] = [
     "deskrawl_auto.exe",
     "deskrawl-adapt.exe",
     "deskrawl_executor.dll",
     "deskrawl_executor.dll.sha256",
     "LICENSE-MIT",
     "LICENSE-APACHE",
+    "NOTICE",
     "README.md",
     "README.en.md",
     "CHANGELOG.md",
@@ -30,6 +31,8 @@ pub const BUNDLE_FILES: [&str; 10] = [
 pub const MAIN_EXECUTABLE: &str = "deskrawl_auto.exe";
 /// 单个文件解压后的大小上限。
 pub const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+/// 整包解压后的总大小上限。
+pub const MAX_TOTAL_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 
 const UNIX_TYPE_MASK: u32 = 0o170_000;
 const UNIX_TYPE_REGULAR: u32 = 0o100_000;
@@ -88,6 +91,7 @@ pub fn extract_bundle(
     }
     let mut plan = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut total_uncompressed = 0u64;
     for index in 0..archive.len() {
         let entry = archive
             .by_index_raw(index)
@@ -130,6 +134,12 @@ pub fn extract_bundle(
                     return Err(archive_error(format!(
                         "条目 {name:?} 解压后为 {} 字节，超过上限 {MAX_ENTRY_BYTES} 字节",
                         entry.size()
+                    )));
+                }
+                total_uncompressed = total_uncompressed.saturating_add(entry.size());
+                if total_uncompressed > MAX_TOTAL_BUNDLE_BYTES {
+                    return Err(archive_error(format!(
+                        "发布包解压总大小超过上限 {MAX_TOTAL_BUNDLE_BYTES} 字节"
                     )));
                 }
                 plan.push((index, file_name, entry.size()));

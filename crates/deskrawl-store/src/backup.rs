@@ -74,8 +74,10 @@ pub(crate) fn list(dir: &Path, kind: DocumentKind) -> Result<Vec<BackupInfo>, St
         let Some(created_at) = parse_id(kind, &id) else {
             continue;
         };
-        let meta = entry.metadata().map_err(io_error(&entry.path()))?;
-        if !meta.is_file() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
         let info = BackupInfo {

@@ -12,7 +12,7 @@
 
 ### 状态
 
-当前版本 **v0.2.0**，已完成路线图 M1–M10：只读查看（M1–M6）、锁定与解锁（M7）、托管模式与进程内批量执行器（M8）、自动更新与 Steam 会话（M9），以及运行时物品图标与品类、高阶物品硬保护与运行中热更新、Steam 真实钱包与费率核验、游戏启停、托盘状态摘要与界面缓存清理（M10）。每次写入都先预演、经你确认后才执行，执行前自动备份游戏存档并生成回执；默认只允许对本地（离线）角色写入，自动执行与各项联网功能默认关闭。搬移、角色面板与仆从规则、掉落统计、深度自动化、合成与拍卖行联动列入 M11–M14 规划，尚未实现。
+当前版本 **v0.2.0**（开发主线已推进至 M11 完成、M12 预研中），已完成路线图 M1–M11：只读查看（M1–M6）、锁定与解锁（M7）、托管模式与进程内批量执行器（M8）、自动更新与 Steam 会话（M9）、运行时物品图标与品类/硬保护与运行中热更新/Steam 钱包费率核验/游戏启停/托盘摘要与缓存清理（M10），以及角色已穿戴面板与换装战力估算、仆从归属规则、仓库分区与双向批量搬运（M11）。每次写入或搬运都先预演、经你确认后才执行，执行前自动备份游戏存档并生成回执；默认只允许对本地（离线）角色写入，自动执行默认关闭，远程更新源默认留空、Steam 需手动登录。掉落统计与刷图推荐（M12 已完成只读预研）、自动推图（M13）、合成与拍卖行联动（M14）仍在规划与开发中。
 
 ### 使用
 
@@ -46,7 +46,8 @@
 | M8 | 托管模式：规则锁定 + 由你在游戏中按批量按钮（[`docs/managed-spec.md`](docs/managed-spec.md)，预研见 [`docs/managed-spike.md`](docs/managed-spike.md)） |
 | M9 | 自动更新与发布流程；Steam 会话：登录、库存、行情、上架与撤单（[`docs/steam-spec.md`](docs/steam-spec.md)，预研见 [`docs/steam-spike.md`](docs/steam-spike.md)） |
 | M10 | 运行时物品图标与品类、品质配色；高阶物品硬保护与运行中热更新；Steam 钱包与费率核验、游戏启停、托盘摘要与清理缓存（[`docs/m10-spec.md`](docs/m10-spec.md)，预研见 [`docs/m10a-spike.md`](docs/m10a-spike.md)） |
-| M11–M14 | 规划中：角色穿戴与换装估算、仆从规则、双向搬运与仓库分区（M11）；在线掉落预览、掉落统计与刷图推荐（M12）；执行器原生动作、自动推图与断线重连（M13）；合成与拍卖行联动 Steam 出售（M14）（[`docs/m11-m14-plan.md`](docs/m11-m14-plan.md)） |
+| M11 | 已实现：角色已穿戴与换装估算、仆从规则与按装备复制规则（M11a）；双向搬运、仓库分区与批量执行回执（M11b）（[`docs/m11a-spec.md`](docs/m11a-spec.md)、[`docs/m11b-spec.md`](docs/m11b-spec.md)） |
+| M12–M14 | 进行中 / 规划中：在线掉落预览、掉落统计与刷图推荐（M12，已完成只读预研 [`docs/m12a-spike.md`](docs/m12a-spike.md)、[`docs/m12b-spike.md`](docs/m12b-spike.md)）；执行器原生动作、自动推图与断线重连（M13）；合成与拍卖行联动 Steam 出售（M14）（[`docs/m11-m14-plan.md`](docs/m11-m14-plan.md)） |
 
 完整说明见 [`docs/roadmap.md`](docs/roadmap.md)，架构见 [`docs/architecture.md`](docs/architecture.md)，本机 API 见 [`docs/api.md`](docs/api.md)，隐私说明见 [`docs/privacy.md`](docs/privacy.md)。
 
@@ -99,7 +100,7 @@ node --test "crates/deskrawl-http/web-tests/*.test.mjs"
 
 ### Status
 
-Currently at **v0.2.0**, with milestones M1–M10 complete: read-only views (M1–M6), lock and unlock (M7), managed mode with the in-process bulk executor (M8), updater and the Steam session (M9), plus runtime item icons and categories, hard protection for high-tier items and hot-reload while running, real Steam wallet and fee verification, starting/closing the game, the tray status summary and clearing the UI cache (M10). Every write is previewed first and runs only after you confirm; the game save is backed up and a receipt is written for each batch. By default writes are only allowed for local (offline) characters, and automatic execution and every network feature are off by default. Moving items, the character panel and companion rules, loot statistics, deeper automation, synthesis and auction-house integration are planned for M11–M14 and not implemented yet. The interface is in Simplified Chinese; item names can be shown in any language the game ships.
+Currently at **v0.2.0** (main branch includes M11 and M12 spikes), with milestones M1–M11 implemented: read-only views (M1–M6), lock and unlock (M7), managed mode with the in-process bulk executor (M8), updater and the Steam session (M9), runtime item icons/categories/hard protection/hot-reload/Steam wallet & fee verification/game launch & close/tray summary/cache clearing (M10), plus the character equipment panel, power estimates, companion rules, storage zones, and two-way batch transfers (M11). Every write or transfer is previewed first and runs only after you confirm; the game save is backed up and a receipt is written for each batch. By default writes are only allowed for local (offline) characters, automatic execution is off by default, update sources are empty by default, and Steam requires manual login. Loot statistics & farming recommendations (M12 spikes done), deeper automation (M13), and synthesis/auction-house integration (M14) are in progress or planned. The interface is in Simplified Chinese; item names can be shown in any language the game ships.
 
 ### Usage
 
@@ -121,7 +122,7 @@ Rules, settings, backups and logs stay in the local data folder (default `%LOCAL
 
 ### Roadmap
 
-M1 repository skeleton and local HTTP service → M2 data directory and atomic storage → M3 read-only game access → M4 adaptation package tooling → M5 rule engine and catalog → M6 desktop window and original frontend, v0.1 (read-only) → M7 lock and unlock (moving deferred) → M8 managed mode and the in-process bulk executor ([`docs/managed-spec.md`](docs/managed-spec.md), [`docs/executor-spec.md`](docs/executor-spec.md); spikes: [`docs/managed-spike.md`](docs/managed-spike.md), [`docs/executor-spike.md`](docs/executor-spike.md)) → M9 updater and release process, plus a Steam session for login, inventory, prices, listing and cancelling ([`docs/steam-spec.md`](docs/steam-spec.md); spike: [`docs/steam-spike.md`](docs/steam-spike.md)) → M10 runtime item icons and categories, rarity colours, hard protection and hot-reload, real wallet/fee verification, game launch/close, tray summary and cache clearing ([`docs/m10-spec.md`](docs/m10-spec.md); spike: [`docs/m10a-spike.md`](docs/m10a-spike.md)). Planned (not started): M11–M14, covering the character panel and companion rules, two-way moves and stash pages, loot preview/statistics and farming recommendations, deeper automation, and synthesis with auction-house integration ([`docs/m11-m14-plan.md`](docs/m11-m14-plan.md)).
+M1 repository skeleton and local HTTP service → M2 data directory and atomic storage → M3 read-only game access → M4 adaptation package tooling → M5 rule engine and catalog → M6 desktop window and original frontend, v0.1 (read-only) → M7 lock and unlock → M8 managed mode and the in-process bulk executor ([`docs/managed-spec.md`](docs/managed-spec.md), [`docs/executor-spec.md`](docs/executor-spec.md)) → M9 updater, release process and Steam session ([`docs/steam-spec.md`](docs/steam-spec.md)) → M10 icons, categories, rarity colours, hard protection, hot-reload, real wallet/fee verification, game launch/close, tray summary and cache clearing ([`docs/m10-spec.md`](docs/m10-spec.md)) → M11 character panel, companion rules, two-way moves and storage zones ([`docs/m11a-spec.md`](docs/m11a-spec.md), [`docs/m11b-spec.md`](docs/m11b-spec.md)). In progress / planned: M12–M14 covering loot preview/statistics and farming recommendations, deeper automation, and synthesis with auction-house integration ([`docs/m11-m14-plan.md`](docs/m11-m14-plan.md)).
 
 See [`docs/roadmap.md`](docs/roadmap.md) for details (the specification documents are written in Chinese).
 

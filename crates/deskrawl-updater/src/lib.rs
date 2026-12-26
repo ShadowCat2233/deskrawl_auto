@@ -183,14 +183,37 @@ impl Updater {
         if offline {
             return Err(UpdateError::Offline);
         }
+        if !candidate.version.pre.is_empty()
+            || !candidate.version.build.is_empty()
+            || candidate.version <= self.config.current
+        {
+            return Err(UpdateError::InvalidRelease(format!(
+                "拒绝安装非正式版或非更高版本（目标 {}，当前 {}）",
+                candidate.version, self.config.current
+            )));
+        }
+        let expected_zip = github::zip_asset_name(&candidate.version);
+        if candidate.sums.name != github::SUMS_ASSET
+            || candidate.signature.name != github::SIGNATURE_ASSET
+            || candidate.zip.name != expected_zip
+        {
+            return Err(UpdateError::InvalidRelease(
+                "候选版本的资产文件名与预期不符".to_owned(),
+            ));
+        }
         let version = candidate.version.clone();
         let dir = self.config.update_dir.join(version.to_string());
         fs::create_dir_all(&dir).map_err(io_error(&dir))?;
         let client = self.client()?;
+        const MAX_SUMS_BYTES: u64 = 64 * 1024;
+        const MAX_SIG_BYTES: u64 = 4 * 1024;
         let downloads = async {
-            for asset in [&candidate.sums, &candidate.signature, &candidate.zip] {
-                self.fetch_asset(&client, asset, &dir).await?;
-            }
+            self.fetch_asset(&client, &candidate.sums, &dir, MAX_SUMS_BYTES)
+                .await?;
+            self.fetch_asset(&client, &candidate.signature, &dir, MAX_SIG_BYTES)
+                .await?;
+            self.fetch_asset(&client, &candidate.zip, &dir, MAX_ASSET_BYTES)
+                .await?;
             Ok::<(), UpdateError>(())
         };
         tokio::time::timeout(http::TOTAL_TIMEOUT, downloads)
@@ -204,23 +227,17 @@ impl Updater {
         client: &reqwest::Client,
         asset: &Asset,
         dir: &Path,
+        max_bytes: u64,
     ) -> Result<(), UpdateError> {
-        if asset.size > MAX_ASSET_BYTES {
+        if asset.size > max_bytes {
             return Err(UpdateError::TooLarge {
                 name: asset.name.clone(),
                 size: asset.size,
-                limit: MAX_ASSET_BYTES,
+                limit: max_bytes,
             });
         }
         let url = http::check_download_url(&asset.url).map_err(UpdateError::InvalidRelease)?;
-        http::download(
-            client,
-            &url,
-            &asset.name,
-            &dir.join(&asset.name),
-            MAX_ASSET_BYTES,
-        )
-        .await?;
+        http::download(client, &url, &asset.name, &dir.join(&asset.name), max_bytes).await?;
         Ok(())
     }
 
@@ -269,6 +286,15 @@ impl Updater {
         prepared: &Prepared,
         install_dir: &Path,
     ) -> Result<Installed, UpdateError> {
+        if !prepared.version.pre.is_empty()
+            || !prepared.version.build.is_empty()
+            || prepared.version <= self.config.current
+        {
+            return Err(UpdateError::InvalidRelease(format!(
+                "拒绝降级或安装非正式版（目标 {}，当前 {}）",
+                prepared.version, self.config.current
+            )));
+        }
         install_files(
             &prepared.staging,
             &prepared.files,

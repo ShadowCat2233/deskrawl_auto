@@ -98,7 +98,8 @@ pub fn decode_base64(text: &str, len: usize) -> Result<Vec<u8>, String> {
     if bytes.len() != len {
         return Err(format!("解码后为 {} 字节，应为 {len} 字节", bytes.len()));
     }
-    if STANDARD.encode(&bytes) != text {
+    let canonical = Zeroizing::new(STANDARD.encode(&bytes));
+    if canonical.as_str() != text {
         return Err("不是规范的 base64 编码".to_owned());
     }
     Ok(bytes)
@@ -188,7 +189,9 @@ impl SecretKey {
     /// 私钥文件内容（种子的标准 base64 加换行）。
     pub fn to_file_contents(&self) -> Zeroizing<String> {
         let seed = Zeroizing::new(self.0.to_bytes());
-        Zeroizing::new(format!("{}\n", STANDARD.encode(seed.as_ref())))
+        let mut encoded = Zeroizing::new(STANDARD.encode(seed.as_ref()));
+        encoded.push('\n');
+        encoded
     }
 
     /// 读取私钥文件。

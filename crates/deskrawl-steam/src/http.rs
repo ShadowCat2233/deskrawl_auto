@@ -43,6 +43,8 @@ pub enum TlsRoots {
 fn redirect(attempt: Attempt<'_>) -> Action {
     let url = attempt.url();
     let same_host = url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
         && url
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case(STEAM_HOST));

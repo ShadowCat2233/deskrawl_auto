@@ -5,6 +5,9 @@
 //! `WriteProcessMemory` 写单个字节，用完立即关闭。不调用任何分配、远程线程、调试或挂起相关的 API。
 #![allow(unsafe_code)]
 
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+compile_error!("deskrawl-game 仅支持 Windows x86_64");
+
 use std::ffi::OsString;
 use std::iter;
 use std::mem;

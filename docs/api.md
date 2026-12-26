@@ -63,6 +63,7 @@ X-Frame-Options: DENY
 | 400 | `invalid_request` | 请求格式无效。 |
 | 400 | `rule_invalid` | 规则校验失败。 |
 | 400 | `first_apply_single` | 第一次应用只允许一项，成功后才允许批量。 |
+| 400 | `first_transfer_single` | 第一次仓库搬运只允许一步，成功后才允许批量。 |
 | 403 | `forbidden_host` | 仅限本机访问。 |
 | 403 | `forbidden_origin` | 操作来源无效，请重新打开助手页面。 |
 | 403 | `invalid_token` | 会话已失效，请重新打开助手页面。 |
@@ -137,7 +138,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | --- | --- | --- | --- |
 | GET | `/api/v1/state` | M6 | 连接状态、当前操作、监控与托管概况 |
 | GET | `/api/v1/events` | M6 | SSE：state、operation、log 等事件；M7 增加 `receipt` |
-| POST | `/api/v1/game/connect`、`/game/disconnect` | M6 | `{pid?}` → 202 |
+| POST | `/api/v1/game/connect`、`/game/disconnect`、`/game/refresh` | M6 | `{pid?}` → 202；`/game/refresh` 立即刷新快照 |
 | GET | `/api/v1/game/snapshot` | M6 | 背包、仓库、角色快照 |
 | POST | `/api/v1/game/launch`、`/game/close` | M10c | `{confirm:true}`：通过 `steam://rungameid/<AppID>` 启动或向主窗口发 `WM_CLOSE`（保存中拒绝） |
 | GET | `/api/v1/catalog` | M5 | 装备、词条、部位、词条池；M10a 增加 `rarity_colors`（品质配色）与 `categories`（非装备细分类列表） |
@@ -149,15 +150,19 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | POST | `/api/v1/rules/import` | M5 | `{payload, enabled}` → `{imported}` |
 | GET | `/api/v1/rules/export` | M5 | 规则文件 |
 | POST | `/api/v1/rules/copy` | M11a | 已实现，见第 14 节：按装备复制规则 `{rule_id, equip_slot, name?, expected_revision}` |
+| POST | `/api/v1/rules/reorder`、`/rules/capacity` | M5 | 调整规则顺序 / 设置各品质词条容量 |
 | POST | `/api/v1/rules/preview` | M5 | `{rule}` → 当前快照中命中的物品 |
 | POST | `/api/v1/inventory/lock`、`/unlock` | M7 | 已实现，见第 10 节 |
 | POST | `/api/v1/rules/apply` | M7 | 已实现，见第 10 节 |
 | GET | `/api/v1/receipts`、`/receipts/{id}` | M7 | 已实现，见第 10 节 |
-| POST | `/api/v1/inventory/move` | 待定 | `{items, target}` → 202，含回执；M7 不实现（`write-spec.md`） |
+| GET | `/api/v1/storage`、`/storage/receipts` | M11b | 仓库页布局、分区配置与搬运回执（见第 15 节） |
+| PUT | `/api/v1/storage/zones` | M11b | 校验并保存仓库分区配置（见第 15 节） |
+| POST | `/api/v1/storage/transfer/preview`、`/storage/transfer/execute` | M11b | 仓库批量搬运预演与确认执行（含存档备份与回执，见第 15 节） |
+| POST | `/api/v1/storage/move` | M11b | 单步搬运（需 `confirm: true`，含存档备份与回执，见第 15 节） |
 | POST | `/api/v1/monitor` | M6 | `{enabled}` |
 | GET/POST | `/api/v1/adapt` | M4 | 来源、当前适配、核验结果；`{action: list\|load\|verify\|generate\|unload, source?}` |
 | GET/POST | `/api/v1/adapt/trust` | M4 | 信任库；`{action: add\|remove, key?}` |
-| GET/POST | `/api/v1/managed` | M8 | 已实现，见第 12 节 |
+| GET/POST | `/api/v1/managed`、`/managed/drag-confirm`、`/managed/executor` | M8 / M10b | 托管状态、热更新设置、拖拽确认与手动执行器探测（见第 12 节） |
 | POST | `/api/v1/managed/run`、`/pause`、`/stop`、`/reset` | M8 | 已实现，见第 12 节 |
 | POST | `/api/v1/market/quotes` | M9c | 已实现，见第 13 节 |
 | GET/POST | `/api/v1/market/settings` | M9c | 已实现，见第 13 节 |
@@ -371,7 +376,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | POST | `/api/v1/steam/login` | `{}` | 打开独立登录窗口，返回状态对象；无窗口模式 `410 disabled` |
 | POST | `/api/v1/steam/logout` | `{}` | 关闭登录窗口、删除会话文件、清空内存会话与 `runtime\steam-webview\`；状态对象另带 `session_file_removed`、`webview_cleared` |
 
-状态对象：`{logged_in, steam_id_masked, session_valid, checked_at, session_error, login_window_open, login_error, offline, inventory_fetched_at}`。`steam_id_masked` 只保留末 4 位；`session_error` 为会话文件存在但无法解密或格式不符的原因（文件保留，以未登录运行）。SSE 增加 `steam` 事件，数据同状态对象。
+状态对象：`{logged_in, steam_id_masked, session_valid, checked_at, session_error, login_window_open, login_error, offline, inventory_fetched_at, wallet_verified, wallet_currency, wallet_currency_label, wallet_error, wallet_checked_at, wallet_rates, account_match, account_match_detail}`。`steam_id_masked` 只保留末 4 位；`session_error` 为会话文件存在但无法解密或格式不符的原因（文件保留，以未登录运行）；`GET /api/v1/steam/state?check=1` 同时核验钱包币种与动态费率。SSE 增加 `steam` 事件，数据同状态对象。
 
 ### 13.2 库存与行情
 
@@ -382,7 +387,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 ### 13.3 出售
 
 - `POST /api/v1/auction/preview`：`{items:[{assetid, buyer_price}]}`（1–20 项，assetid 不重复且在已读取的库存中、可出售）→ `{items:[{assetid, market_hash_name, name, requested_buyer_price, buyer_price, seller_price, steam_fee, publisher_fee, median_price, warning}], total_seller, total_buyer, currency, app_id, rates, first_sale}`。`buyer_price` 是按费率取整后实际的买家价（不超过请求值）；`median_price` 只取缓存的行情；`warning` 为 `far_below_median` 或 `null`。
-- `POST /api/v1/auction/start`：`{items, confirm:true, expected_total}` → `202 {operation_id, receipt_id}`，操作种类 `steam_sell`。`expected_total` 须等于重新计算的 `total_seller`，否则 `409 stale_preview`；本数据目录还没有成功上架的出售回执时只允许 1 项（`400 first_apply_single`）。
+- `POST /api/v1/auction/start`：`{items, confirm:true, expected_total, expected_currency}` → `202 {operation_id, receipt_id}`，操作种类 `steam_sell`。`expected_currency` 与 `expected_total` 须等于重新计算的币种与 `total_seller`，否则 `409 stale_preview`；本数据目录还没有成功上架的出售回执时只允许 1 项（`400 first_apply_single`）。
 - 逐项提交，结果 `listed`、`awaiting_mobile_confirmation`、`failed`；任一项失败后其余为 `skipped`。完成后清空库存与挂单缓存。
 
 ### 13.4 挂单与撤单

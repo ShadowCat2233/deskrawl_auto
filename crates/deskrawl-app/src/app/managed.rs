@@ -51,8 +51,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct ManagedSlot {
     machine: Machine,
     status: DocStatus,
-    /// 每次收到用户命令或修改设置时单调递增，避免无锁 tick 合并时的状态 ABA 问题。
-    command_gen: u64,
+    /// 每次收到用户控制命令（开始/暂停/停止/重置）时单调递增。
+    control_gen: u64,
+    /// 每次运行中修改托管设置或规则时单调递增，与控制命令区分避免热更新丢失状态跃迁。
+    config_gen: u64,
 }
 
 impl ManagedSlot {
@@ -97,7 +99,8 @@ pub(super) fn load(store: &Store) -> Result<ManagedSlot, AppError> {
     Ok(ManagedSlot {
         machine: Machine::new(doc.settings, restored),
         status,
-        command_gen: 0,
+        control_gen: 0,
+        config_gen: 0,
     })
 }
 
@@ -182,7 +185,41 @@ impl ManagedBackend for LiveBackend<'_> {
     }
 
     fn perform(&mut self, request: &BulkRequest) -> Result<BulkResult, ManagedError> {
-        self.app.execute_bulk(request)
+        let op = self.app.begin("executor").map_err(|err| match err {
+            AppError::Busy => ManagedError::Busy,
+            other => ManagedError::Read(other.to_string()),
+        })?;
+        struct OpGuard<'a> {
+            app: &'a App,
+            id: String,
+            finished: bool,
+        }
+        impl Drop for OpGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.app
+                        .finish(&self.id, Err("托管批量执行异常中断".to_owned()));
+                }
+            }
+        }
+        let mut guard = OpGuard {
+            app: self.app,
+            id: op.id.clone(),
+            finished: false,
+        };
+        let outcome = self.app.execute_bulk(request);
+        guard.finished = true;
+        match &outcome {
+            Ok(res) => self.app.finish(
+                &guard.id,
+                Ok(res
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "托管批量执行完成".to_owned())),
+            ),
+            Err(err) => self.app.finish(&guard.id, Err(err.to_string())),
+        }
+        outcome
     }
 
     fn drag_confirmed(&self) -> bool {
@@ -252,22 +289,40 @@ impl App {
     /// 任何用户命令，避免状态值恰好相同导致的 ABA 覆盖。
     fn managed_tick(self: &Arc<Self>) -> Option<bool> {
         let _tick_guard = lock(&self.managed_tick_lock);
-        let (mut machine_copy, before_gen) = {
+        let (mut machine_copy, before_control, before_config) = {
             let slot = lock(&self.managed);
             if !slot.machine.state.status.is_active() {
                 return None;
             }
-            (slot.machine.clone(), slot.command_gen)
+            (slot.machine.clone(), slot.control_gen, slot.config_gen)
         };
         let report = machine_copy.tick(&mut LiveBackend { app: self });
         let changed = report.changed;
         let mut slot = lock(&self.managed);
-        if slot.command_gen == before_gen {
-            // 期间没有收到任何用户命令或设置变更，直接采用新状态。
-            slot.machine = machine_copy;
+        if slot.control_gen == before_control {
+            if slot.config_gen == before_config {
+                // 期间没有收到任何用户命令或配置热更新，直接采用新状态。
+                slot.machine = machine_copy;
+            } else {
+                // 期间仅发生热更新（修改规则或托管设置），绝不丢弃本轮 tick 的状态跃迁与终态停止；
+                // 完整采纳新状态并保留新排队的待生效配置。
+                let queued_settings = slot.machine.state.pending_settings.take();
+                let queued_replan = slot.machine.state.pending_replan;
+                slot.machine = machine_copy;
+                if let Some(next_settings) = queued_settings {
+                    if slot.machine.state.status.is_active() {
+                        slot.machine.state.pending_settings = Some(next_settings);
+                    } else {
+                        slot.machine.settings = next_settings;
+                    }
+                }
+                if queued_replan {
+                    slot.machine.state.pending_replan = true;
+                }
+            }
         } else {
-            // 期间用户发出了暂停/停止/重置等命令：保留用户命令后的控制状态，
-            // 同时完整合并本次 tick 已对外生效的轮次事实，避免丢失刚完成的锁定/回滚/执行记录。
+            // 期间用户发出了暂停/停止/重置等控制命令：保留用户控制意图，
+            // 同时完整合并本次 tick 已对外生效的轮次事实与终态结果。
             merge_tick_facts(&mut slot.machine.state, &machine_copy.state);
         }
         if let Err(error) = self.apply_managed_report(&mut slot, report, false) {
@@ -355,7 +410,7 @@ impl App {
                 .machine
                 .command(command, &now())
                 .map_err(command_error)?;
-            slot.command_gen = slot.command_gen.wrapping_add(1);
+            slot.control_gen = slot.control_gen.wrapping_add(1);
             app.apply_managed_report(&mut slot, report, false)
         })
         .await?;
@@ -429,7 +484,7 @@ impl App {
                 .machine
                 .set_settings(settings.clone())
                 .map_err(command_error)?;
-            slot.command_gen = slot.command_gen.wrapping_add(1);
+            slot.config_gen = slot.config_gen.wrapping_add(1);
             if enabling_auto {
                 app.log(
                     "managed",
@@ -467,7 +522,7 @@ impl App {
         let mut slot = lock(&self.managed);
         if slot.machine.state.status.is_active() || slot.machine.state.status == Status::Paused {
             slot.machine.notify_rules_changed();
-            slot.command_gen = slot.command_gen.wrapping_add(1);
+            slot.config_gen = slot.config_gen.wrapping_add(1);
             let summary = summary(&slot.machine);
             *lock(&self.managed_summary) = summary.clone();
             self.emit("managed", summary.to_string());
@@ -624,8 +679,7 @@ impl App {
 
     /// 本数据目录中是否已有成功的执行器 `apply`（与 M7 `applied_before()` 严格隔离，D-023）。
     pub(super) fn bulk_applied_before(&self) -> Result<bool, AppError> {
-        let mut cached = lock(&self.bulk_applied);
-        if let Some(done) = *cached {
+        if let Some(done) = *lock(&self.bulk_applied) {
             return Ok(done);
         }
         let mut before: Option<String> = None;
@@ -647,7 +701,7 @@ impl App {
             }
             before = Some(last.id.clone());
         };
-        *cached = Some(done);
+        *lock(&self.bulk_applied) = Some(done);
         Ok(done)
     }
 
@@ -1455,13 +1509,24 @@ impl App {
     }
 }
 
-/// 无锁 `tick` 期间收到了用户命令（暂停/停止/重置等）时，将本次 `tick` 对外部已生效的轮次事实
-/// 完整合并回当前状态，避免丢失刚完成的锁定、回滚、提交、执行或核验记录。
+/// 无锁 `tick` 期间收到了用户控制命令（暂停/停止/重置等）时，将本次 `tick` 对外部已生效的轮次事实
+/// 与不可掩盖的终态结果合并回当前状态，避免丢失刚完成的锁定、回滚、提交、执行或核验记录。
 fn merge_tick_facts(dst: &mut MachineState, src: &MachineState) {
     if dst.status == Status::Idle {
         // 用户已重置，不把旧轮次写回。
         return;
     }
+    let escalate_stop = matches!(
+        src.stop,
+        Some(
+            StopOutcome::Critical
+                | StopOutcome::ExecutorUnknown
+                | StopOutcome::ExecutorFailed
+                | StopOutcome::ExecutorRefused
+                | StopOutcome::ExecutorNotStarted
+                | StopOutcome::Failed
+        )
+    );
     match (dst.round.as_mut(), src.round.as_ref()) {
         (Some(dst_r), Some(src_r)) if dst_r.id == src_r.id => {
             if dst_r.plan.is_none() && src_r.plan.is_some() {
@@ -1469,12 +1534,24 @@ fn merge_tick_facts(dst: &mut MachineState, src: &MachineState) {
             }
             if src_r.steps.len() > dst_r.steps.len() {
                 dst_r.steps = src_r.steps.clone();
+                if dst.step.is_some() {
+                    dst.step = src.step;
+                }
             }
             if src_r.locked.len() > dst_r.locked.len() {
                 dst_r.locked = src_r.locked.clone();
             }
             if dst_r.commit.is_none() && src_r.commit.is_some() {
                 dst_r.commit = src_r.commit.clone();
+                // 若并发触发了“停止并回滚”，但本轮刚刚越过提交点，绝不能再解锁已提交轮次。
+                if dst.status == Status::RollingBack {
+                    dst.status = Status::Stopped;
+                    dst.stop = Some(StopOutcome::UserStopped);
+                    dst.rolling_back = false;
+                    dst.reason = Some(
+                        "本轮已越过提交点，已改为停止而不回滚（请在游戏内确认状态）".to_owned(),
+                    );
+                }
             }
             if src_r.bulk.len() > dst_r.bulk.len() {
                 dst_r.bulk = src_r.bulk.clone();
@@ -1486,10 +1563,24 @@ fn merge_tick_facts(dst: &mut MachineState, src: &MachineState) {
                 dst_r.rollback = src_r.rollback.clone();
             }
             dst.not_started = src.not_started;
-            // 若 tick 检测到严重异常（例如保留物品丢失），绝不能被并发暂停掩盖。
-            if src.stop == Some(StopOutcome::Critical) && dst.status != Status::Stopped {
+            // 若 tick 检测到严重或执行器终态异常，绝不能被并发暂停掩盖。
+            if escalate_stop && dst.status != Status::Stopped {
                 dst.status = Status::Stopped;
-                dst.stop = Some(StopOutcome::Critical);
+                dst.stop = src.stop;
+                dst.rolling_back = false;
+                dst.reason = src.reason.clone();
+            }
+        }
+        // tick 刚刚完成了整轮核验并清空了 round：保留完成计数与基线，避免下次恢复后重复核验。
+        (Some(_), None) if src.cycles > dst.cycles || src.baseline != dst.baseline => {
+            dst.cycles = dst.cycles.max(src.cycles);
+            dst.baseline = src.baseline.clone();
+            dst.round = None;
+            dst.step = None;
+            if escalate_stop && dst.status != Status::Stopped {
+                dst.status = Status::Stopped;
+                dst.stop = src.stop;
+                dst.rolling_back = false;
                 dst.reason = src.reason.clone();
             }
         }

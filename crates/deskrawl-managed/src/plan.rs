@@ -4,7 +4,7 @@
 //! 只为会被所选批量操作触及、且尚未锁定的保留物品生成锁定步骤。
 
 use deskrawl_core::{
-    Container, ContainerKind, ENGLISH, EnumKind, InstanceState, ItemCatalog, Outcome, Slot, preview,
+    Container, ContainerKind, ENGLISH, EnumKind, ItemCatalog, Outcome, Slot, preview,
 };
 use deskrawl_game::item_catalog::{
     RARITY_PLACEHOLDER, SALVAGE_ALL_KEY, SELL_ALL_KEY, STORE_ALL_KEY,
@@ -13,7 +13,7 @@ use deskrawl_game::uid_digest;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::Observation;
-use crate::protection::{action_requires_protection, hard_protection_reason};
+use crate::protection::{action_requires_protection, hard_protection_reason, slot_at_risk};
 use crate::settings::{BulkAction, ManagedSettings};
 
 /// 城镇区域的枚举常量名。
@@ -56,12 +56,15 @@ impl ItemRef {
         }
     }
 
-    /// 格子中是否仍是这件物品：有 uid 时比较摘要，否则比较资源名。
+    /// 格子中是否仍是这件物品：有 uid 时比较摘要，否则比较资源名（均无资源名时不视为同一物品）。
     pub fn same_as(&self, slot: &Slot) -> bool {
         let digest = slot.uid.as_deref().map(uid_digest);
         match (&self.uid_digest, digest) {
             (Some(a), Some(b)) => *a == b,
-            (None, None) => self.asset == slot.item.as_ref().and_then(|d| d.asset.clone()),
+            (None, None) => {
+                self.asset.is_some()
+                    && self.asset == slot.item.as_ref().and_then(|d| d.asset.clone())
+            }
             _ => false,
         }
     }
@@ -276,21 +279,7 @@ pub fn inventory_signature(inventory: &Container) -> String {
 
 /// 格子是否锁定：有装备实例时取实例的锁定标志，否则取格子的锁定标志（与 M7 相同）。
 pub fn slot_locked(slot: &Slot) -> bool {
-    match &slot.instance {
-        InstanceState::Present(i) => i.locked,
-        _ => slot.slot_locked,
-    }
-}
-
-/// 批量操作是否会触及该格子。分解只作用于所选品质的装备实例；出售与存入按全部计（上限）。
-fn at_risk(slot: &Slot, rarity: Option<i64>, action: BulkAction) -> bool {
-    match action {
-        BulkAction::Salvage => match (&slot.instance, rarity) {
-            (InstanceState::Present(i), Some(value)) => i64::from(i.rarity) == value,
-            _ => false,
-        },
-        BulkAction::Sell | BulkAction::Deposit => true,
-    }
+    slot.is_locked()
 }
 
 fn salvage_rarity(obs: &Observation, settings: &ManagedSettings) -> Result<Option<i64>, String> {
@@ -359,7 +348,7 @@ pub fn make_plan(
         let Some(slot) = inventory.slots.iter().find(|s| s.index == preview.index) else {
             continue;
         };
-        if !at_risk(slot, rarity, settings.action) {
+        if !slot_at_risk(slot, rarity, settings.action) {
             continue;
         }
         let protection_reason = if protect_enabled {

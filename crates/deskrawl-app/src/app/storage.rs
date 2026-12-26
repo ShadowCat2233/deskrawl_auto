@@ -11,7 +11,7 @@ use deskrawl_core::transfer::{
     Direction as TransferDirection, PageInfo, PlanRequest, SlotCategory, SlotItem, TransferPlan,
     plan_transfer,
 };
-use deskrawl_core::{Container, ContainerKind, Slot, Snapshot};
+use deskrawl_core::{Container, ContainerKind, EnumCatalog, EnumKind, Slot, Snapshot};
 use deskrawl_exec_proto::{
     ArmPayload, Command as ExecCommand, MoveDirection, Outcome as ProtoOutcome,
     Request as ExecRequest, Response as ExecResponse, adapter_digest,
@@ -576,9 +576,9 @@ fn diff_containers(before: &Containers, after: &Containers) -> (Vec<Value>, bool
 }
 
 impl App {
-    /// `POST /api/v1/storage/move`：宿主接入 `MoveSlot` 的单步搬运（M11b-3 第一步）。
+    /// `POST /api/v1/storage/move`：宿主接入 `MoveSlot` 的单步搬运（强制备份存档并写回执）。
     ///
-    /// 前置检查、单步校验、`Arm`、投递前后只读快照核对与卸载都在阻塞线程中完成；
+    /// 前置检查、单步校验、存档备份、`Arm`、投递前后只读快照核对、卸载与回执落盘都在阻塞线程中完成；
     /// 与托管驱动和应用操作槽互斥。
     pub async fn storage_move(self: &Arc<Self>, spec: StorageMoveSpec) -> Result<Value, AppError> {
         spec.validate().map_err(AppError::InvalidRequest)?;
@@ -591,8 +591,11 @@ impl App {
             if lock(&app.managed).machine().state.status.is_active() {
                 return Err(AppError::Busy);
             }
-            let op = app.begin("storage")?;
-            let outcome = app.storage_move_blocking(spec);
+            let receipt_id = app.store.new_receipt_id()?;
+            let op = app.begin_with_receipt("storage", &receipt_id)?;
+            let outcome = app
+                .storage_move_blocking_inner(spec, None, true, Some(&receipt_id))
+                .map(|(value, _)| value);
             match &outcome {
                 Ok(value) => {
                     let summary = value["detail"]
@@ -608,8 +611,30 @@ impl App {
         .await
     }
 
-    fn storage_move_blocking(&self, spec: StorageMoveSpec) -> Result<Value, AppError> {
+    fn storage_move_blocking_inner(
+        &self,
+        spec: StorageMoveSpec,
+        expected_before: Option<&Containers>,
+        create_backup_and_receipt: bool,
+        receipt_id: Option<&str>,
+    ) -> Result<(Value, Option<Containers>), AppError> {
         let mut report = MoveReport::new();
+        let finalize_standalone = |mut value: Value| -> Result<Value, AppError> {
+            if create_backup_and_receipt && let Some(id) = receipt_id {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("schema".to_owned(), json!(TRANSFER_RECEIPT_SCHEMA));
+                    obj.insert("kind".to_owned(), json!("storage_move"));
+                    obj.insert("id".to_owned(), json!(id));
+                    obj.insert(
+                        "finished_at".to_owned(),
+                        json!(deskrawl_adapt::time::now_rfc3339()),
+                    );
+                }
+                self.store.write_receipt(id, &value)?;
+                self.emit("receipt", json!({ "id": id }).to_string());
+            }
+            Ok(value)
+        };
 
         // 1. 存档状态与在线角色限制。
         let save = match self.backend.save_state() {
@@ -623,7 +648,7 @@ impl App {
                     Some(reason.clone()),
                 );
                 report.detail = Some(reason);
-                return Ok(report.json(&spec));
+                return Ok((finalize_standalone(report.json(&spec))?, None));
             }
         };
         checked(&mut report.checks, "save_state", true, None);
@@ -647,7 +672,7 @@ impl App {
                     Some(reason.clone()),
                 );
                 report.detail = Some(reason);
-                return Ok(report.json(&spec));
+                return Ok((finalize_standalone(report.json(&spec))?, None));
             }
         };
 
@@ -656,7 +681,7 @@ impl App {
             let reason = "执行器规则 actions.json 缺少搬运条目（moves），无法执行搬运".to_owned();
             checked(&mut report.checks, "moves", false, Some(reason.clone()));
             report.detail = Some(reason);
-            return Ok(report.json(&spec));
+            return Ok((finalize_standalone(report.json(&spec))?, None));
         }
         checked(&mut report.checks, "moves", true, None);
 
@@ -671,7 +696,7 @@ impl App {
                 Some(reason.clone()),
             );
             report.detail = Some(reason);
-            return Ok(report.json(&spec));
+            return Ok((finalize_standalone(report.json(&spec))?, None));
         }
         checked(&mut report.checks, "drag_confirmed", true, None);
         if self.executor.mouse_left_down() {
@@ -683,11 +708,11 @@ impl App {
                 Some(reason.clone()),
             );
             report.detail = Some(reason);
-            return Ok(report.json(&spec));
+            return Ok((finalize_standalone(report.json(&spec))?, None));
         }
         checked(&mut report.checks, "mouse_left_up", true, None);
 
-        // 5. 执行前只读快照与单步校验。
+        // 5. 执行前只读快照、连续性校验与单步校验。
         let before_snapshot = match self.backend.snapshot() {
             Ok(snapshot) => snapshot,
             Err(err) => {
@@ -699,7 +724,7 @@ impl App {
                     Some(reason.clone()),
                 );
                 report.detail = Some(reason);
-                return Ok(report.json(&spec));
+                return Ok((finalize_standalone(report.json(&spec))?, None));
             }
         };
         let before = match Containers::from_snapshot(&before_snapshot) {
@@ -715,9 +740,23 @@ impl App {
                     Some(reason.clone()),
                 );
                 report.detail = Some(reason);
-                return Ok(report.json(&spec));
+                return Ok((finalize_standalone(report.json(&spec))?, None));
             }
         };
+        if let Some(expected_containers) = expected_before
+            && &before != expected_containers
+        {
+            let reason =
+                "执行前检测到背包或仓库内容与计划/上一步核验结果不一致，已立即停止搬运".to_owned();
+            checked(
+                &mut report.checks,
+                "snapshot_continuity",
+                false,
+                Some(reason.clone()),
+            );
+            report.detail = Some(reason);
+            return Ok((finalize_standalone(report.json(&spec))?, None));
+        }
         let expected = match plan_single_move(&spec, &before) {
             Ok(expected) => {
                 checked(&mut report.checks, "slot_state", true, None);
@@ -731,19 +770,58 @@ impl App {
                     Some(reason.clone()),
                 );
                 report.detail = Some(reason);
-                return Ok(report.json(&spec));
+                return Ok((finalize_standalone(report.json(&spec))?, None));
             }
         };
 
+        // 5.5 独立调用 /storage/move 时，打开执行器前先完整备份游戏存档。
+        let mut standalone_backup = Value::Null;
+        if create_backup_and_receipt {
+            let backup_res = self.backend.save_directories().and_then(|dirs| {
+                self.store
+                    .backup_game_saves(
+                        &dirs,
+                        &json!({
+                            "receipt": receipt_id,
+                            "kind": "storage_move",
+                            "direction": direction_label(spec.direction),
+                        }),
+                    )
+                    .map_err(AppError::from)
+            });
+            match backup_res {
+                Ok(backup) => {
+                    checked(&mut report.checks, "backup", true, None);
+                    standalone_backup = json!({
+                        "id": backup.id,
+                        "path": backup.path.display().to_string(),
+                        "files": backup.files,
+                        "bytes": backup.bytes,
+                    });
+                }
+                Err(err) => {
+                    let reason = format!("存档备份失败，已取消单步搬运：{err}");
+                    checked(&mut report.checks, "backup", false, Some(reason.clone()));
+                    report.detail = Some(reason);
+                    return Ok((finalize_standalone(report.json(&spec))?, None));
+                }
+            }
+        }
+
         // 6. 打开会话并投递 Arm / MoveSlot。
         let digest = adapter_digest(&ready.adapter_id);
+        // 开新会话前关闭缓存的长驻原生会话，避免双钩子冲突。
         self.close_cached_native_session();
         let mut session = match self.executor.open_session(ready.pid, &ready.dll_path) {
             Ok(session) => session,
             Err(err) => {
                 report.outcome = MoveOutcome::NotStarted;
                 report.detail = Some(format!("无法启动执行器会话：{err}"));
-                return Ok(report.json(&spec));
+                let mut out = report.json(&spec);
+                if create_backup_and_receipt && let Some(obj) = out.as_object_mut() {
+                    obj.insert("backup".to_owned(), standalone_backup);
+                }
+                return Ok((finalize_standalone(out)?, None));
             }
         };
         let (outcome, detail) =
@@ -755,6 +833,7 @@ impl App {
 
         // 7. 无论结果如何，读回快照并核对。
         let after_snapshot = self.backend.snapshot().ok();
+        let mut after_containers = None;
         if let Some(snapshot) = &after_snapshot {
             let at = snapshot.captured_at.clone();
             self.inner().snapshot = Some(snapshot.clone());
@@ -782,6 +861,7 @@ impl App {
                         }
                         _ => Verification::not_checked(),
                     };
+                    after_containers = Some(after);
                 }
                 Err(reason) => report.verification = Verification::unavailable(reason),
             },
@@ -837,7 +917,11 @@ impl App {
                 "detail": report.detail,
             }),
         );
-        Ok(report.json(&spec))
+        let mut out = report.json(&spec);
+        if create_backup_and_receipt && let Some(obj) = out.as_object_mut() {
+            obj.insert("backup".to_owned(), standalone_backup);
+        }
+        Ok((finalize_standalone(out)?, after_containers))
     }
 
     /// 在已打开的会话中执行 `Arm` → 投递前复核 → `MoveSlot`；不负责关闭会话。
@@ -1084,7 +1168,7 @@ fn snapshot_container(snapshot: &Snapshot, kind: ContainerKind) -> Result<&Conta
         .ok_or_else(|| AppError::Game(format!("{}不可读", kind_name(kind))))
 }
 
-fn slot_plan_item(slot: &Slot) -> Result<SlotItem, AppError> {
+fn slot_plan_item(slot: &Slot, enums: Option<&EnumCatalog>) -> Result<SlotItem, AppError> {
     let item = slot
         .item
         .as_ref()
@@ -1099,13 +1183,18 @@ fn slot_plan_item(slot: &Slot) -> Result<SlotItem, AppError> {
         .ok()
         .filter(|max| *max > 0)
         .ok_or_else(|| AppError::InvalidRequest(format!("格子 {} 堆叠上限无效", slot.index)))?;
-    let category = SlotCategory::from_item_type(item.item_type).ok_or_else(|| {
-        AppError::InvalidRequest(format!(
-            "格子 {} 的物品类型 {} 不属于可分区搬运的类别",
-            slot.index, item.item_type
-        ))
-    })?;
-    let stackable = max_stack > 1 && slot.uid.is_none();
+    let category = enums
+        .and_then(|catalog| catalog.name_of(EnumKind::ItemType, i64::from(item.item_type)))
+        .and_then(SlotCategory::from_item_type_name)
+        .or_else(|| SlotCategory::from_item_type(item.item_type))
+        .ok_or_else(|| {
+            AppError::InvalidRequest(format!(
+                "格子 {} 的物品类型 {} 不属于可分区搬运的类别",
+                slot.index, item.item_type
+            ))
+        })?;
+    // 缺少资源名时不能确认与其它格是同一物品，保守设为不可合并，避免不同物品误合并。
+    let stackable = max_stack > 1 && slot.uid.is_none() && item.asset.is_some();
     let base_key = item.asset.clone().unwrap_or_else(|| {
         format!(
             "t{}:s{}:r{}",
@@ -1127,6 +1216,21 @@ fn slot_plan_item(slot: &Slot) -> Result<SlotItem, AppError> {
     })
 }
 
+/// 目标容器中无法解析的无关格降级为不可堆叠占位，保留占格信息而不阻断整批搬运。
+fn destination_plan_item(slot: &Slot, enums: Option<&EnumCatalog>) -> SlotItem {
+    slot_plan_item(slot, enums).unwrap_or_else(|_| SlotItem {
+        index: slot.index,
+        count: u32::try_from(slot.count)
+            .ok()
+            .filter(|&c| c > 0)
+            .unwrap_or(1),
+        max_stack: 1,
+        stackable: false,
+        key: format!("unreadable@{}", slot.index),
+        category: SlotCategory::Material,
+    })
+}
+
 struct BuiltPlan {
     plan: TransferPlan,
     skipped_locked: Vec<u32>,
@@ -1139,6 +1243,7 @@ fn build_transfer_plan(
     snapshot: &Snapshot,
     layout: Option<&StorageState>,
     zones: &BTreeMap<SlotCategory, u32>,
+    enums: Option<&EnumCatalog>,
 ) -> Result<BuiltPlan, AppError> {
     if spec.indices.is_empty() {
         return Err(AppError::InvalidRequest("indices 不能为空".to_owned()));
@@ -1168,11 +1273,12 @@ fn build_transfer_plan(
                     kind_name(source_kind)
                 ))
             })?;
-        if !spec.include_locked && slot.slot_locked {
+        // 统一检查装备 Instance.locked 与非装备 slot_locked，避免跳过锁定格对装备失效。
+        if !spec.include_locked && slot.is_locked() {
             skipped_locked.push(*index);
             continue;
         }
-        let source_item = slot_plan_item(slot)?;
+        let source_item = slot_plan_item(slot, enums)?;
         // `plan_transfer` 对不可堆叠物品按整格数量生成单步，而 `plan_single_move` 仅允许每次 1 件；
         // 实机符文存在静态 max_stack=1 但格内 count=2 的情况，选为源格时必须提前拒绝以免中途 partial。
         // 仅检查所选源格，目标容器中已有此类格子不影响搬运到空格或合并。
@@ -1199,8 +1305,8 @@ fn build_transfer_plan(
             let items = target
                 .slots
                 .iter()
-                .map(slot_plan_item)
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|slot| destination_plan_item(slot, enums))
+                .collect();
             (
                 target.slot_count,
                 target.slot_count,
@@ -1229,8 +1335,8 @@ fn build_transfer_plan(
             let items = target
                 .slots
                 .iter()
-                .map(slot_plan_item)
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|slot| destination_plan_item(slot, enums))
+                .collect();
             let pages = layout
                 .pages
                 .iter()
@@ -1404,8 +1510,14 @@ impl App {
         } else {
             Some(self.backend.storage_state()?)
         };
-        let zones = self.inner().settings.storage.zones.clone();
-        let built = build_transfer_plan(spec, &snapshot, layout.as_ref(), &zones)?;
+        let (zones, enums) = {
+            let inner = self.inner();
+            (
+                inner.settings.storage.zones.clone(),
+                inner.enum_catalog.clone(),
+            )
+        };
+        let built = build_transfer_plan(spec, &snapshot, layout.as_ref(), &zones, enums.as_ref())?;
         Ok(json!({
             "direction": spec.direction,
             "move_direction": direction_label(move_direction_for(spec.direction)),
@@ -1446,15 +1558,18 @@ impl App {
         Ok(out)
     }
 
-    /// 本数据目录中是否已有一步以上成功并核对一致的仓库搬运（未缓存，直接查回执）。
+    /// 本数据目录中是否已有一步以上成功并核对一致的仓库搬运（结果缓存，不持锁扫盘）。
     fn transfer_done_before(&self) -> Result<bool, AppError> {
+        if let Some(done) = *lock(&self.transfer_done) {
+            return Ok(done);
+        }
         let mut before: Option<String> = None;
-        loop {
+        let done = 'scan: loop {
             let page = self
                 .store
                 .list_receipts(MAX_RECEIPT_LIMIT, before.as_deref())?;
             let Some(last) = page.last() else {
-                return Ok(false);
+                break false;
             };
             for file in &page {
                 let Ok(value) = &file.content else {
@@ -1463,11 +1578,13 @@ impl App {
                 if value["kind"] == TRANSFER_RECEIPT_KIND
                     && value["completed_steps"].as_u64().unwrap_or(0) > 0
                 {
-                    return Ok(true);
+                    break 'scan true;
                 }
             }
             before = Some(last.id.clone());
-        }
+        };
+        *lock(&self.transfer_done) = Some(done);
+        Ok(done)
     }
 
     /// `POST /api/v1/storage/transfer/execute`：预演复核 → 确认 → 存档备份 → 逐步搬运并核对 → 回执。
@@ -1506,23 +1623,34 @@ impl App {
         spec: TransferSpec,
         expected_plan_hash: &str,
     ) -> Result<Value, AppError> {
+        self.require_idle()?;
         let save = self.backend.save_state()?;
         let allow_online = self.inner().settings.writes.allow_online;
         if save.online && !allow_online {
             return Err(AppError::OnlineCharacter);
         }
 
-        // 全局执行前提在备份前检查；不通过时写一份 refused 回执（不动游戏、不建备份）。
-        let refusal_reason = if let Err(reason) = self.check_executor_ready() {
-            Some(reason)
-        } else if !self.drag_confirmed.load(Ordering::SeqCst) {
-            Some("本次会话尚未确认“没有在拖拽物品”（D-023）".to_owned())
-        } else if self.executor.mouse_left_down() {
-            Some("检测到鼠标左键正在按下，已取消搬运".to_owned())
-        } else {
-            None
+        // 全局执行前提在备份前检查（含 actions.moves 存在性）；不通过时写 refused 回执（不动游戏、不建备份）。
+        let refusal_reason = match self.check_executor_ready() {
+            Err(reason) => Some(reason),
+            Ok(ready) if ready.actions.moves.is_none() => {
+                Some("执行器规则 actions.json 缺少搬运条目（moves），无法执行搬运".to_owned())
+            }
+            Ok(_) if !self.drag_confirmed.load(Ordering::SeqCst) => {
+                Some("本次会话尚未确认“没有在拖拽物品”（D-023）".to_owned())
+            }
+            Ok(_) if self.executor.mouse_left_down() => {
+                Some("检测到鼠标左键正在按下，已取消搬运".to_owned())
+            }
+            Ok(_) => None,
         };
-        let zones = self.inner().settings.storage.zones.clone();
+        let (zones, enums) = {
+            let inner = self.inner();
+            (
+                inner.settings.storage.zones.clone(),
+                inner.enum_catalog.clone(),
+            )
+        };
         if let Some(reason) = refusal_reason {
             let id = self.store.new_receipt_id()?;
             let receipt = refused_transfer_receipt(id.clone(), &spec, &zones, reason.clone());
@@ -1538,12 +1666,13 @@ impl App {
         }
 
         let snapshot = self.backend.snapshot()?;
+        let initial_containers = Containers::from_snapshot(&snapshot).map_err(AppError::Game)?;
         let layout = if spec.direction == TransferDirection::Withdraw {
             None
         } else {
             Some(self.backend.storage_state()?)
         };
-        let built = build_transfer_plan(&spec, &snapshot, layout.as_ref(), &zones)?;
+        let built = build_transfer_plan(&spec, &snapshot, layout.as_ref(), &zones, enums.as_ref())?;
         let plan = built.plan;
         if plan.moves.is_empty() {
             return Err(AppError::InvalidRequest(
@@ -1562,7 +1691,14 @@ impl App {
 
         let receipt_id = self.store.new_receipt_id()?;
         let op = self.begin_with_receipt("storage", &receipt_id)?;
-        let result = self.run_storage_transfer(&spec, &zones, &plan, &computed_hash, &receipt_id);
+        let result = self.run_storage_transfer(
+            &spec,
+            &zones,
+            &plan,
+            &computed_hash,
+            &receipt_id,
+            initial_containers,
+        );
         match &result {
             Ok(value) => {
                 let summary = value["detail"]
@@ -1583,6 +1719,7 @@ impl App {
         plan: &TransferPlan,
         plan_hash_hex: &str,
         receipt_id: &str,
+        initial_containers: Containers,
     ) -> Result<Value, AppError> {
         let mut receipt =
             refused_transfer_receipt(receipt_id.to_owned(), spec, zones, String::new());
@@ -1631,6 +1768,7 @@ impl App {
         receipt["backup"] = backup;
 
         let proto_direction = move_direction_for(spec.direction);
+        let mut expected_before = initial_containers;
         let mut steps = Vec::new();
         let mut completed_steps = 0usize;
         let mut moved_count = 0u32;
@@ -1645,9 +1783,10 @@ impl App {
                 to: planned.to,
                 count: planned.count,
             };
-            let result = self.storage_move_blocking(move_spec);
-            let (outcome, verified, detail, step_ok) = match &result {
-                Ok(value) => {
+            let result =
+                self.storage_move_blocking_inner(move_spec, Some(&expected_before), false, None);
+            let (outcome, verified, detail, step_ok, next_containers) = match result {
+                Ok((value, after)) => {
                     let outcome = value["outcome"].as_str().unwrap_or("unknown").to_owned();
                     let verified = value["verified"]["state"]
                         .as_str()
@@ -1658,18 +1797,22 @@ impl App {
                         .or_else(|| value["verified"]["detail"].as_str())
                         .map(str::to_owned);
                     let ok = outcome == "ok" && verified == "ok";
-                    (outcome, verified, detail, ok)
+                    (outcome, verified, detail, ok, after)
                 }
                 Err(err) => (
                     "failed".to_owned(),
                     "unavailable".to_owned(),
                     Some(format!("单步执行失败：{err}")),
                     false,
+                    None,
                 ),
             };
             if step_ok {
                 completed_steps += 1;
                 moved_count = moved_count.saturating_add(planned.count);
+                if let Some(after) = next_containers {
+                    expected_before = after;
+                }
             }
             steps.push(json!({
                 "step": index,
@@ -1740,6 +1883,9 @@ impl App {
         receipt["finished_at"] = json!(deskrawl_adapt::time::now_rfc3339());
 
         self.store.write_receipt(receipt_id, &receipt)?;
+        if completed_steps > 0 {
+            *lock(&self.transfer_done) = Some(true);
+        }
         self.emit("receipt", json!({ "id": receipt_id }).to_string());
         self.log(
             "storage",
