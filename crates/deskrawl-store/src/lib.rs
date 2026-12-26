@@ -42,6 +42,7 @@ pub use action_log::{
     ActionLog, LogEntry, LogLevel, LogQuery, LogQueryResult, LogRecord, MAX_MESSAGE_CHARS,
     MAX_QUERY_LIMIT, REDACTED,
 };
+pub use atomic::write_json_atomic;
 pub use backup::{BackupInfo, BackupUsage};
 pub use data_dir::{APP_DIR_NAME, DATA_DIR_ENV, DataDir, DataDirLocation, DataDirSource, DataLock};
 pub use document::{DocumentFormat, DocumentKind, DocumentValue};

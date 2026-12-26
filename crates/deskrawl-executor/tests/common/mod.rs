@@ -9,6 +9,7 @@
     missing_docs
 )]
 
+pub mod m14_sim;
 pub mod managed_sim;
 
 use std::cell::Cell;
@@ -136,6 +137,7 @@ pub fn actions() -> ActionsFile {
         ],
         moves: None,
         managed: None,
+        m14: None,
         reads: Some(Reads {
             save_busy: SaveBusyRead {
                 class: class_ref("Fixture", "Archivist"),
@@ -537,6 +539,98 @@ impl Il2cppRuntime for FakeRuntime {
         self.managed
             .as_mut()
             .and_then(|sim| sim.string_new_ascii(text))
+    }
+
+    fn array_header_offsets(&mut self) -> Option<(u32, u32)> {
+        Some((0x18, 0x20))
+    }
+
+    fn field_offset_of(&mut self, field: FieldHandle) -> Option<u32> {
+        self.managed
+            .as_ref()
+            .and_then(|sim| sim.m14_field_offset(field))
+    }
+
+    fn read_f32(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<f32> {
+        self.managed
+            .as_ref()
+            .and_then(|sim| sim.m14_read_f32(object, field))
+    }
+
+    fn string_new_utf8(&mut self, text: &str) -> Option<ObjectHandle> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.m14_string_new_utf8(text))
+    }
+
+    fn read_string(&mut self, s: ObjectHandle) -> Option<String> {
+        self.managed
+            .as_ref()
+            .and_then(|sim| sim.strings.get(&s.0).cloned())
+    }
+
+    fn string_array_new(
+        &mut self,
+        method: &MethodInfo,
+        param_index: u32,
+        items: &[ObjectHandle],
+    ) -> Option<ObjectHandle> {
+        if param_index >= method.param_count {
+            return None;
+        }
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.m14_string_array_new(items))
+    }
+
+    fn dict_ref_entries(
+        &mut self,
+        dict: ObjectHandle,
+    ) -> Option<Vec<(ObjectHandle, ObjectHandle)>> {
+        self.managed
+            .as_ref()
+            .and_then(|sim| sim.m14_dict_entries(dict))
+    }
+
+    fn find_instance_field_by_type(
+        &mut self,
+        class: ClassHandle,
+        type_name: &str,
+    ) -> Option<FieldHandle> {
+        self.managed
+            .as_ref()
+            .and_then(|sim| sim.m14_find_field_by_type(class, type_name))
+    }
+
+    fn create_action3_delegate(
+        &mut self,
+        _method: &MethodInfo,
+        _cb_param_idx: u32,
+        channel: u32,
+        _kind: u32,
+        _layout: deskrawl_executor::bridge::Action3Layout,
+    ) -> Option<deskrawl_executor::DelegateRef> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.m14_create_delegate(channel, false, None))
+    }
+
+    fn create_predicate_delegate(
+        &mut self,
+        _method: &MethodInfo,
+        _cb_param_idx: u32,
+        channel: u32,
+        target_uid: &str,
+    ) -> Option<deskrawl_executor::DelegateRef> {
+        self.managed
+            .as_mut()
+            .and_then(|sim| sim.m14_create_delegate(channel, true, Some(target_uid)))
+    }
+
+    fn free_gc_handle(&mut self, gc_handle: usize) {
+        if let Some(sim) = self.managed.as_mut() {
+            sim.m14_free_gc(gc_handle);
+        }
     }
 }
 

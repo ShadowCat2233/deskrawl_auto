@@ -2,17 +2,20 @@
 
 use sha2::{Digest, Sha256};
 
+use serde::de::DeserializeOwned;
+
 use crate::layout::{
     LEN_RESERVED_180, MAGIC, MAP_ID_CAPACITY, OFF_ADAPTER_DIGEST, OFF_ARG, OFF_DEADLINE_MS,
     OFF_DONE_SEQ, OFF_EXPECTED_SIGNATURE, OFF_HOST_PID, OFF_KIND, OFF_MAGIC, OFF_MAP_ID,
     OFF_MAP_ID_LEN, OFF_PARAM_0, OFF_PARAM_1, OFF_PARAM_2, OFF_PARAM_3, OFF_PAYLOAD,
-    OFF_REQUEST_SEQ, OFF_RESERVED_44, OFF_RESERVED_180, OFF_RESPONSE, OFF_STATE, OFF_VERSION,
-    PAYLOAD_CAPACITY, PAYLOAD_MAX_JSON, PROTOCOL_VERSION, RESPONSE_END, SHM_SIZE, ShmBuf,
-    first_nonzero, read_u32, read_u64, write_u32, write_u64, zero,
+    OFF_REQUEST_SEQ, OFF_RESERVED_44, OFF_RESERVED_180, OFF_RESPONSE, OFF_RESULT_LEN, OFF_STATE,
+    OFF_VERSION, PAYLOAD_MAX_JSON, PROTOCOL_VERSION, RESPONSE_END, SHM_SIZE, ShmBuf, first_nonzero,
+    read_u32, read_u64, write_u32, write_u64, zero,
 };
 use crate::{
-    ArmPayload, Command, CommandKind, ManagedArmPayload, MoveDirection, ProtoError, Rarity,
-    Response,
+    ArmPayload, AuctionLocalRemoveParams, AuctionUploadParams, Command, CommandKind,
+    CubeTransmuteParams, LifeSkillLearnParams, M14ArmPayload, M14QueryKind, ManagedArmPayload,
+    MoveDirection, ProtoError, Rarity, Response, TalentAddPointParams,
 };
 
 /// 共享内存中的状态。
@@ -89,8 +92,23 @@ impl Request {
                 }
                 Some(json)
             }
-            _ => None,
+            Command::ArmM14(p) => {
+                let json = p.encode()?;
+                if adapter_digest(&p.adapter_id) != self.adapter_digest {
+                    return Err(ProtoError::AdapterDigestMismatch);
+                }
+                Some(json)
+            }
+            _ => self.command.m14_payload_json()?,
         };
+        if let Some(json) = &payload
+            && json.len() > PAYLOAD_MAX_JSON
+        {
+            return Err(ProtoError::PayloadTooLarge {
+                len: json.len(),
+                max: PAYLOAD_MAX_JSON,
+            });
+        }
         write_u32(buf, OFF_KIND, self.command.kind().code());
         write_u32(buf, OFF_ARG, self.command.arg());
         write_u32(buf, OFF_RESERVED_44, 0);
@@ -111,7 +129,7 @@ impl Request {
             buf[OFF_MAP_ID..OFF_MAP_ID + map_id.len()].copy_from_slice(map_id.as_bytes());
         }
         zero(buf, OFF_RESERVED_180, OFF_RESERVED_180 + LEN_RESERVED_180);
-        zero(buf, OFF_PAYLOAD, SHM_SIZE);
+        zero(buf, OFF_PAYLOAD, OFF_RESULT_LEN);
         if let Some(json) = payload {
             write_u32(buf, OFF_PAYLOAD, json.len() as u32);
             buf[OFF_PAYLOAD + 4..OFF_PAYLOAD + 4 + json.len()].copy_from_slice(&json);
@@ -226,6 +244,53 @@ impl Request {
                 slot_index: p[0],
             },
             CommandKind::SetAutoRun => Command::SetAutoRun { mode: p[0] },
+            CommandKind::ArmM14 => {
+                let payload = M14ArmPayload::decode(payload_slice(buf)?)?;
+                if adapter_digest(&payload.adapter_id) != adapter {
+                    return Err(ProtoError::AdapterDigestMismatch);
+                }
+                Command::ArmM14(payload)
+            }
+            CommandKind::M14Query => Command::M14Query {
+                kind: M14QueryKind::from_code(arg).ok_or(bad_arg)?,
+                channel: p[0],
+            },
+            CommandKind::CubeTransmute => {
+                let v: CubeTransmuteParams = decode_json_payload(buf)?;
+                Command::CubeTransmute {
+                    slots: v.slots,
+                    uids: v.uids,
+                }
+            }
+            CommandKind::AuctionUploadStart => {
+                let v: AuctionUploadParams = decode_json_payload(buf)?;
+                Command::AuctionUploadStart {
+                    slot_index: v.slot_index,
+                    uid: v.uid,
+                    instance_id: v.instance_id,
+                }
+            }
+            CommandKind::AuctionLocalRemove => {
+                let v: AuctionLocalRemoveParams = decode_json_payload(buf)?;
+                Command::AuctionLocalRemove {
+                    slot_index: v.slot_index,
+                    uid: v.uid,
+                }
+            }
+            CommandKind::TalentAddPoint => {
+                let v: TalentAddPointParams = decode_json_payload(buf)?;
+                Command::TalentAddPoint {
+                    key: v.key,
+                    max_points_cap: v.max_points_cap,
+                }
+            }
+            CommandKind::LifeSkillLearn => {
+                let v: LifeSkillLearnParams = decode_json_payload(buf)?;
+                Command::LifeSkillLearn {
+                    key: v.key,
+                    max_cost: v.max_cost,
+                }
+            }
         };
 
         // 规范字一致性：解码出的命令再编码必须还原同样的 arg / p0..p3 / map_id_len，
@@ -253,9 +318,8 @@ impl Request {
             )));
         }
 
-        if kind != CommandKind::Arm
-            && kind != CommandKind::ArmManaged
-            && let Some(offset) = first_nonzero(buf, OFF_PAYLOAD, PAYLOAD_CAPACITY)
+        if !kind.allows_payload()
+            && let Some(offset) = first_nonzero(buf, OFF_PAYLOAD, OFF_RESULT_LEN - OFF_PAYLOAD)
         {
             return Err(ProtoError::NonZeroPayload { offset });
         }
@@ -279,7 +343,7 @@ fn payload_slice(buf: &ShmBuf) -> Result<&[u8], ProtoError> {
     }
     let start = OFF_PAYLOAD + 4;
     let end = start + declared;
-    if let Some(offset) = first_nonzero(buf, end, SHM_SIZE - end) {
+    if let Some(offset) = first_nonzero(buf, end, OFF_RESULT_LEN - end) {
         return Err(ProtoError::NonZeroPayload { offset });
     }
     Ok(&buf[start..end])
@@ -291,6 +355,10 @@ fn decode_arm_payload(buf: &ShmBuf) -> Result<ArmPayload, ProtoError> {
 
 fn decode_managed_payload(buf: &ShmBuf) -> Result<ManagedArmPayload, ProtoError> {
     ManagedArmPayload::decode(payload_slice(buf)?)
+}
+
+fn decode_json_payload<T: DeserializeOwned>(buf: &ShmBuf) -> Result<T, ProtoError> {
+    serde_json::from_slice(payload_slice(buf)?).map_err(|e| ProtoError::PayloadJson(e.to_string()))
 }
 
 /// 整个共享内存块的解码结果。
@@ -353,13 +421,14 @@ impl Block {
         }
         if state != State::Done
             && let Some(offset) = first_nonzero(buf, OFF_RESPONSE, RESPONSE_END - OFF_RESPONSE)
+                .or_else(|| first_nonzero(buf, OFF_RESULT_LEN, SHM_SIZE - OFF_RESULT_LEN))
         {
             return Err(ProtoError::UnexpectedResponse { state, offset });
         }
         let request = if state == State::Idle {
-            // 空闲状态的请求区与载荷区必须全 0，保证解码结果能原样编码回去。
+            // 空闲状态的请求区、载荷区与结果区必须全 0，保证解码结果能原样编码回去。
             if let Some(offset) = first_nonzero(buf, OFF_ARG, OFF_PAYLOAD - OFF_ARG)
-                .or_else(|| first_nonzero(buf, OFF_PAYLOAD, PAYLOAD_CAPACITY))
+                .or_else(|| first_nonzero(buf, OFF_PAYLOAD, OFF_RESULT_LEN - OFF_PAYLOAD))
             {
                 return Err(ProtoError::IdleNotEmpty { offset });
             }
@@ -431,6 +500,7 @@ pub fn host_begin_at(
     }
     request.encode(buf)?;
     zero(buf, OFF_RESPONSE, RESPONSE_END);
+    zero(buf, OFF_RESULT_LEN, SHM_SIZE);
     write_u64(buf, OFF_REQUEST_SEQ, next_seq);
     write_u32(buf, OFF_STATE, State::Requested.code());
     Ok(next_seq)

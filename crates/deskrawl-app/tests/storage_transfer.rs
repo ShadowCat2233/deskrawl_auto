@@ -32,6 +32,8 @@ fn response(outcome: ProtoOutcome) -> Response {
         main_thread_ok: true,
         armed: true,
         managed_armed: false,
+        m14_armed: false,
+        result: None,
         callback_thread_id: 10,
         window_thread_id: 10,
         elapsed_us: 50,

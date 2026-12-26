@@ -24,13 +24,17 @@
 //! # Ok::<(), usize>(())
 //! ```
 
+pub mod auction;
 mod catalog;
 mod compile;
+pub mod cube_plan;
 mod error;
 mod eval;
 pub mod farm_stats;
+pub mod growth;
 mod item_catalog;
 pub mod market;
+pub mod merchant_plan;
 mod model;
 pub mod plan_preview;
 pub mod power;

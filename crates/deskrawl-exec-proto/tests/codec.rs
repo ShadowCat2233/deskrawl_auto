@@ -27,6 +27,8 @@ fn full_response() -> Response {
         main_thread_ok: true,
         armed: true,
         managed_armed: true,
+        m14_armed: true,
+        result: Some("{\"fixture\":true}".to_owned()),
         callback_thread_id: 0x1111,
         window_thread_id: 0x2222,
         elapsed_us: 345,
@@ -87,16 +89,20 @@ fn layout_offsets_match_spec_table() {
     for (actual, expected) in table {
         assert_eq!(actual, expected);
     }
-    assert_eq!(SHM_SIZE, 32768);
+    assert_eq!(SHM_SIZE, 65536);
     assert_eq!(LEN_RESERVED_180, 76);
     assert_eq!(MAP_ID_CAPACITY, 64);
     assert_eq!(LEN_MOVE_FIELDS, 16);
     assert_eq!(LEN_RESERVED_568, 456);
-    assert_eq!(PAYLOAD_CAPACITY, 31744);
-    assert_eq!(PAYLOAD_MAX_JSON, 31740);
+    assert_eq!(PAYLOAD_CAPACITY, 48128);
+    assert_eq!(PAYLOAD_MAX_JSON, 48124);
+    assert_eq!(RESULT_CAPACITY, 16384);
+    assert_eq!(RESULT_MAX_JSON, 16380);
+    assert_eq!(OFF_RESULT_LEN, 49152);
+    assert_eq!(OFF_RESULT_TEXT, 49156);
     assert_eq!(EXCEPTION_MAX_UNITS, 128);
     assert_eq!(&MAGIC, b"DKEXEC02");
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
 }
 
 #[test]
@@ -188,7 +194,7 @@ fn full_response_round_trips() {
     let buf = done_with(&response);
     assert_eq!(Response::decode(&buf).unwrap(), response);
     assert_eq!(read(&buf, OFF_COMPONENT_VERSION), (1 << 16) | (2 << 8) | 3);
-    assert_eq!(read(&buf, OFF_FLAGS), 0b1111);
+    assert_eq!(read(&buf, OFF_FLAGS), 0b111111);
 }
 
 #[test]
@@ -263,8 +269,8 @@ fn unsupported_version_is_rejected() {
     let mut buf = requested(Command::Probe);
     put_u32(&mut buf, OFF_VERSION, 1);
     assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(1)));
-    put_u32(&mut buf, OFF_VERSION, 4);
-    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(4)));
+    put_u32(&mut buf, OFF_VERSION, 3);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(3)));
     put_u32(&mut buf, OFF_VERSION, 2);
     assert_eq!(Block::decode(&buf), Err(ProtoError::UnsupportedVersion(2)));
 }
@@ -302,7 +308,7 @@ fn every_reserved_byte_must_be_zero() {
 
 #[test]
 fn unknown_kind_is_rejected() {
-    for kind in [20u32, 255, u32::MAX] {
+    for kind in [27u32, 255, u32::MAX] {
         let mut buf = requested(Command::Probe);
         put_u32(&mut buf, OFF_KIND, kind);
         assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownKind(kind)));
@@ -501,8 +507,8 @@ fn unknown_outcome_and_bad_reasons_are_rejected() {
 #[test]
 fn unknown_flag_bits_are_rejected() {
     let mut buf = done_with(&Response::with_outcome(Outcome::Ok));
-    put_u32(&mut buf, OFF_FLAGS, 1 << 4);
-    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownFlags(16)));
+    put_u32(&mut buf, OFF_FLAGS, 1 << 6);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownFlags(64)));
 }
 
 #[test]
@@ -586,11 +592,20 @@ fn declared_payload_length_is_bounded() {
 #[test]
 fn payload_bytes_after_json_must_be_zero() {
     let mut buf = requested(Command::Arm(arm_payload()));
-    buf[SHM_SIZE - 1] = 1;
+    buf[OFF_RESULT_LEN - 1] = 1;
     assert_eq!(
         Block::decode(&buf),
         Err(ProtoError::NonZeroPayload {
-            offset: SHM_SIZE - 1
+            offset: OFF_RESULT_LEN - 1
+        })
+    );
+    let mut result_dirty = requested(Command::Probe);
+    result_dirty[OFF_RESULT_LEN + 10] = 1;
+    assert_eq!(
+        Block::decode(&result_dirty),
+        Err(ProtoError::UnexpectedResponse {
+            state: State::Requested,
+            offset: OFF_RESULT_LEN + 10
         })
     );
     let mut probe = requested(Command::Probe);

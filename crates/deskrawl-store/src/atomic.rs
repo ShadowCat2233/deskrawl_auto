@@ -43,6 +43,18 @@ pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), StoreError
     result
 }
 
+/// 把 JSON 序列化为紧凑字节后用 `write_atomic` 原子替换目标文件；失败不改动旧文件。
+pub fn write_json_atomic<T: serde::Serialize + ?Sized>(
+    target: &Path,
+    value: &T,
+) -> Result<(), StoreError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| StoreError::Io {
+        path: target.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+    })?;
+    write_atomic(target, &bytes)
+}
+
 fn fill_and_replace(
     mut file: File,
     tmp: &Path,

@@ -10,9 +10,11 @@ use deskrawl_exec_proto::{
 };
 
 use crate::arm::{
-    ArmCheckError, check_entries, check_managed_payload, check_move_entries, check_payload,
-    check_reads,
+    ArmCheckError, check_entries, check_m14_payload, check_managed_payload, check_move_entries,
+    check_payload, check_reads,
 };
+use crate::bridge;
+use crate::m14::run_m14;
 use crate::managed::run_native;
 use crate::runtime::{Arg, Il2cppRuntime, InvokeResult, Platform, ReturnKind, Value};
 use crate::state::{ExecutorState, ThreadRecord};
@@ -151,13 +153,16 @@ pub fn handle_request(
     let response = match executed {
         Ok(r) => r,
         Err(payload) => {
-            // 执行到一半的状态不可信：清除全部启用状态，之后必须重新 Arm。
+            // 执行到一半的状态不可信：清除全部启用状态并关闭原生委托桥，之后必须重新 Arm。
+            bridge::release_all(rt);
             guard.0.armed = None;
             guard.0.managed = None;
+            guard.0.m14 = None;
             panic_response(&payload, guard.0.threads)
         }
     };
     if unload {
+        bridge::release_all(rt);
         guard.0.clear();
     }
     drop(guard);
@@ -317,6 +322,40 @@ fn execute(
                     }
                 }
             }
+            Command::ArmM14(payload) => {
+                if !threads.ok {
+                    Outcome::Refused(RefusedReason::ThreadMismatch)
+                } else {
+                    // 原子替换：完整核对通过才替换 state.m14；失败保持旧 M14 集合不变。
+                    match check_m14_payload(payload, request.adapter_digest, rt, platform) {
+                        Ok(set) => {
+                            state.m14 = Some(set);
+                            Outcome::Ok
+                        }
+                        Err(e) => {
+                            response.exception = Some(e.to_string());
+                            Outcome::Refused(RefusedReason::ArmCheckFailed)
+                        }
+                    }
+                }
+            }
+            Command::M14Query { .. }
+            | Command::CubeTransmute { .. }
+            | Command::AuctionUploadStart { .. }
+            | Command::AuctionLocalRemove { .. }
+            | Command::TalentAddPoint { .. }
+            | Command::LifeSkillLearn { .. } => match state.m14.clone() {
+                Some(set) => run_m14(
+                    &request.command,
+                    request.adapter_digest,
+                    rt,
+                    platform,
+                    &set,
+                    threads.ok,
+                    &mut response,
+                ),
+                None => Outcome::Refused(RefusedReason::NotArmed),
+            },
             // 卸载不调用游戏方法；状态由调用方在写响应前清除，映射在返回后释放。
             Command::Unload => Outcome::Ok,
             Command::MoveSlot {
@@ -351,6 +390,7 @@ fn execute(
     response.outcome = outcome;
     response.armed = state.armed.is_some() && !matches!(request.command, Command::Unload);
     response.managed_armed = state.managed.is_some() && !matches!(request.command, Command::Unload);
+    response.m14_armed = state.m14.is_some() && !matches!(request.command, Command::Unload);
     let elapsed = platform.monotonic_us().saturating_sub(started);
     response.elapsed_us = u32::try_from(elapsed).unwrap_or(u32::MAX);
     response
@@ -373,6 +413,19 @@ fn probe(
             Ok(set) => state.managed = Some(set),
             Err(_) => {
                 state.managed = None;
+                return Outcome::Refused(RefusedReason::ArmCheckFailed);
+            }
+        }
+    }
+    // M14 槽独立复核：存在时完整重核对，失败清除 M14 槽并释放桥资源。
+    if let Some(m) = state.m14.as_ref() {
+        let payload = m.payload.clone();
+        let digest = m.adapter_digest;
+        match check_m14_payload(&payload, digest, rt, platform) {
+            Ok(set) => state.m14 = Some(set),
+            Err(_) => {
+                state.m14 = None;
+                bridge::release_all(rt);
                 return Outcome::Refused(RefusedReason::ArmCheckFailed);
             }
         }

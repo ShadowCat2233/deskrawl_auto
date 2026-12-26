@@ -89,6 +89,7 @@ pub struct ManagedSim {
     pub invoke_log: Vec<InvokeRecord>,
     pub array_read_fail: bool,
     pub param2_ref_flag: Option<bool>,
+    pub m14: Box<super::m14_sim::M14SimState>,
 }
 
 impl ManagedSim {
@@ -153,6 +154,7 @@ impl ManagedSim {
             invoke_log: Vec::new(),
             array_read_fail: false,
             param2_ref_flag: None,
+            m14: Box::new(super::m14_sim::M14SimState::default()),
         };
 
         // 1. 8 个单例（声明类命名空间均为空字符串）。
@@ -552,6 +554,9 @@ impl ManagedSim {
     }
 
     pub fn param_is_reference(&mut self, method: MethodHandle, index: u32) -> bool {
+        if let Some(r) = self.m14_param_is_ref(method, index) {
+            return r;
+        }
         if let Some(key) = self.key_by_method_handle.get(&method.0) {
             let params = key.expected_params();
             if let Some(p) = params.get(index as usize) {
@@ -674,6 +679,9 @@ impl ManagedSim {
             ret,
         });
         let Some(key) = key else {
+            if let Some(m14_key) = self.m14.key_by_method.get(&m.handle.0).copied() {
+                return self.invoke_m14(m14_key, receiver, args, ret);
+            }
             return InvokeResult::ManagedException("非托管白名单方法被调用".to_owned());
         };
         if let Some(q) = self.scripts.get_mut(&key)
@@ -902,7 +910,7 @@ pub fn armed_world() -> World {
     w
 }
 
-fn c_ref(ns: &str, name: &str) -> ClassRef {
+pub fn c_ref(ns: &str, name: &str) -> ClassRef {
     ClassRef {
         image: IMAGE.to_owned(),
         namespace: ns.to_owned(),
@@ -910,7 +918,7 @@ fn c_ref(ns: &str, name: &str) -> ClassRef {
     }
 }
 
-fn register_class(rt: &mut FakeRuntime, cref: &ClassRef) -> ClassHandle {
+pub fn register_class(rt: &mut FakeRuntime, cref: &ClassRef) -> ClassHandle {
     if let Some(h) = rt
         .classes
         .get(&(

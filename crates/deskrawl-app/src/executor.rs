@@ -723,6 +723,8 @@ mod tests {
             main_thread_ok: true,
             armed: false,
             managed_armed: false,
+            m14_armed: false,
+            result: None,
             callback_thread_id: 1,
             window_thread_id: 1,
             elapsed_us: 1,

@@ -4,14 +4,14 @@
 //! 不使用任何结构体与字节之间的 `unsafe` 转换。常量是权威来源：规范表格与本模块不一致时以本模块为准，
 //! 并由编译期断言与单元测试保证各段首尾相接、不重叠、总长等于 [`SHM_SIZE`]。
 
-/// 共享内存总长（字节）：协议 v3 起为 32 KiB（页对齐的 8 页）。
-pub const SHM_SIZE: usize = 32768;
+/// 共享内存总长（字节）：协议 v4 起为 64 KiB（页对齐的 16 页）。
+pub const SHM_SIZE: usize = 65536;
 
 /// 魔数，位于偏移 0。
 pub const MAGIC: [u8; 8] = *b"DKEXEC02";
 
-/// 协议版本（3：M13 深度托管原生动作命令与通用参数/`map_id` 区）。
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 协议版本（4：M14 合成/成长/拍卖命令、JSON 参数载荷与独立结果区）。
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// 偏移 0，长 8：魔数 [`MAGIC`]。
 pub const OFF_MAGIC: usize = 0;
@@ -108,12 +108,21 @@ pub const LEN_RESERVED_568: usize = 456;
 /// 响应区终点（不含）。
 pub const RESPONSE_END: usize = 1024;
 
-/// 偏移 1024：载荷区起点；前 4 字节为 JSON 长度，其后为 UTF-8 JSON（仅 `Arm` 与 `ArmManaged` 使用）。
+/// 偏移 1024：载荷区起点；前 4 字节为 JSON 长度，其后为 UTF-8 JSON（`Arm`/`ArmManaged`/`ArmM14` 及 M14 参数命令使用）。
 pub const OFF_PAYLOAD: usize = 1024;
-/// 载荷区总长（含 4 字节长度前缀）。
-pub const PAYLOAD_CAPACITY: usize = SHM_SIZE - OFF_PAYLOAD;
+/// 载荷区总长（含 4 字节长度前缀）；终点为结果区长度字段起点。
+pub const PAYLOAD_CAPACITY: usize = OFF_RESULT_LEN - OFF_PAYLOAD;
 /// 载荷 JSON 的最大字节数（载荷区减去长度前缀）。
 pub const PAYLOAD_MAX_JSON: usize = PAYLOAD_CAPACITY - 4;
+
+/// 偏移 49152，长 4：结果 JSON 有效字节长度（0 或 `1..=RESULT_MAX_JSON`）。
+pub const OFF_RESULT_LEN: usize = 49152;
+/// 结果区总容量（含 4 字节长度前缀）。
+pub const RESULT_CAPACITY: usize = 16384;
+/// 偏移 49156：UTF-8 结果 JSON 文本缓冲起点。
+pub const OFF_RESULT_TEXT: usize = OFF_RESULT_LEN + 4;
+/// 结果 JSON 的最大字节数。
+pub const RESULT_MAX_JSON: usize = RESULT_CAPACITY - 4;
 
 /// 响应标志位 0：回调线程与窗口线程一致且是 IL2CPP 主线程。
 pub const FLAG_MAIN_THREAD_OK: u32 = 1 << 0;
@@ -123,9 +132,17 @@ pub const FLAG_EXCEPTION_PRESENT: u32 = 1 << 1;
 pub const FLAG_ARMED: u32 = 1 << 2;
 /// 响应标志位 3：M13 托管原生动作槽已启用（`ArmManaged` 成功且未卸载）。
 pub const FLAG_MANAGED_ARMED: u32 = 1 << 3;
+/// 响应标志位 4：结果区带有有效 UTF-8 JSON 文本。
+pub const FLAG_RESULT_PRESENT: u32 = 1 << 4;
+/// 响应标志位 5：M14 白名单槽已启用（`ArmM14` 成功且未卸载）。
+pub const FLAG_M14_ARMED: u32 = 1 << 5;
 /// 全部已定义的标志位；其余位必须为 0。
-pub const FLAGS_KNOWN: u32 =
-    FLAG_MAIN_THREAD_OK | FLAG_EXCEPTION_PRESENT | FLAG_ARMED | FLAG_MANAGED_ARMED;
+pub const FLAGS_KNOWN: u32 = FLAG_MAIN_THREAD_OK
+    | FLAG_EXCEPTION_PRESENT
+    | FLAG_ARMED
+    | FLAG_MANAGED_ARMED
+    | FLAG_RESULT_PRESENT
+    | FLAG_M14_ARMED;
 
 // 编译期核对各段首尾相接：任何偏移被误改都会在编译时失败，而不是在共享内存里悄悄错位。
 const _: () = {
@@ -165,7 +182,10 @@ const _: () = {
     assert!(OFF_RESERVED_568 == OFF_EXCEPTION_TEXT + EXCEPTION_MAX_UNITS * 2);
     assert!(RESPONSE_END == OFF_RESERVED_568 + LEN_RESERVED_568);
     assert!(OFF_PAYLOAD == RESPONSE_END);
-    assert!(OFF_PAYLOAD + PAYLOAD_CAPACITY == SHM_SIZE);
+    assert!(OFF_RESULT_TEXT == OFF_RESULT_LEN + 4);
+    assert!(OFF_RESULT_LEN == OFF_PAYLOAD + PAYLOAD_CAPACITY);
+    assert!(OFF_RESULT_LEN + RESULT_CAPACITY == SHM_SIZE);
+    assert!(RESULT_MAX_JSON + 4 == RESULT_CAPACITY);
 };
 
 /// 共享内存缓冲区。

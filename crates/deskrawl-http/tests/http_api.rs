@@ -476,6 +476,8 @@ fn scripts_avoid_html_injection_and_eval() {
         "view-settings.js",
         "view-receipts.js",
         "view-managed.js",
+        "view-m14.js",
+        "m14-logic.js",
         "managed.js",
         "writes.js",
     ] {

@@ -30,6 +30,13 @@ use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
 mod farm;
 pub use farm::FarmQuery;
+mod m14;
+pub use m14::{CubePendingRecord, M14_DEFAULT_CUBE_VERIFY_MS, M14_RISK_TEXT};
+mod m14b;
+pub use m14b::{
+    M14AssetLite, M14BoxFuture, M14ListingLite, M14SellError, M14SellOutcome, M14SteamApi,
+    M14WalletLite,
+};
 mod managed;
 mod native;
 mod steam;
@@ -269,6 +276,9 @@ pub struct App {
     farm_sampler_started: AtomicBool,
     /// M13 长驻原生执行器会话缓存（`App::begin("executor")` 串行化下复用）。
     native_session: Mutex<native::NativeSessionCache>,
+    m14_cache: Mutex<m14::M14HostCache>,
+    m14b_cache: Mutex<m14b::M14bHostCache>,
+    m14_steam_gateway: Mutex<Option<Arc<dyn m14b::M14SteamApi>>>,
     /// M13 原生观察用枚举常量表与地图 5 秒 TTL 缓存（独立锁，避免被 `send` 阻塞）。
     native_meta: Mutex<native::NativeMetaCache>,
 }
@@ -452,6 +462,9 @@ impl App {
             farm: Mutex::new(farm_state),
             farm_sampler_started: AtomicBool::new(false),
             native_session: Mutex::new(native::NativeSessionCache::default()),
+            m14_cache: Mutex::new(m14::M14HostCache::default()),
+            m14b_cache: Mutex::new(m14b::M14bHostCache::default()),
+            m14_steam_gateway: Mutex::new(None),
             native_meta: Mutex::new(native::NativeMetaCache::default()),
         }))
     }

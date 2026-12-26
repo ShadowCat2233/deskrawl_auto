@@ -35,6 +35,7 @@ fn equipped() -> CharacterEquipment {
         primary_stat: Some(0),
         primary_stat_name: Some("Strength".to_owned()),
         level: Some(10),
+        gold: None,
         max_hp: Some(220),
         current_hp: Some(200),
         max_mana: Some(100),

@@ -116,6 +116,38 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/auction/start", post(auction_start))
         .route("/auction/state", get(auction_state))
         .route("/auction/cancel", post(auction_cancel))
+        .route("/m14/overview", get(m14_overview))
+        .route(
+            "/m14/settings",
+            put(m14_settings_post).post(m14_settings_post),
+        )
+        .route("/m14/cube/run", post(m14_cube_run))
+        .route("/m14/growth/run", post(m14_growth_run))
+        .route("/m14/pending/clear", post(m14_pending_clear))
+        .route(
+            "/m14/merchant/plan",
+            get(m14_merchant_plan_get).post(m14_merchant_plan_post),
+        )
+        .route("/m14/auction/status", get(m14_auction_status))
+        .route(
+            "/m14/auction/settings",
+            get(m14_auction_status)
+                .put(m14_settings_post)
+                .post(m14_settings_post),
+        )
+        .route("/m14/auction/run", post(m14_auction_run))
+        .route(
+            "/m14/manual-auction/preview",
+            post(m14_manual_auction_preview),
+        )
+        .route(
+            "/m14/manual-auction/submit",
+            post(m14_manual_auction_submit),
+        )
+        .route(
+            "/m14/manual-auction/cancel",
+            post(m14_manual_auction_cancel),
+        )
         .with_state(app)
 }
 
@@ -1224,4 +1256,151 @@ async fn update_install(State(app): AppState, body: Bytes) -> ApiResult {
         ));
     }
     accepted(&app.start_update_install()?)
+}
+
+// ---- M14（合成 / 成长预设 / 神秘商人规划 / 拍卖上传） ----
+
+async fn m14_overview(State(app): AppState, uri: Uri) -> ApiResult {
+    let refresh = flag_query(&uri, "refresh")?;
+    let value = tokio::task::spawn_blocking(move || app.m14_overview(refresh))
+        .await
+        .map_err(|e| AppError::Internal(format!("M14 overview 任务异常：{e}")))??;
+    ok(&value)
+}
+
+async fn m14_settings_post(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let confirm_risk = match map.get("confirm_risk") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| AppError::InvalidRequest("confirm_risk 应为布尔值".to_owned()))?,
+    };
+    let patch = match map.get("settings") {
+        Some(Value::Object(obj)) => Value::Object(obj.clone()),
+        Some(_) => {
+            return Err(AppError::InvalidRequest(
+                "settings 应为 JSON 对象".to_owned(),
+            ));
+        }
+        None => {
+            let mut m = map.clone();
+            m.remove("confirm_risk");
+            Value::Object(m)
+        }
+    };
+    ok(&app.m14_update_settings(&patch, confirm_risk).await?)
+}
+
+async fn m14_cube_run(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let kind_str = string(&map, "kind")?;
+    let kind = match kind_str {
+        "gem" => deskrawl_core::cube_plan::CubeKind::Gem,
+        "rune" => deskrawl_core::cube_plan::CubeKind::Rune,
+        "equip" => deskrawl_core::cube_plan::CubeKind::Equip,
+        _ => {
+            return Err(AppError::InvalidRequest(
+                "kind 只能为 gem / rune / equip".to_owned(),
+            ));
+        }
+    };
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_batches = optional_u32(&map, "max_batches")?.unwrap_or(1);
+    let target_from = optional_string(&map, "target_from")?.map(str::to_owned);
+    let extra_keep_uids = match map.get("force_keep_uids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => string_list(&map, "force_keep_uids")?,
+    };
+    let verify_window_ms = map
+        .get("verify_window_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::M14_DEFAULT_CUBE_VERIFY_MS);
+    let value = tokio::task::spawn_blocking(move || {
+        app.m14_cube_run(
+            kind,
+            max_batches,
+            confirm_risk,
+            target_from,
+            extra_keep_uids,
+            verify_window_ms,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("M14 cube run 任务异常：{e}")))??;
+    ok(&value)
+}
+
+async fn m14_growth_run(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let scope = string(&map, "scope")?.to_owned();
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let class_key = optional_string(&map, "class_key")?.map(str::to_owned);
+    let value =
+        tokio::task::spawn_blocking(move || app.m14_growth_run(&scope, confirm_risk, class_key))
+            .await
+            .map_err(|e| AppError::Internal(format!("M14 growth run 任务异常：{e}")))??;
+    ok(&value)
+}
+
+async fn m14_pending_clear(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let kind = optional_string(&map, "kind")?.unwrap_or("cube").to_owned();
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let value = tokio::task::spawn_blocking(move || app.m14_pending_clear(&kind, confirm_risk))
+        .await
+        .map_err(|e| AppError::Internal(format!("M14 pending clear 任务异常：{e}")))??;
+    ok(&value)
+}
+
+async fn m14_merchant_plan_get(State(app): AppState) -> ApiResult {
+    let value = tokio::task::spawn_blocking(move || app.m14_merchant_plan(&json!({})))
+        .await
+        .map_err(|e| AppError::Internal(format!("M14 merchant plan 任务异常：{e}")))??;
+    ok(&value)
+}
+
+async fn m14_merchant_plan_post(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let body_val = Value::Object(map);
+    let value = tokio::task::spawn_blocking(move || app.m14_merchant_plan(&body_val))
+        .await
+        .map_err(|e| AppError::Internal(format!("M14 merchant plan 任务异常：{e}")))??;
+    ok(&value)
+}
+
+async fn m14_auction_status(State(app): AppState) -> ApiResult {
+    let value = tokio::task::spawn_blocking(move || app.m14_auction_status())
+        .await
+        .map_err(|e| AppError::Internal(format!("M14 auction status 任务异常：{e}")))??;
+    ok(&value)
+}
+
+async fn m14_auction_run(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    ok(&app.m14_auction_run(&Value::Object(map)).await?)
+}
+
+async fn m14_manual_auction_preview(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    ok(&app.m14_manual_auction_preview(&Value::Object(map)).await?)
+}
+
+async fn m14_manual_auction_submit(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    ok(&app.m14_manual_auction_submit(&Value::Object(map)).await?)
+}
+
+async fn m14_manual_auction_cancel(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    ok(&app.m14_manual_auction_cancel(&Value::Object(map))?)
 }

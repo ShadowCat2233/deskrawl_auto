@@ -657,6 +657,8 @@ name = "deskrawl-executor"
 version = "0.2.0"
 dependencies = [
  "deskrawl-exec-proto",
+ "serde",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

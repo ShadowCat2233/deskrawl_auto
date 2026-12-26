@@ -1,6 +1,6 @@
 //! deskrawl_auto 进程内执行器的协议（`docs/executor-spec.md` 第 3 节）。
 //!
-//! 宿主（`deskrawl_auto`）与进程内组件经一块 32 KiB（`SHM_SIZE = 32768`）的命名共享内存一问一答：
+//! 宿主（`deskrawl_auto`）与进程内组件经一块 64 KiB（`SHM_SIZE = 65536`）的命名共享内存一问一答：
 //!
 //! - [`layout`]：共享内存布局，偏移常量是权威定义；
 //! - [`Request`]、[`Response`]、[`Block`]：定长小端编解码，解码对任何输入都不 panic；
@@ -42,6 +42,7 @@ mod command;
 mod digest;
 mod error;
 pub mod layout;
+mod m14;
 mod managed;
 mod response;
 mod signature;
@@ -56,13 +57,22 @@ pub use block::{
     Block, Claimed, Request, State, adapter_digest, component_claim, component_respond, host_begin,
     host_begin_at, host_cancel, host_init,
 };
-pub use command::{Command, CommandKind, MoveDirection, Rarity, validate_map_id};
+pub use command::{
+    AuctionLocalRemoveParams, AuctionUploadParams, Command, CommandKind, CubeTransmuteParams,
+    LifeSkillLearnParams, M14QueryKind, MoveDirection, Rarity, TalentAddPointParams,
+    validate_map_id,
+};
 pub use digest::{CODE_DIGEST_HEX_LEN, CODE_DIGEST_LEN, code_digest_hex};
 pub use error::{ActionsError, ProtoError};
 pub use layout::{
     LEN_MOVE_FIELDS, LEN_PARAM_WORDS, LEN_RESERVED_180, MAGIC, MAP_ID_CAPACITY, OFF_MAP_ID,
     OFF_MAP_ID_LEN, OFF_MOVE_COUNT, OFF_MOVE_DIR, OFF_MOVE_FROM, OFF_MOVE_TO, OFF_PARAM_0,
-    OFF_PARAM_1, OFF_PARAM_2, OFF_PARAM_3, OFF_RESERVED_180, PROTOCOL_VERSION, SHM_SIZE, ShmBuf,
+    OFF_PARAM_1, OFF_PARAM_2, OFF_PARAM_3, OFF_RESERVED_180, OFF_RESULT_LEN, OFF_RESULT_TEXT,
+    PROTOCOL_VERSION, RESULT_CAPACITY, RESULT_MAX_JSON, SHM_SIZE, ShmBuf,
+};
+pub use m14::{
+    M14Actions, M14ArmPayload, M14Constants, M14FieldSpec, M14MethodKey, M14SingletonKey,
+    m14_field_specs, validate_m14, validate_m14_method_sig,
 };
 pub use managed::{
     FieldKey, ManagedActions, ManagedArmPayload, ManagedConstants, ManagedFieldRead, ManagedKey,

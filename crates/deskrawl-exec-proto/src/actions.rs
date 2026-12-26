@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::PAYLOAD_MAX_JSON;
+use crate::m14::{M14Actions, M14MethodKey, validate_m14};
 use crate::managed::{ManagedActions, ManagedKey, validate_managed};
 use crate::{ActionsError, ProtoError};
 
@@ -264,6 +265,9 @@ pub struct ActionsFile {
     /// M13 深度托管原生动作白名单与只读字段表（可选；存在时随 `ActionsFile::validate` 一起校验）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed: Option<ManagedActions>,
+    /// M14 独立白名单段（可选；存在时随 `ActionsFile::validate` 一起校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m14: Option<M14Actions>,
 }
 
 impl ActionsFile {
@@ -290,12 +294,20 @@ impl ActionsFile {
         if let Some(managed) = &self.managed {
             validate_managed(managed)?;
         }
+        if let Some(m14) = &self.m14 {
+            validate_m14(m14)?;
+        }
         Ok(())
     }
 
     /// 按逻辑键取托管白名单方法条目。
     pub fn managed_entry(&self, key: ManagedKey) -> Option<&ExecutorEntry> {
         self.managed.as_ref()?.method_entry(key)
+    }
+
+    /// 按逻辑键取 M14 白名单方法条目。
+    pub fn m14_entry(&self, key: M14MethodKey) -> Option<&ExecutorEntry> {
+        self.m14.as_ref()?.method_entry(key)
     }
 
     /// 按逻辑名取条目。

@@ -534,3 +534,19 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 ### 16.3 `POST /api/v1/farm/calibration/reset`
 
 清空内存中全部校准样本并重置当前局计时，立即把空 `records` 写回 `runtime/map_efficiency.json`（绑定当前物品目录的 `metadata_sha256`/`game_build` 指纹）。不要求连接游戏。返回完整 `overview` JSON。
+
+## 17. M14 合成、成长预设、神秘商人规划与拍卖联动（M14a / M14b）
+
+挂于 `/api/v1/m14/...`。配置存于 `settings.m14`（`deny_unknown_fields`），所有写开关默认 `false`，拍卖 `auction_allowed_categories` 默认 `[]`。风险确认文案包含：「合成概率失败会消耗材料，且产出不保留强化、词条与孔位；每次真实写入前会自动完整备份存档目录」。日志与 pending 文件位于 `<数据目录>/runtime/` 与 `<数据目录>/runtime/auction/`（不入仓库、不写游戏派生数据到项目目录）。
+
+- `GET /m14/overview?refresh=0|1` → `{ settings, risk_text, execution_mode_merchant: "plan_only", connected, actions_m14_available, gates, pending: {state:"absent"|"present"|"corrupted",...}, recipes, recipes_error, talent_state, life_skill_state, merchant_state, state_error }`。`refresh=1` 时经 `M14Query::CubeRecipes` 重新拉取只读配方并做内存缓存。
+- `PUT` / `POST /m14/settings`（`PUT`/`POST /m14/auction/settings` 等价，均可用于 M14b 开关与名单）：请求 `{ settings: {部分字段}, confirm_risk }`（也接受把 M14 字段与 `confirm_risk` 平铺在顶层）。任一风险开关 `false→true` 或 `merchant_enabled` 开启时 `confirm_risk` 必须为 `true`，否则 `400 invalid_request`；未知字段返回 400。关闭 `auction_upload_enabled` 会自动把 `steam_auto_sell_enabled` 置 `false`；开启 `steam_auto_sell_enabled` 要求上传同时开启、Steam 会话有效、游戏账号与 Steam 账号一致，且先成功落盘初始库存基线，否则拒绝。
+- `POST /m14/cube/run`：`{ kind: "gem"|"rune"|"equip", confirm_risk: true, max_batches?: 1..=10, target_from?: string, force_keep_uids?: string[], verify_window_ms?: 0..=120000 }`。要求对应类别开关已开启且 `confirm_risk: true`。每批顺序：运行时门 → **先完整备份存档**（失败 `409 conflict` 且不装钩子/不投递）→ 原子写 `m14-cube-pending.json` → 单次投递 `CubeTransmute`（claim 5s / done 10s）。`NotClaimed` 或前置 `Refused` 安全删 pending；超时/Unknown/异步在途只轮询 `AsyncPoll(1)` 与背包快照，绝不重发；未闭环 pending 存在时再次 `/run` 只核验旧记录拒绝叠加（`status: "pending_unresolved"` 或 `"recovered_previous"`）；损坏 pending 返回 `409` 且不覆盖。
+- `POST /m14/growth/run`：`{ scope: "talent"|"life_skill", confirm_risk: true, class_key?: string }`。要求对应成长开关开启。天赋只加不减（`talent_plan[class_key]` 中 key 重复次数为目标点数，缺省 `class_key` 按 `hero_<hero_class>` 回退 `default`），生活技能严格核对 `gold >= cost + reserve_gold`（`gold` 不可读返回 409 拒绝写入）。每次单步写前独立完整备份并重读实时 `can_add`/`can_learn` 与价格，任一步非预期立即停止（最多 70 步/次）。
+- `POST /m14/pending/clear`：`{ kind: "cube", confirm_risk: true }` → `{ cleared, intent_id?, ... }`。仅当只读快照确认 9 件材料全部仍在背包才清除；任一材料消失返回 `409 conflict` 并提示走自动只读核验。
+- `GET` / `POST /m14/merchant/plan`：只读规划，返回恒含 `execution_mode: "plan_only"` 的 `merchant_plan` 结果（`status`：`ok`/`not_triggered`/`need_tidy`/`rejected`、容量、触发线、保留线、批次列表 `batches`（每批 ≤10 件）与原因）。`shards`/`relic_tier`/`unlocked`/`quotes` 可由请求指定，报价未指定时读取只读 `MerchantState`。不发送任何原生购买请求。
+- `GET /m14/auction/status` → 上传/出售开关与名单、三层日志未闭环计数、`frozen` 与 `frozen_reason`（日志损坏时为 `true`）、`baseline_age_ms`、缓存的服务器拍卖列表、当前背包候选七类归属与 `eligible`/`skipped_reason`、Steam 状态摘要。
+- `POST /m14/auction/run`：`{ confirm_risk?: bool, max_items?: 1..=8, verify_rounds?: 1..=45, verify_interval_ms?: 0..=2000 }`。自动循环要求 `auction_upload_enabled: true`；单次手动执行可用 `confirm_risk: true` 授权，但绝不放开空七类名单或强制保留名单。开始时先只读恢复核验旧 pending（`local_remove_attempted` 已 true 的记录绝不重调移除）；恢复后仍有未闭环记录（`blocked_by_open_pending > 0`）则不发起新的自动上传。每件上传前独立备份并先落 `intent` 记录。
+- `POST /m14/manual-auction/preview`：`{ slots: [背包下标整数 | {container:"inventory"|"storage", index}], also_sell_steam: bool, ttl_ms?: 0..=60000 }`。不读取也不修改自动开关/七类名单/强制保留名单；仍要求主城、托管暂停、排除穿戴与原生不可交易物品（不改锁定）。仓库项返回 `need_retrieve_from_storage: true` 与先取回提示且不进入可提交集。`also_sell_steam: true` 时先核验 Steam 会话/账号与行情报价，核验失效直接拒绝预览（400），绝不静默改成 `false`。返回服务端保存的 `preview_id` 与物品明细（含 `expires_at_ms`）。
+- `POST /m14/manual-auction/submit`：`{ preview_id, confirm_risk: true, verify_rounds?, verify_interval_ms? }`。校验预览存在、未过期（60 秒）、未取消、账号指纹一致并先完整备份；逐件复核当前背包 uid/instance_id 与可交易性（变化则跳过该件不影响其余件），以 `consumed_uids` 防同一预览重复提交；执行途中 Steam 核验失效立即中止后续同时出售（不静默降级为纯游戏上传）。已发送请求只走三层日志核验。
+- `POST /m14/manual-auction/cancel`：`{ preview_id }` → `{ cancelled: true, stopped_unsubmitted, note }`。仅停止后续未提交批次；已发送的请求继续由三层日志只核验，不强行撤销已上服务器挂牌。

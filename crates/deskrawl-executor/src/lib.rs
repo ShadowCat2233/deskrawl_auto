@@ -14,31 +14,33 @@
 //! `panic = "unwind"`，见 `docs/architecture.md`）。
 
 mod arm;
+pub mod bridge;
 mod handler;
+mod m14;
 mod managed;
 pub mod runtime;
 mod state;
 mod sys;
 
 pub use arm::{
-    ArmCheckError, ManagedArmError, MoveCheckError, check_entries, check_managed_payload,
-    check_move_entries, check_payload, check_reads,
+    ArmCheckError, ManagedArmError, MoveCheckError, check_entries, check_m14_payload,
+    check_managed_payload, check_move_entries, check_payload, check_reads,
 };
 pub use handler::{COMPONENT_VERSION, HandleReport, SkipReason, handle_request};
 pub use runtime::{
-    Arg, ClassHandle, FieldHandle, Il2cppRuntime, InvokeResult, ManagedObject, MethodHandle,
-    MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind, SaveBusyRule, StaticFieldRead,
-    Value,
+    Arg, ClassHandle, DelegateRef, FieldHandle, Il2cppRuntime, InvokeResult, ManagedObject,
+    MethodHandle, MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind, SaveBusyRule,
+    StaticFieldRead, Value,
 };
 pub use state::{
-    ArmedSet, ExecutorState, ManagedArmedSet, ReentryFlag, ReentryToken, ResolvedEntry,
-    ResolvedManagedField, ResolvedManagedMethod, ResolvedManagedSingleton, ResolvedMove,
-    ResolvedReceiver, ThreadRecord,
+    ArmedSet, ExecutorState, M14ArmedSet, ManagedArmedSet, ReentryFlag, ReentryToken,
+    ResolvedEntry, ResolvedM14Field, ResolvedM14Method, ResolvedM14Singleton, ResolvedManagedField,
+    ResolvedManagedMethod, ResolvedManagedSingleton, ResolvedMove, ResolvedReceiver, ThreadRecord,
 };
 pub use sys::{deskrawl_executor_hook_proc, deskrawl_executor_version};
 
 /// 注册窗口消息的名称；名称含协议版本，协议升级后新旧组件不会响应对方的消息。
-pub const HOOK_MESSAGE_NAME: &str = "deskrawl_auto.executor.v3";
+pub const HOOK_MESSAGE_NAME: &str = "deskrawl_auto.executor.v4";
 
 /// 共享内存名称前缀，后接宿主进程编号。
 pub const SHM_NAME_PREFIX: &str = "Local\\deskrawl_auto.executor.";

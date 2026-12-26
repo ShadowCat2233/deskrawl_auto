@@ -295,7 +295,7 @@ impl App {
         }
     }
 
-    fn steam_session(&self) -> Result<SteamSession, AppError> {
+    pub(super) fn steam_session(&self) -> Result<SteamSession, AppError> {
         self.steam()
             .session
             .clone()
@@ -325,7 +325,7 @@ impl App {
         self.publish_steam();
     }
 
-    async fn steam_app_id(&self) -> Result<u32, AppError> {
+    pub(super) async fn steam_app_id(&self) -> Result<u32, AppError> {
         let backend = Arc::clone(&self.backend);
         blocking(move || Ok(backend.steam_app_id()))
             .await?
@@ -338,7 +338,7 @@ impl App {
 
     /// 核对 Steam 登录账号与当前运行游戏账号一致性（M10c）。
     /// 返回 `(status, detail)`：`status` 为 `"match"` / `"mismatch"` / `"unchecked"`。
-    fn account_match_status(&self) -> (&'static str, String) {
+    pub(super) fn account_match_status(&self) -> (&'static str, String) {
         let steam_id = self
             .steam()
             .session

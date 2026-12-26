@@ -99,6 +99,15 @@ pub enum Value {
     Object(ObjectHandle),
 }
 
+/// 自建原生委托的对象句柄与保活它的 GC 句柄（`gc_handle` 由桥状态表统一释放）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelegateRef {
+    /// 委托托管对象句柄（作为 `Arg::Ref` 传给宿主方法）。
+    pub object: ObjectHandle,
+    /// `il2cpp_gchandle_new` 返回的非 0 句柄。
+    pub gc_handle: usize,
+}
+
 /// 一次调用的结果。原生错误无法捕获，不在此列。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvokeResult {
@@ -232,6 +241,73 @@ pub trait Il2cppRuntime {
     fn is_vm_thread(&mut self) -> bool;
     /// `il2cpp_thread_current()` 非空。
     fn thread_attached(&mut self) -> bool;
+    /// 引用数组对象头内长度字段字节偏移与元素区起始字节偏移。
+    fn array_header_offsets(&mut self) -> Option<(u32, u32)> {
+        None
+    }
+    /// 字段在所属对象内的字节偏移（仅非静态字段；`il2cpp_field_get_offset`）。
+    fn field_offset_of(&mut self, _field: FieldHandle) -> Option<u32> {
+        None
+    }
+    /// 读取 `System.Single`（4 字节浮点）实例字段。
+    fn read_f32(&mut self, _object: ObjectHandle, _field: FieldHandle) -> Option<f32> {
+        None
+    }
+    /// 构造任意非空 UTF-8 托管字符串（内部白名单方法用，不受 `string_new_ascii` 字符集限制）。
+    fn string_new_utf8(&mut self, _text: &str) -> Option<ObjectHandle> {
+        None
+    }
+    /// 读取托管 `System.String` 文本；null 或读取失败返回 `None`（空字符串返回 `Some("")`）。
+    fn read_string(&mut self, _s: ObjectHandle) -> Option<String> {
+        None
+    }
+    /// 按方法第 `param_index` 个参数声明的 `String[]` 类型创建字符串数组并填入元素。
+    fn string_array_new(
+        &mut self,
+        _method: &MethodInfo,
+        _param_index: u32,
+        _items: &[ObjectHandle],
+    ) -> Option<ObjectHandle> {
+        None
+    }
+    /// 枚举 `Dictionary<string, T>`（T 为引用类型）的键值对引用句柄；最多返回 2048 项。
+    fn dict_ref_entries(
+        &mut self,
+        _dict: ObjectHandle,
+    ) -> Option<Vec<(ObjectHandle, ObjectHandle)>> {
+        None
+    }
+    /// 在类自身声明的非静态字段中按运行时字段类型全名找唯一字段句柄。
+    fn find_instance_field_by_type(
+        &mut self,
+        _class: ClassHandle,
+        _type_name: &str,
+    ) -> Option<FieldHandle> {
+        None
+    }
+    /// 为宿主方法第 `cb_param_idx` 个参数创建闭合 `Action<Boolean,T2,T3>` 原生委托并绑定异步通道。
+    fn create_action3_delegate(
+        &mut self,
+        _method: &MethodInfo,
+        _cb_param_idx: u32,
+        _channel: u32,
+        _kind: u32,
+        _layout: crate::bridge::Action3Layout,
+    ) -> Option<DelegateRef> {
+        None
+    }
+    /// 为宿主方法第 `cb_param_idx` 个参数创建闭合 `Func<String,Boolean>` 谓词委托并绑定目标 UID。
+    fn create_predicate_delegate(
+        &mut self,
+        _method: &MethodInfo,
+        _cb_param_idx: u32,
+        _channel: u32,
+        _target_uid: &str,
+    ) -> Option<DelegateRef> {
+        None
+    }
+    /// 释放 `il2cpp_gchandle_new` 返回的强引用 GC 句柄。
+    fn free_gc_handle(&mut self, _gc_handle: usize) {}
     /// 按 `Arm` 时核对过的规则读取存档系统“忙”标志；单例为空、原生对象已销毁或读取失败时为
     /// `None`（调用方视为“不能确认不忙”而拒绝）。
     ///

@@ -45,10 +45,10 @@ fn encode_err(command: Command) -> ProtoError {
 }
 
 #[test]
-fn v3_layout_and_constants_are_exact() {
-    assert_eq!(SHM_SIZE, 32768);
+fn v4_layout_and_constants_are_exact() {
+    assert_eq!(SHM_SIZE, 65536);
     assert_eq!(&MAGIC, b"DKEXEC02");
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
     assert_eq!(OFF_PARAM_0, 96);
     assert_eq!(OFF_PARAM_1, 100);
     assert_eq!(OFF_PARAM_2, 104);
@@ -62,11 +62,18 @@ fn v3_layout_and_constants_are_exact() {
     assert_eq!(OFF_RESERVED_180 + 76, OFF_RESPONSE);
     assert_eq!(OFF_RESPONSE, 256);
     assert_eq!(OFF_PAYLOAD, 1024);
-    assert_eq!(PAYLOAD_CAPACITY, 31744);
-    assert_eq!(PAYLOAD_MAX_JSON, 31740);
-    assert_eq!(OFF_PAYLOAD + PAYLOAD_CAPACITY, SHM_SIZE);
+    assert_eq!(PAYLOAD_CAPACITY, 48128);
+    assert_eq!(PAYLOAD_MAX_JSON, 48124);
+    assert_eq!(OFF_PAYLOAD + PAYLOAD_CAPACITY, OFF_RESULT_LEN);
+    assert_eq!(OFF_RESULT_LEN, 49152);
+    assert_eq!(OFF_RESULT_TEXT, 49156);
+    assert_eq!(RESULT_CAPACITY, 16384);
+    assert_eq!(RESULT_MAX_JSON, 16380);
+    assert_eq!(OFF_RESULT_LEN + RESULT_CAPACITY, SHM_SIZE);
     assert_eq!(FLAG_MANAGED_ARMED, 1 << 3);
-    assert_eq!(FLAGS_KNOWN, 0b1111);
+    assert_eq!(FLAG_RESULT_PRESENT, 1 << 4);
+    assert_eq!(FLAG_M14_ARMED, 1 << 5);
+    assert_eq!(FLAGS_KNOWN, 0b111111);
 }
 
 #[test]
@@ -84,12 +91,19 @@ fn command_kind_codes_8_to_18_are_contiguous_and_unique() {
         (17, CommandKind::RecoverDeath),
         (18, CommandKind::ReconnectSlot),
         (19, CommandKind::SetAutoRun),
+        (20, CommandKind::ArmM14),
+        (21, CommandKind::M14Query),
+        (22, CommandKind::CubeTransmute),
+        (23, CommandKind::AuctionUploadStart),
+        (24, CommandKind::AuctionLocalRemove),
+        (25, CommandKind::TalentAddPoint),
+        (26, CommandKind::LifeSkillLearn),
     ];
     for (code, kind) in expected {
         assert_eq!(kind.code(), code);
         assert_eq!(CommandKind::from_code(code), Some(kind));
     }
-    assert_eq!(CommandKind::from_code(20), None);
+    assert_eq!(CommandKind::from_code(27), None);
     assert_eq!(CommandKind::from_code(0), None);
 }
 

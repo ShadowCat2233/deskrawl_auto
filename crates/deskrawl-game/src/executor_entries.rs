@@ -286,6 +286,8 @@ pub struct ExecutorEntries {
     pub reads_skipped: Option<String>,
     /// M13 托管原生动作白名单（`actions.json` 的可选 `managed` 段）；识别失败时为 `None`。
     pub managed: Option<ManagedActions>,
+    /// M14 独立白名单（`actions.json` 的可选 `m14` 段）；识别失败时为 `None`。
+    pub m14: Option<deskrawl_exec_proto::M14Actions>,
 }
 
 impl ExecutorEntries {
@@ -307,6 +309,7 @@ impl ExecutorEntries {
             ),
             reads: self.reads.clone(),
             managed: self.managed.clone(),
+            m14: self.m14.clone(),
         };
         file.validate()?;
         Ok(file)
@@ -349,17 +352,29 @@ pub fn discover_executor_entries_with(
             .map(|r| Reads { save_busy: r })
     });
     entries.managed = match managed_reads {
-        Some(reads) => {
-            crate::managed_entries::discover_managed_actions_with_reads(model, reads).ok()
+        Some(ref reads) => {
+            crate::managed_entries::discover_managed_actions_with_reads(model, reads.clone()).ok()
         }
         None => None,
     };
+    entries.m14 = match (&managed_reads, &entries.managed) {
+        (Some(reads), Some(managed)) => {
+            crate::m14_entries::discover_m14_actions_with_parts(model, reads.clone(), managed).ok()
+        }
+        (Some(reads), None) => {
+            crate::m14_entries::discover_m14_actions_with_reads(model, reads.clone()).ok()
+        }
+        (None, _) => None,
+    };
     if entries.to_actions_file().is_err() {
-        entries.managed = None;
-        if let Err(e) = entries.to_actions_file() {
-            entries.reads = None;
-            entries.reads_skipped = Some(format!("reads 不符合 actions.json 规则：{e}"));
-            entries.to_actions_file()?;
+        entries.m14 = None;
+        if entries.to_actions_file().is_err() {
+            entries.managed = None;
+            if let Err(e) = entries.to_actions_file() {
+                entries.reads = None;
+                entries.reads_skipped = Some(format!("reads 不符合 actions.json 规则：{e}"));
+                entries.to_actions_file()?;
+            }
         }
     }
     Ok(entries)
@@ -682,6 +697,7 @@ pub(crate) fn discover(
         reads: None,
         reads_skipped: None,
         managed: None,
+        m14: None,
     };
     // 不合格的识别结果不能写成 actions.json，这里就拒绝，调用方拿到的总是可用结果。
     validate_moves(

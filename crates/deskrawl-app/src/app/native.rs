@@ -44,6 +44,7 @@ const MAPS_TTL_MS: u64 = 5_000;
 pub(super) struct NativeSessionCache {
     pub(super) session: Option<Box<dyn crate::executor::ExecSession>>,
     pub(super) managed_armed: bool,
+    pub(super) m14_armed: bool,
     pub(super) key: Option<(u32, String, u64, i64)>,
 }
 
@@ -65,13 +66,13 @@ pub(super) struct NativeObsExtras {
     pub(super) character_modes: Vec<(String, i64)>,
 }
 
-struct NativeReady {
-    pid: u32,
-    adapter_id: String,
-    dll_path: std::path::PathBuf,
-    assembly_size: u64,
-    assembly_mtime: i64,
-    actions: deskrawl_exec_proto::ActionsFile,
+pub(super) struct NativeReady {
+    pub(super) pid: u32,
+    pub(super) adapter_id: String,
+    pub(super) dll_path: std::path::PathBuf,
+    pub(super) assembly_size: u64,
+    pub(super) assembly_mtime: i64,
+    pub(super) actions: deskrawl_exec_proto::ActionsFile,
 }
 
 fn enum_table_of(model: &deskrawl_game::GameModel, type_name: &str) -> Vec<(String, i64)> {
@@ -97,6 +98,7 @@ impl App {
         let old = {
             let mut cache = lock(&self.native_session);
             cache.managed_armed = false;
+            cache.m14_armed = false;
             cache.key = None;
             cache.session.take()
         };
@@ -105,7 +107,7 @@ impl App {
         }
     }
 
-    fn check_native_ready(&self) -> Result<NativeReady, String> {
+    pub(super) fn check_native_ready(&self) -> Result<NativeReady, String> {
         let pid = {
             let inner = self.inner();
             match &inner.game {
@@ -548,6 +550,7 @@ impl App {
                 let _ = old.close();
             }
             cache.managed_armed = false;
+            cache.m14_armed = false;
             cache.key = None;
         }
 
@@ -669,6 +672,49 @@ impl App {
             }
         }
 
+        if cache.session.is_some() && !cache.managed_armed {
+            // 会话可能由 M14 打开（尚未装载 M13 白名单）：补发 ArmManaged，不动 M14 独立槽。
+            let arm_result = ready.actions.managed.clone().and_then(|managed| {
+                let payload = ManagedArmPayload {
+                    adapter_id: ready.adapter_id.clone(),
+                    assembly_size: ready.assembly_size,
+                    assembly_mtime_unix: ready.assembly_mtime,
+                    managed,
+                };
+                payload.validate().ok()?;
+                let arm_req = ExecRequest {
+                    command: ExecCommand::ArmManaged(payload),
+                    adapter_digest: digest,
+                    expected_signature: 0,
+                    deadline_ms: self
+                        .executor
+                        .monotonic_ms()
+                        .saturating_add(DONE_TIMEOUT.as_millis() as u64),
+                };
+                let session = cache.session.as_mut()?;
+                match session.send(&arm_req, CLAIM_TIMEOUT, DONE_TIMEOUT) {
+                    Ok(SendOutcome::Responded(ref r))
+                        if r.outcome == ProtoOutcome::Ok && r.managed_armed =>
+                    {
+                        Some(())
+                    }
+                    _ => None,
+                }
+            });
+            if arm_result.is_some() {
+                cache.managed_armed = true;
+            } else {
+                return (
+                    NativeResult {
+                        outcome: BulkOutcome::Refused,
+                        detail: Some("长驻会话补发 ArmManaged 失败，未执行原生动作".to_owned()),
+                        ..NativeResult::default()
+                    },
+                    true,
+                );
+            }
+        }
+
         let Some(session) = cache.session.as_mut() else {
             return (
                 NativeResult {
@@ -775,6 +821,7 @@ impl App {
                     let _ = s.close();
                 }
                 cache.managed_armed = false;
+                cache.m14_armed = false;
                 cache.key = None;
                 (
                     NativeResult {
@@ -793,6 +840,7 @@ impl App {
                     let _ = s.close();
                 }
                 cache.managed_armed = false;
+                cache.m14_armed = false;
                 cache.key = None;
                 (
                     NativeResult {

@@ -28,7 +28,9 @@ use windows_sys::Win32::Foundation::{
     WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
+    DisableThreadLibraryCalls, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
+    GetProcAddress,
 };
 use windows_sys::Win32::System::Memory::{
     FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEMORY_BASIC_INFORMATION,
@@ -48,10 +50,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
+use crate::bridge::{
+    self, Action3Layout, BridgeListingData, KIND_AUCTION_LIST, KIND_AUCTION_UPLOAD, KIND_CUBE,
+    MAX_PRED_UNITS,
+};
 use crate::handler::{COMPONENT_VERSION, HandleReport, handle_request};
 use crate::runtime::{
-    Arg, ClassHandle, FieldHandle, Il2cppRuntime, InvokeResult, ManagedObject, MethodHandle,
-    MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind, StaticFieldRead, Value,
+    Arg, ClassHandle, DelegateRef, FieldHandle, Il2cppRuntime, InvokeResult, ManagedObject,
+    MethodHandle, MethodInfo, ModuleInfo, ObjectHandle, Platform, ReturnKind, StaticFieldRead,
+    Value,
 };
 use crate::state::{ExecutorState, ReentryFlag};
 use crate::{GAME_ASSEMBLY_MODULE, HOOK_MESSAGE_NAME, shm_name};
@@ -577,6 +584,14 @@ il2cpp_exports! {
     il2cpp_array_length: fn(Ptr) -> u32;
     il2cpp_offset_of_array_length_in_array_object_header: fn() -> u32;
     il2cpp_array_element_size: fn(CPtr) -> i32;
+    il2cpp_array_new: fn(Ptr, usize) -> Ptr;
+    il2cpp_object_new: fn(Ptr) -> Ptr;
+    il2cpp_gchandle_new: fn(Ptr, u8) -> u32;
+    il2cpp_gchandle_free: fn(u32) -> ();
+    il2cpp_class_get_element_class: fn(Ptr) -> Ptr;
+    il2cpp_string_length: fn(CPtr) -> i32;
+    il2cpp_string_chars: fn(CPtr) -> *const u16;
+    il2cpp_string_new_len: fn(*const c_char, u32) -> Ptr;
 }
 
 /// ECMA-335 `MethodAttributes.Static`。
@@ -1638,6 +1653,556 @@ impl Il2cppRuntime for ProcessRuntime {
         // 批量动作因此以 SignatureMismatch 拒绝，而不是在不核对背包的情况下执行。
         None
     }
+
+    fn array_header_offsets(&mut self) -> Option<(u32, u32)> {
+        let f = self
+            .exports()?
+            .il2cpp_offset_of_array_length_in_array_object_header?;
+        // SAFETY: 无参查询 IL2CPP 数组头中长度字段的字节偏移。
+        let len_off = unsafe { f() };
+        let data_off = (len_off as usize + 8) & !7usize;
+        Some((len_off, u32::try_from(data_off).ok()?))
+    }
+
+    fn field_offset_of(&mut self, field: FieldHandle) -> Option<u32> {
+        if self.field_is_static(field) {
+            return None;
+        }
+        let get_offset = self.exports()?.il2cpp_field_get_offset?;
+        // SAFETY: field 为已核对的非静态 FieldInfo 句柄。
+        let off = unsafe { get_offset(field.0 as Ptr) };
+        u32::try_from(off).ok()
+    }
+
+    fn read_f32(&mut self, object: ObjectHandle, field: FieldHandle) -> Option<f32> {
+        if !self.object_alive(object) || self.field_is_static(field) {
+            return None;
+        }
+        let ex = self.exports()?;
+        let (Some(get_type), Some(type_kind), Some(get_value)) = (
+            ex.il2cpp_field_get_type,
+            ex.il2cpp_type_get_type,
+            ex.il2cpp_field_get_value,
+        ) else {
+            return None;
+        };
+        // SAFETY: f 为有效字段句柄；仅查询类型 kind 并读取 4 字节 Single。
+        unsafe {
+            let ty = get_type(field.0 as Ptr);
+            if ty.is_null() || type_kind(ty) != 0x0c {
+                return None;
+            }
+            let mut v: f32 = 0.0;
+            get_value(
+                object.0 as Ptr,
+                field.0 as Ptr,
+                (&mut v as *mut f32).cast::<c_void>(),
+            );
+            Some(v)
+        }
+    }
+
+    fn string_new_utf8(&mut self, text: &str) -> Option<ObjectHandle> {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() || bytes.len() > 1024 || bytes.contains(&0) {
+            return None;
+        }
+        let new_len = self.exports()?.il2cpp_string_new_len?;
+        // SAFETY: bytes 非空、长度 <= 1024 且不含内嵌 NUL；new_len 按显式字节长度读取。
+        let s = unsafe { new_len(bytes.as_ptr() as *const c_char, bytes.len() as u32) };
+        if s.is_null() {
+            return None;
+        }
+        Some(ObjectHandle(s as usize))
+    }
+
+    fn read_string(&mut self, s: ObjectHandle) -> Option<String> {
+        if s.0 == 0 {
+            return None;
+        }
+        let ex = self.exports()?;
+        let (Some(len_fn), Some(chars_fn)) = (ex.il2cpp_string_length, ex.il2cpp_string_chars)
+        else {
+            return None;
+        };
+        // SAFETY: s 为调用方保证的托管 String 对象句柄；长度经范围校验后才读取字符缓冲。
+        unsafe {
+            let len = len_fn(s.0 as CPtr);
+            if !(0..=65536).contains(&len) {
+                return None;
+            }
+            if len == 0 {
+                return Some(String::new());
+            }
+            let chars = chars_fn(s.0 as CPtr);
+            if chars.is_null() {
+                return None;
+            }
+            String::from_utf16(std::slice::from_raw_parts(chars, len as usize)).ok()
+        }
+    }
+
+    fn string_array_new(
+        &mut self,
+        method: &MethodInfo,
+        param_index: u32,
+        items: &[ObjectHandle],
+    ) -> Option<ObjectHandle> {
+        if param_index >= method.param_count || items.len() > 4096 {
+            return None;
+        }
+        let ex = self.exports()?;
+        let (Some(get_param), Some(from_type), Some(elem_class), Some(arr_new)) = (
+            ex.il2cpp_method_get_param,
+            ex.il2cpp_class_from_type,
+            ex.il2cpp_class_get_element_class,
+            ex.il2cpp_array_new,
+        ) else {
+            return None;
+        };
+        // SAFETY: method 为已核对方法；param_index 在参数范围内；参数声明类型为 String[]。
+        unsafe {
+            let ty = get_param(method.handle.0 as CPtr, param_index);
+            if ty.is_null() {
+                return None;
+            }
+            let arr_cls = from_type(ty);
+            if arr_cls.is_null() {
+                return None;
+            }
+            let str_cls = elem_class(arr_cls);
+            if str_cls.is_null() {
+                return None;
+            }
+            let arr = arr_new(str_cls, items.len());
+            if arr.is_null() {
+                return None;
+            }
+            let (Some(get_obj_cls), Some(elem_size_fn), Some(len_off_fn)) = (
+                ex.il2cpp_object_get_class,
+                ex.il2cpp_array_element_size,
+                ex.il2cpp_offset_of_array_length_in_array_object_header,
+            ) else {
+                return None;
+            };
+            let arr_cls_rt = get_obj_cls(arr);
+            if arr_cls_rt.is_null() || elem_size_fn(arr_cls_rt) as usize != mem::size_of::<usize>()
+            {
+                return None;
+            }
+            let len_off = len_off_fn() as usize;
+            let data_off = (len_off + 8) & !7usize;
+            for (i, item) in items.iter().enumerate() {
+                let slot = (arr.cast::<u8>()).add(data_off + i * mem::size_of::<usize>());
+                ptr::write_unaligned(slot.cast::<usize>(), item.0);
+            }
+            Some(ObjectHandle(arr as usize))
+        }
+    }
+
+    fn dict_ref_entries(
+        &mut self,
+        dict: ObjectHandle,
+    ) -> Option<Vec<(ObjectHandle, ObjectHandle)>> {
+        if !self.object_alive(dict) {
+            return None;
+        }
+        let ex = *self.exports()?;
+        let get_obj_cls = ex.il2cpp_object_get_class?;
+        let get_offset = ex.il2cpp_field_get_offset?;
+        let elem_class_fn = ex.il2cpp_class_get_element_class?;
+        let from_type = ex.il2cpp_class_from_type?;
+        let elem_size_fn = ex.il2cpp_array_element_size?;
+        let len_off_fn = ex.il2cpp_offset_of_array_length_in_array_object_header?;
+        let get_type = ex.il2cpp_field_get_type?;
+        let dict_ptr = dict.0 as Ptr;
+        // SAFETY: dict 非空存活托管对象；以下只读 IL2CPP 元数据与数组元素内引用字段。
+        unsafe {
+            let dict_cls = get_obj_cls(dict_ptr);
+            if dict_cls.is_null() {
+                return None;
+            }
+            let arr_fields = find_fields_where_raw(&ex, dict_cls, &mut |f| {
+                !self_field_is_static_raw(&ex, f) && {
+                    // 仅保留数组类型字段（Dictionary 中唯一的实例数组字段是 Entry[]）。
+                    let ty = get_type(f);
+                    !ty.is_null() && {
+                        let n = self.field_type_name_of(f).unwrap_or_default();
+                        n.ends_with("[]")
+                    }
+                }
+            });
+            let [entries_f] = arr_fields.as_slice() else {
+                return None;
+            };
+            let arr_ty = get_type(*entries_f);
+            let entry_arr_cls = from_type(arr_ty);
+            if entry_arr_cls.is_null() {
+                return None;
+            }
+            let entry_cls = elem_class_fn(entry_arr_cls);
+            if entry_cls.is_null() {
+                return None;
+            }
+            let entry_fields =
+                find_fields_where_raw(&ex, entry_cls, &mut |f| !self_field_is_static_raw(&ex, f));
+            let elem_size = elem_size_fn(entry_arr_cls);
+            if !(16..=256).contains(&elem_size) {
+                return None;
+            }
+            let elem_step = elem_size as usize;
+            let mut key_off = None;
+            let mut val_off = None;
+            for ef in entry_fields {
+                if key_off.is_none()
+                    && self.field_type_name_of(ef).as_deref() == Some("System.String")
+                {
+                    let o = get_offset(ef);
+                    if o + 8 <= elem_step {
+                        key_off = Some(o);
+                    }
+                } else if val_off.is_none()
+                    && !self.field_is_valuetype_ptr(ef)
+                    && self.field_type_name_of(ef).as_deref() != Some("System.String")
+                {
+                    let o = get_offset(ef);
+                    if o + 8 <= elem_step {
+                        val_off = Some(o);
+                    }
+                }
+            }
+            let (Some(ko), Some(vo)) = (key_off, val_off) else {
+                return None;
+            };
+            let get_value = ex.il2cpp_field_get_value?;
+            let mut arr_ptr: usize = 0;
+            get_value(
+                dict_ptr,
+                *entries_f,
+                (&mut arr_ptr as *mut usize).cast::<c_void>(),
+            );
+            if arr_ptr == 0 {
+                return None;
+            }
+            let arr_len = self.array_len(ObjectHandle(arr_ptr))?;
+            if arr_len > MAX_ARRAY_LEN {
+                return None;
+            }
+            let data_off = (len_off_fn() as usize + 8) & !7usize;
+            let mut out = Vec::new();
+            for i in 0..arr_len as usize {
+                if out.len() >= 2048 {
+                    break;
+                }
+                let base = arr_ptr + data_off + i * elem_step;
+                let k = ptr::read_unaligned((base + ko) as *const usize);
+                let v = ptr::read_unaligned((base + vo) as *const usize);
+                if k != 0 && v != 0 {
+                    out.push((ObjectHandle(k), ObjectHandle(v)));
+                }
+            }
+            Some(out)
+        }
+    }
+
+    fn find_instance_field_by_type(
+        &mut self,
+        class: ClassHandle,
+        type_name: &str,
+    ) -> Option<FieldHandle> {
+        let ex = *self.exports()?;
+        let non_static = find_fields_where_raw(&ex, class.0 as Ptr, &mut |f| {
+            !self_field_is_static_raw(&ex, f)
+        });
+        let mut found = Vec::new();
+        for f in non_static {
+            if self.field_type_name_of(f).as_deref() == Some(type_name) {
+                found.push(f);
+            }
+        }
+        match found.as_slice() {
+            [one] => Some(FieldHandle(*one as usize)),
+            _ => None,
+        }
+    }
+
+    fn create_action3_delegate(
+        &mut self,
+        method: &MethodInfo,
+        cb_param_idx: u32,
+        channel: u32,
+        _kind: u32,
+        _layout: Action3Layout,
+    ) -> Option<DelegateRef> {
+        bridge::set_bridge_enabled(true);
+        self.alloc_native_delegate(
+            method,
+            cb_param_idx,
+            channel,
+            action3_trampoline as *const () as usize,
+        )
+    }
+
+    fn create_predicate_delegate(
+        &mut self,
+        method: &MethodInfo,
+        cb_param_idx: u32,
+        channel: u32,
+        target_uid: &str,
+    ) -> Option<DelegateRef> {
+        if !bridge::bind_predicate(channel, target_uid) {
+            return None;
+        }
+        self.alloc_native_delegate(
+            method,
+            cb_param_idx,
+            channel,
+            predicate_trampoline as *const () as usize,
+        )
+    }
+
+    fn free_gc_handle(&mut self, gc_handle: usize) {
+        if gc_handle == 0 {
+            return;
+        }
+        if let Some(f) = self.exports().and_then(|e| e.il2cpp_gchandle_free) {
+            // SAFETY: gc_handle 来自 il2cpp_gchandle_new，且释放后由 GC_TABLE 清零不会二次释放。
+            unsafe { f(gc_handle as u32) };
+        }
+    }
+}
+
+impl ProcessRuntime {
+    /// 从宿主方法的回调参数类型取得精确闭合委托类，分配对象、填写跳板地址与通道号并建立强 GC 句柄。
+    fn alloc_native_delegate(
+        &mut self,
+        method: &MethodInfo,
+        cb_param_idx: u32,
+        channel: u32,
+        trampoline_addr: usize,
+    ) -> Option<DelegateRef> {
+        if cb_param_idx >= method.param_count || !pin_self_module(trampoline_addr) {
+            return None;
+        }
+        let ex = self.exports()?;
+        let (Some(get_param), Some(from_type), Some(obj_new), Some(gc_new)) = (
+            ex.il2cpp_method_get_param,
+            ex.il2cpp_class_from_type,
+            ex.il2cpp_object_new,
+            ex.il2cpp_gchandle_new,
+        ) else {
+            return None;
+        };
+        // SAFETY: method 与参数下标已核对；委托字段偏移 +0x10/+0x18/+0x28/+0x40 由实机反汇编确认（m14a-spike 第 2.1 节）。
+        unsafe {
+            let ty = get_param(method.handle.0 as CPtr, cb_param_idx);
+            if ty.is_null() {
+                return None;
+            }
+            let del_cls = from_type(ty);
+            if del_cls.is_null() {
+                return None;
+            }
+            let obj = obj_new(del_cls);
+            if obj.is_null() {
+                return None;
+            }
+            let b = obj.cast::<u8>();
+            ptr::write_unaligned(b.add(0x10).cast::<usize>(), trampoline_addr);
+            ptr::write_unaligned(b.add(0x18).cast::<usize>(), trampoline_addr);
+            ptr::write_unaligned(b.add(0x28).cast::<usize>(), 0);
+            ptr::write_unaligned(b.add(0x40).cast::<usize>(), channel as usize);
+            let gc = gc_new(obj, 0);
+            if gc == 0 {
+                return None;
+            }
+            Some(DelegateRef {
+                object: ObjectHandle(obj as usize),
+                gc_handle: gc as usize,
+            })
+        }
+    }
+}
+
+/// 用 `GetModuleHandleExW` 的 `PIN` 标志把组件 DLL 永久钉在进程内，避免迟到回调跳入已卸载代码页。
+fn pin_self_module(trampoline_addr: usize) -> bool {
+    static PIN_ONCE: Once = Once::new();
+    static PIN_RESULT: AtomicU32 = AtomicU32::new(0);
+    PIN_ONCE.call_once(|| {
+        let mut hmod: HMODULE = ptr::null_mut();
+        // SAFETY: FROM_ADDRESS 标志下 lpmodulename 传本模块内函数地址；PIN 不需要后续 FreeLibrary。
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                trampoline_addr as *const u16,
+                &mut hmod,
+            )
+        };
+        if ok != 0 && !hmod.is_null() {
+            PIN_RESULT.store(1, Ordering::Release);
+        }
+    });
+    PIN_RESULT.load(Ordering::Acquire) != 0
+}
+
+/// 纯内存有界读取 IL2CPP `System.String`（不调用 IL2CPP 函数，供跳板使用）。
+fn read_string_pure(s: Ptr, max_units: usize) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    let base = s.cast::<u8>();
+    // SAFETY: s 非空为托管 String 指针；IL2CPP x64 头部长度 i32 在 +0x10，随后校验范围。
+    let len = unsafe { ptr::read_unaligned(base.add(0x10).cast::<i32>()) };
+    if len <= 0 {
+        return String::new();
+    }
+    let n = (len as usize).min(max_units);
+    let mut units = Vec::with_capacity(n);
+    for i in 0..n {
+        // SAFETY: i < n <= len 且 n 有 max_units 上限；UTF-16 首字符在 +0x14。
+        let u = unsafe { ptr::read_unaligned(base.add(0x14 + i * 2).cast::<u16>()) };
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn read_ref_ptr_pure(obj: Ptr, off: u32) -> Ptr {
+    if obj.is_null() || off == 0 {
+        return ptr::null_mut();
+    }
+    // SAFETY: obj 非空托管对象，off 为 ArmM14 核对的非零实例引用字段偏移。
+    unsafe { ptr::read_unaligned(obj.cast::<u8>().add(off as usize).cast::<usize>()) as Ptr }
+}
+
+fn read_str_field_pure(obj: Ptr, off: u32, max_units: usize) -> String {
+    read_string_pure(read_ref_ptr_pure(obj, off), max_units)
+}
+
+fn read_i32_pure(obj: Ptr, off: u32) -> i32 {
+    if obj.is_null() || off == 0 {
+        return 0;
+    }
+    // SAFETY: obj 非空，off 为已核对的 Int32 实例字段偏移。
+    unsafe { ptr::read_unaligned(obj.cast::<u8>().add(off as usize).cast::<i32>()) }
+}
+
+fn read_bool_pure(obj: Ptr, off: u32) -> bool {
+    if obj.is_null() || off == 0 {
+        return false;
+    }
+    // SAFETY: obj 非空，off 为已核对的 Boolean 实例字段偏移。
+    unsafe { ptr::read_unaligned(obj.cast::<u8>().add(off as usize).cast::<u8>()) != 0 }
+}
+
+/// `Action<Boolean,T2,T3>` 原生跳板：首参 `rcx` 来自 `del+0x40`（通道号）。
+/// 只做纯内存读取与有界拷贝，任何迟到回调在桥关闭或槽不可写时被忽略。
+extern "C" fn action3_trampoline(ctx: usize, ok_flag: u8, a2: *mut c_void, a3: *mut c_void) {
+    if !bridge::bridge_enabled() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let channel = ctx as u32;
+        let kind = bridge::with_slot(channel, |s| s.kind()).unwrap_or(0);
+        let ok = ok_flag != 0;
+        bridge::invoke_action3_reader(channel, |layout| {
+            let mut data = crate::bridge::Action3CallbackData::default();
+            match kind {
+                KIND_CUBE => {
+                    data.upgraded = read_bool_pure(a2, layout.cres_upgraded);
+                    data.gold_cost = read_i32_pure(a2, layout.cres_gold_cost);
+                    data.output_uid = read_str_field_pure(a2, layout.cres_output_uid, 96);
+                    data.output_item = read_str_field_pure(a2, layout.cres_output_item, 96);
+                    data.error = read_string_pure(a3, 200);
+                }
+                KIND_AUCTION_UPLOAD => {
+                    data.mail_unclaimed = read_i32_pure(a2, layout.mail_unclaimed);
+                    data.error = read_str_field_pure(a3, layout.err_error, 160);
+                    data.cancel_in = read_i32_pure(a3, layout.err_cancel_in);
+                }
+                KIND_AUCTION_LIST => {
+                    data.enabled = read_bool_pure(a2, layout.list_enabled);
+                    data.error = read_string_pure(a3, 200);
+                    let list_arr = read_ref_ptr_pure(a2, layout.list_listings);
+                    if !list_arr.is_null()
+                        && layout.array_len_off >= 16
+                        && layout.array_data_off >= 16
+                    {
+                        // SAFETY: list_arr 为回调传入的 Listings 数组对象；按运行时数组头偏移读长度与指针元素。
+                        let len = unsafe {
+                            ptr::read_unaligned(
+                                list_arr
+                                    .cast::<u8>()
+                                    .add(layout.array_len_off as usize)
+                                    .cast::<usize>(),
+                            )
+                        };
+                        if len <= 1_000_000 {
+                            data.total_count = len.min(i32::MAX as usize) as i32;
+                            let take = len.min(bridge::LIST_COPY_MAX);
+                            for i in 0..take {
+                                // SAFETY: i < take <= len，元素区偏移 8 字节对齐且元素为指针宽度。
+                                let elem = unsafe {
+                                    ptr::read_unaligned(
+                                        list_arr
+                                            .cast::<u8>()
+                                            .add(layout.array_data_off as usize + i * 8)
+                                            .cast::<usize>(),
+                                    ) as Ptr
+                                };
+                                if elem.is_null() {
+                                    continue;
+                                }
+                                data.listings.push(BridgeListingData {
+                                    instance_id: read_str_field_pure(
+                                        elem,
+                                        layout.al_instance_id,
+                                        48,
+                                    ),
+                                    base_item_id: read_str_field_pure(
+                                        elem,
+                                        layout.al_base_item,
+                                        48,
+                                    ),
+                                    rarity: read_str_field_pure(elem, layout.al_rarity, 24),
+                                    cancel_in: read_i32_pure(elem, layout.al_cancel_in),
+                                    pending: read_bool_pure(elem, layout.al_pending),
+                                    received: read_bool_pure(elem, layout.al_received),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (ok, data)
+        });
+    }));
+}
+
+/// `Func<String,Boolean>` 谓词跳板：首参 `rcx` 为通道号，`rdx` 为待比较的 `ItemUid` 字符串。
+extern "C" fn predicate_trampoline(ctx: usize, uid_ptr: *const c_void, _extra: usize) -> u8 {
+    if !bridge::bridge_enabled() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if uid_ptr.is_null() {
+            return 0;
+        }
+        let base = uid_ptr as *const u8;
+        // SAFETY: uid_ptr 由游戏 euu 遍历背包时传入，为 slot.ItemUid 的 String 指针。
+        let len = unsafe { ptr::read_unaligned(base.add(0x10).cast::<i32>()) };
+        if len <= 0 || len as usize > MAX_PRED_UNITS {
+            return 0;
+        }
+        let mut units = Vec::with_capacity(len as usize);
+        for i in 0..len as usize {
+            // SAFETY: i < len <= MAX_PRED_UNITS。
+            let u = unsafe { ptr::read_unaligned(base.add(0x14 + i * 2).cast::<u16>()) };
+            units.push(u);
+        }
+        u8::from(bridge::predicate_match(ctx as u32, &units))
+    }))
+    .unwrap_or(0)
 }
 
 fn is_boxed_valuetype(

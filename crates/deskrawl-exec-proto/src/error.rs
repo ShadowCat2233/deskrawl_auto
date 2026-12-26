@@ -108,6 +108,12 @@ pub enum ProtoError {
     /// 异常文本不是合法的 UTF-16。
     #[error("异常文本不是合法的 UTF-16")]
     InvalidExceptionText,
+    /// 结果标志与结果长度/文本区不一致，或结果文本不是合法 UTF-8。
+    #[error("结果标志与结果文本区不一致或结果文本不是合法 UTF-8")]
+    ResultMismatch,
+    /// `ActionsFile` 缺少 `m14` 段，无法构造 `M14ArmPayload`。
+    #[error("actions.json 缺少 m14 段")]
+    MissingM14Actions,
     /// 载荷超过载荷区容量。
     #[error("载荷 {len} 字节超过上限 {max} 字节")]
     PayloadTooLarge {

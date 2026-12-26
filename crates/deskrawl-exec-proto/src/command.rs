@@ -1,6 +1,103 @@
+use serde::{Deserialize, Serialize};
+
 use crate::actions::ArmPayload;
 use crate::layout::MAP_ID_CAPACITY;
-use crate::{ManagedArmPayload, ProtoError};
+use crate::{M14ArmPayload, ManagedArmPayload, ProtoError};
+
+/// M14 只读查询 / 异步通道操作种类（`Command::M14Query` 的 `arg`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum M14QueryKind {
+    /// 1：读取 `ewf` 合成配方列表。
+    CubeRecipes = 1,
+    /// 2：读取天赋节点与剩余点数状态。
+    TalentState = 2,
+    /// 3：读取生活技能节点状态。
+    LifeSkillState = 3,
+    /// 4：读取神秘商人只读库存状态。
+    MerchantState = 4,
+    /// 5：发起拍卖行服务器列表拉取（通道 2）。
+    AuctionListStart = 5,
+    /// 6：轮询异步通道（`returned_a` 0 在途 / 1 成功 / 2 失败 / 3 空闲 / 4 超时）。
+    AsyncPoll = 6,
+    /// 7：释放并复位异步通道 GC 句柄与静态槽。
+    AsyncClear = 7,
+    /// 8：读取背包各格的 uid、服务器实例编号与 `gpc` 可交易预检结果（只读，不调用网络上传）。
+    InventoryInstances = 8,
+}
+
+impl M14QueryKind {
+    /// 编码值。
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// 从编码值解析。
+    pub fn from_code(v: u32) -> Option<Self> {
+        Some(match v {
+            1 => Self::CubeRecipes,
+            2 => Self::TalentState,
+            3 => Self::LifeSkillState,
+            4 => Self::MerchantState,
+            5 => Self::AuctionListStart,
+            6 => Self::AsyncPoll,
+            7 => Self::AsyncClear,
+            8 => Self::InventoryInstances,
+            _ => return None,
+        })
+    }
+}
+
+/// `CubeTransmute` 的 JSON 参数载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CubeTransmuteParams {
+    /// 9 个不同背包格下标。
+    pub slots: Vec<u32>,
+    /// 对应的 9 个 `ItemUid`。
+    pub uids: Vec<String>,
+}
+
+/// `AuctionUploadStart` 的 JSON 参数载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuctionUploadParams {
+    /// 背包格下标。
+    pub slot_index: u32,
+    /// 背包 `ItemUid`。
+    pub uid: String,
+    /// 服务器实例编号 `InstanceId`。
+    pub instance_id: String,
+}
+
+/// `AuctionLocalRemove` 的 JSON 参数载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuctionLocalRemoveParams {
+    /// 背包格下标提示。
+    pub slot_index: u32,
+    /// 精确目标 `ItemUid`。
+    pub uid: String,
+}
+
+/// `TalentAddPoint` 的 JSON 参数载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TalentAddPointParams {
+    /// 天赋字典 key 原文。
+    pub key: String,
+    /// 单点协议粗筛上限（1..=70）。
+    pub max_points_cap: u32,
+}
+
+/// `LifeSkillLearn` 的 JSON 参数载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifeSkillLearnParams {
+    /// 生活技能字典 key 原文。
+    pub key: String,
+    /// 单点最高金币价上限。
+    pub max_cost: u32,
+}
 
 /// 分解的品质参数。
 ///
@@ -115,6 +212,20 @@ pub enum CommandKind {
     ReconnectSlot = 18,
     /// 19：设置游戏原生自动推进模式（0=Off、1=Rerun、2=NextStage）。
     SetAutoRun = 19,
+    /// 20：启用 M14 独立白名单槽，载荷为 [`M14ArmPayload`]。
+    ArmM14 = 20,
+    /// 21：M14 只读查询与异步通道控制。
+    M14Query = 21,
+    /// 22：9 槽材料合成发起（JSON 参数）。
+    CubeTransmute = 22,
+    /// 23：拍卖行上传发起（JSON 参数）。
+    AuctionUploadStart = 23,
+    /// 24：拍卖上传后本地精确移除与保存（JSON 参数）。
+    AuctionLocalRemove = 24,
+    /// 25：天赋只加 1 点（JSON 参数）。
+    TalentAddPoint = 25,
+    /// 26：生活技能学习 1 级（JSON 参数）。
+    LifeSkillLearn = 26,
 }
 
 impl CommandKind {
@@ -145,8 +256,30 @@ impl CommandKind {
             17 => Some(Self::RecoverDeath),
             18 => Some(Self::ReconnectSlot),
             19 => Some(Self::SetAutoRun),
+            20 => Some(Self::ArmM14),
+            21 => Some(Self::M14Query),
+            22 => Some(Self::CubeTransmute),
+            23 => Some(Self::AuctionUploadStart),
+            24 => Some(Self::AuctionLocalRemove),
+            25 => Some(Self::TalentAddPoint),
+            26 => Some(Self::LifeSkillLearn),
             _ => None,
         }
+    }
+
+    /// 该命令是否携带非空 JSON 载荷区（`OFF_PAYLOAD` 起）。
+    pub fn allows_payload(self) -> bool {
+        matches!(
+            self,
+            Self::Arm
+                | Self::ArmManaged
+                | Self::ArmM14
+                | Self::CubeTransmute
+                | Self::AuctionUploadStart
+                | Self::AuctionLocalRemove
+                | Self::TalentAddPoint
+                | Self::LifeSkillLearn
+        )
     }
 }
 
@@ -267,6 +400,52 @@ pub enum Command {
         /// 目标 `AutoRunMode` 枚举值（0..=2）。
         mode: u32,
     },
+    /// 启用 M14 独立白名单槽。
+    ArmM14(M14ArmPayload),
+    /// M14 只读查询或异步通道控制。
+    M14Query {
+        /// 查询/通道操作种类。
+        kind: M14QueryKind,
+        /// 异步通道号（1 合成、2 拍卖列表、3 拍卖上传；非通道类必须为 0）。
+        channel: u32,
+    },
+    /// 9 槽材料合成（统一走 `ewo`）。
+    CubeTransmute {
+        /// 9 个互不相同的背包格下标。
+        slots: Vec<u32>,
+        /// 9 个背包 `ItemUid`。
+        uids: Vec<String>,
+    },
+    /// 拍卖行上传发起。
+    AuctionUploadStart {
+        /// 背包格下标。
+        slot_index: u32,
+        /// 背包 `ItemUid`。
+        uid: String,
+        /// `GeneratedItemData.InstanceId`。
+        instance_id: String,
+    },
+    /// 拍卖上传双确认后的本地精确移除与保存。
+    AuctionLocalRemove {
+        /// 背包格下标提示。
+        slot_index: u32,
+        /// 目标 `ItemUid`。
+        uid: String,
+    },
+    /// 天赋只加 1 点。
+    TalentAddPoint {
+        /// 天赋节点 key。
+        key: String,
+        /// 点数上限粗筛。
+        max_points_cap: u32,
+    },
+    /// 生活技能学习 1 级。
+    LifeSkillLearn {
+        /// 生活技能节点 key。
+        key: String,
+        /// 单点费用上限。
+        max_cost: u32,
+    },
 }
 
 impl Command {
@@ -292,6 +471,13 @@ impl Command {
             Self::RecoverDeath { .. } => CommandKind::RecoverDeath,
             Self::ReconnectSlot { .. } => CommandKind::ReconnectSlot,
             Self::SetAutoRun { .. } => CommandKind::SetAutoRun,
+            Self::ArmM14(_) => CommandKind::ArmM14,
+            Self::M14Query { .. } => CommandKind::M14Query,
+            Self::CubeTransmute { .. } => CommandKind::CubeTransmute,
+            Self::AuctionUploadStart { .. } => CommandKind::AuctionUploadStart,
+            Self::AuctionLocalRemove { .. } => CommandKind::AuctionLocalRemove,
+            Self::TalentAddPoint { .. } => CommandKind::TalentAddPoint,
+            Self::LifeSkillLearn { .. } => CommandKind::LifeSkillLearn,
         }
     }
 
@@ -305,6 +491,7 @@ impl Command {
             Self::EquipItem { equip_slot_id, .. } => *equip_slot_id,
             Self::RecoverDeath { retreat } => u32::from(*retreat),
             Self::ReconnectSlot { mode, .. } => *mode,
+            Self::M14Query { kind, .. } => kind.code(),
             _ => 0,
         }
     }
@@ -327,6 +514,7 @@ impl Command {
             Self::EquipItem { src_index, .. } => [*src_index, 0, 0, 0],
             Self::MythicAdvance { next_tier } => [u32::from(*next_tier), 0, 0, 0],
             Self::ReconnectSlot { slot_index, .. } => [*slot_index, 0, 0, 0],
+            Self::M14Query { channel, .. } => [*channel, 0, 0, 0],
             _ => [0; 4],
         }
     }
@@ -423,8 +611,142 @@ impl Command {
                     value: *slot_index,
                 });
             }
+            Self::M14Query { kind, channel } => {
+                let ok = match kind {
+                    M14QueryKind::CubeRecipes
+                    | M14QueryKind::TalentState
+                    | M14QueryKind::LifeSkillState
+                    | M14QueryKind::MerchantState
+                    | M14QueryKind::InventoryInstances => *channel == 0,
+                    M14QueryKind::AuctionListStart => *channel == 2,
+                    M14QueryKind::AsyncPoll | M14QueryKind::AsyncClear => (1..=3).contains(channel),
+                };
+                if !ok {
+                    return Err(bad_p0("channel", *channel));
+                }
+            }
+            Self::CubeTransmute { slots, uids } => {
+                if slots.len() != 9 || uids.len() != 9 {
+                    return Err(ProtoError::InvalidParam {
+                        kind,
+                        field: "slots",
+                        value: slots.len() as u32,
+                    });
+                }
+                for (i, s) in slots.iter().enumerate() {
+                    if *s >= 4096 || slots[..i].contains(s) {
+                        return Err(bad_p0("slot_index", *s));
+                    }
+                }
+                for uid in uids {
+                    validate_token_field(kind, "uid", uid, 96)?;
+                }
+            }
+            Self::AuctionUploadStart {
+                slot_index,
+                uid,
+                instance_id,
+            } => {
+                if *slot_index >= 4096 {
+                    return Err(bad_p0("slot_index", *slot_index));
+                }
+                validate_token_field(kind, "uid", uid, 128)?;
+                validate_token_field(kind, "instance_id", instance_id, 128)?;
+            }
+            Self::AuctionLocalRemove { slot_index, uid } => {
+                if *slot_index >= 4096 {
+                    return Err(bad_p0("slot_index", *slot_index));
+                }
+                validate_token_field(kind, "uid", uid, 128)?;
+            }
+            Self::TalentAddPoint {
+                key,
+                max_points_cap,
+            } => {
+                validate_key_field(kind, "key", key)?;
+                if !(1..=70).contains(max_points_cap) {
+                    return Err(bad_p0("max_points_cap", *max_points_cap));
+                }
+            }
+            Self::LifeSkillLearn { key, max_cost } => {
+                validate_key_field(kind, "key", key)?;
+                if !(1..=1_000_000_000).contains(max_cost) {
+                    return Err(bad_p0("max_cost", *max_cost));
+                }
+            }
             _ => {}
         }
         Ok(())
     }
+
+    /// 提取 M14 JSON 参数命令的紧凑 JSON 字节；非 M14 参数命令返回 `Ok(None)`。
+    pub fn m14_payload_json(&self) -> Result<Option<Vec<u8>>, ProtoError> {
+        fn encode<T: Serialize>(value: &T) -> Result<Option<Vec<u8>>, ProtoError> {
+            serde_json::to_vec(value)
+                .map(Some)
+                .map_err(|e| ProtoError::PayloadJson(e.to_string()))
+        }
+        match self {
+            Self::CubeTransmute { slots, uids } => encode(&CubeTransmuteParams {
+                slots: slots.clone(),
+                uids: uids.clone(),
+            }),
+            Self::AuctionUploadStart {
+                slot_index,
+                uid,
+                instance_id,
+            } => encode(&AuctionUploadParams {
+                slot_index: *slot_index,
+                uid: uid.clone(),
+                instance_id: instance_id.clone(),
+            }),
+            Self::AuctionLocalRemove { slot_index, uid } => encode(&AuctionLocalRemoveParams {
+                slot_index: *slot_index,
+                uid: uid.clone(),
+            }),
+            Self::TalentAddPoint {
+                key,
+                max_points_cap,
+            } => encode(&TalentAddPointParams {
+                key: key.clone(),
+                max_points_cap: *max_points_cap,
+            }),
+            Self::LifeSkillLearn { key, max_cost } => encode(&LifeSkillLearnParams {
+                key: key.clone(),
+                max_cost: *max_cost,
+            }),
+            _ => Ok(None),
+        }
+    }
+}
+
+fn validate_token_field(
+    kind: u32,
+    field: &'static str,
+    value: &str,
+    max_len: usize,
+) -> Result<(), ProtoError> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > max_len
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(ProtoError::PayloadJson(format!(
+            "kind {kind} 字段 {field} 不满足 1..={max_len} 字节 [A-Za-z0-9_-] 约束"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_key_field(kind: u32, field: &'static str, value: &str) -> Result<(), ProtoError> {
+    if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(ProtoError::InvalidParam {
+            kind,
+            field,
+            value: value.len() as u32,
+        });
+    }
+    Ok(())
 }

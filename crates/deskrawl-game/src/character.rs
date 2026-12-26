@@ -45,6 +45,8 @@ pub struct CharacterEquipment {
     pub primary_stat_name: Option<String>,
     /// 玩家等级（`PlayerData.Level`，ObscuredInt 解码）。
     pub level: Option<i32>,
+    /// 玩家当前金币（`PlayerData.Gold`，ObscuredInt 解码；读取失败为 None）。
+    pub gold: Option<i64>,
     /// 最大生命。
     pub max_hp: Option<i64>,
     /// 当前生命。
@@ -100,10 +102,14 @@ struct ManagerMeta {
     hero_meta: Result<HeroMeta, String>,
 }
 
+/// （等级、金币、最大生命、当前生命、最大法力、当前法力）。
+type PlayerBasics = (i32, Option<i64>, i64, i64, i64, i64);
+
 #[derive(Debug)]
 struct PlayerMeta {
     ty: AuxiliaryType,
     level: NamedField,
+    gold: Option<NamedField>,
     max_hp: NamedField,
     current_hp: NamedField,
     max_mana: NamedField,
@@ -274,6 +280,7 @@ fn identify_player(model: &GameModel) -> Result<PlayerMeta, GameError> {
     Ok(PlayerMeta {
         ty: aux_type(model, PLAYER_DATA, index, singleton)?,
         level: instance_named(&fields, PLAYER_DATA, "Level")?,
+        gold: instance_named(&fields, PLAYER_DATA, "Gold").ok(),
         max_hp: instance_named(&fields, PLAYER_DATA, "MaxHP")?,
         current_hp: instance_named(&fields, PLAYER_DATA, "CurrentHP")?,
         max_mana: instance_named(&fields, PLAYER_DATA, "MaxMana")?,
@@ -714,20 +721,19 @@ impl<M: MemoryReader + ?Sized> Reader<'_, M> {
         &self,
         runtime: &AuxiliaryRuntime,
         meta: &PlayerMeta,
-    ) -> Result<(i32, i64, i64, i64, i64), GameError> {
+    ) -> Result<PlayerBasics, GameError> {
         let object = runtime.singleton(self.mem, self.rt)?;
         let class = self.class_at(runtime.class(self.mem, self.rt)?)?;
-        check_fields(
-            PLAYER_DATA,
-            &class,
-            &[
-                &meta.level,
+        let fields_to_check: Vec<&NamedField> = std::iter::once(&meta.level)
+            .chain(meta.gold.iter())
+            .chain([
                 &meta.max_hp,
                 &meta.current_hp,
                 &meta.max_mana,
                 &meta.current_mana,
-            ],
-        )?;
+            ])
+            .collect();
+        check_fields(PLAYER_DATA, &class, &fields_to_check)?;
         let level_raw = read_bytes(self.mem, object + meta.level.offset, 16)?;
         let hash = u32::from_le_bytes([level_raw[0], level_raw[1], level_raw[2], level_raw[3]]);
         let hidden = u32::from_le_bytes([level_raw[4], level_raw[5], level_raw[6], level_raw[7]]);
@@ -740,8 +746,21 @@ impl<M: MemoryReader + ?Sized> Reader<'_, M> {
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
             ]))
         };
+        let gold = match &meta.gold {
+            Some(f) => {
+                let raw = read_bytes(self.mem, object + f.offset, 16)?;
+                let h = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                let hid = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                let k = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                let decoded = obscured::decode_int(h, hid, k)
+                    .map_err(|_| invalid("玩家金币完整性校验失败"))?;
+                Some(i64::from(decoded))
+            }
+            None => None,
+        };
         Ok((
             level,
+            gold,
             read_long(&meta.max_hp)?,
             read_long(&meta.current_hp)?,
             read_long(&meta.max_mana)?,
@@ -773,8 +792,9 @@ impl CharacterRuntime {
         }
         match &self.player {
             Ok((runtime, meta)) => match reader.read_player(runtime, meta) {
-                Ok((level, max_hp, current_hp, max_mana, current_mana)) => {
+                Ok((level, gold, max_hp, current_hp, max_mana, current_mana)) => {
                     out.level = Some(level);
+                    out.gold = gold;
                     out.max_hp = Some(max_hp);
                     out.current_hp = Some(current_hp);
                     out.max_mana = Some(max_mana);

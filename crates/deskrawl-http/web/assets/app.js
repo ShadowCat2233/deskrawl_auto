@@ -15,8 +15,9 @@ import { createReceipts } from "./view-receipts.js";
 import { createSettings } from "./view-settings.js";
 import { createManaged } from "./view-managed.js";
 import { createSteam } from "./view-steam.js";
+import { createM14 } from "./view-m14.js";
 
-const TABS = ["inventory", "storage", "character", "plan", "farm", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
+const TABS = ["inventory", "storage", "character", "plan", "farm", "rules", "managed", "steam", "m14", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
@@ -432,6 +433,7 @@ async function start() {
   views.rules = createRules(ctx, document.getElementById("panel-rules"));
   views.managed = createManaged(ctx, document.getElementById("panel-managed"));
   views.steam = createSteam(ctx, document.getElementById("panel-steam"));
+  views.m14 = createM14(ctx, document.getElementById("panel-m14"));
   views.adapt = createAdapt(ctx, document.getElementById("panel-adapt"));
   views.receipts = createReceipts(ctx, document.getElementById("panel-receipts"));
   views.logs = createLogs(ctx, document.getElementById("panel-logs"));

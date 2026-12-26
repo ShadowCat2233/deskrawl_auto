@@ -80,6 +80,7 @@ pub fn request(command: Command) -> Request {
     let digest = match &command {
         Command::Arm(p) => adapter_digest(&p.adapter_id),
         Command::ArmManaged(p) => adapter_digest(&p.adapter_id),
+        Command::ArmM14(p) => adapter_digest(&p.adapter_id),
         _ => adapter_digest(ADAPTER_ID),
     };
     Request {

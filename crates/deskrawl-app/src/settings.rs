@@ -33,9 +33,9 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_LANGUAGE_CHARS: usize = 64;
 
 /// 可以单独重置的区块。
-pub const SECTIONS: [&str; 11] = [
+pub const SECTIONS: [&str; 12] = [
     "language", "monitor", "network", "adapt", "window", "writes", "update", "hotkeys", "market",
-    "storage", "all",
+    "storage", "m14", "all",
 ];
 /// 仓库分区目标页号上限（与 `deskrawl-game` 的 `MAX_PAGES = 8` 一致）。
 pub const MAX_STORAGE_PAGE: u32 = 8;
@@ -70,6 +70,149 @@ pub struct Settings {
     pub market: MarketSettings,
     /// 仓库分区（`docs/m11b-spec.md` 第 5.2 节）：物品类别 → 仓库页号。
     pub storage: StorageSettings,
+    /// M14 合成、成长预设、神秘商人规划与拍卖上传/出售配置（全部写开关默认关闭）。
+    pub m14: M14Settings,
+}
+
+/// 神秘商人只读规划参数（M14a 恒为 `plan_only`，不执行原生购买）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MerchantStrategySettings {
+    /// 商人规划开关（默认 `false`）。
+    pub merchant_enabled: bool,
+    /// 回城触发比例 0..=100（默认 85）。
+    pub return_town_ratio_pct: u32,
+    /// 碎片保留线比例 0..=100（默认 0）。
+    pub reserve_ratio_pct: u32,
+    /// 部位 → 件数映射（缺省视为全 0）。
+    pub slot_counts: BTreeMap<String, u32>,
+}
+
+impl Default for MerchantStrategySettings {
+    fn default() -> Self {
+        Self {
+            merchant_enabled: false,
+            return_town_ratio_pct: 85,
+            reserve_ratio_pct: 0,
+            slot_counts: BTreeMap::new(),
+        }
+    }
+}
+
+/// M14 配置区块（`docs/m14a-spec.md` 第 3.1 节、`docs/m14b-spec.md` 第 1 节）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct M14Settings {
+    /// 宝石合成独立开关。
+    pub gem_cube_enabled: bool,
+    /// 符文合成独立开关。
+    pub rune_cube_enabled: bool,
+    /// 装备合成独立开关。
+    pub equip_cube_enabled: bool,
+    /// 天赋预设开关。
+    pub talent_preset_enabled: bool,
+    /// 天赋最多投入点数（1..=70）。
+    pub talent_max_points: u32,
+    /// 四职业独立的天赋目标 key 列表（同一 key 重复出现次数作为目标点数）。
+    pub talent_plan: BTreeMap<String, Vec<String>>,
+    /// 生活技能预设开关。
+    pub life_skill_enabled: bool,
+    /// 生活技能学习保留金币预算。
+    pub life_skill_reserve_gold: u64,
+    /// 生活技能优先目标 key 列表。
+    pub life_skill_plan: Vec<String>,
+    /// 优先目标完成后是否点满其余非 demo 节点。
+    pub life_skill_fill_rest: bool,
+    /// 神秘商人只读规划参数。
+    pub merchant_strategy: MerchantStrategySettings,
+    /// 游戏拍卖行上传开关。
+    pub auction_upload_enabled: bool,
+    /// 联动 Steam 自动出售开关（依赖 `auction_upload_enabled`）。
+    pub steam_auto_sell_enabled: bool,
+    /// 七类允许类别（默认空数组）。
+    pub auction_allowed_categories: Vec<deskrawl_core::auction::AuctionCategory>,
+    /// 强制保留名单（基础物品资源键/商品标识）。
+    pub auction_force_keep: Vec<String>,
+    /// Steam 定价方式：`lowest_listing` 或 `highest_buy_order`。
+    pub steam_pricing_mode: String,
+    /// 最近一次确认 M14 风险文案的时间。
+    pub risk_confirmed_at: Option<String>,
+}
+
+impl Default for M14Settings {
+    fn default() -> Self {
+        Self {
+            gem_cube_enabled: false,
+            rune_cube_enabled: false,
+            equip_cube_enabled: false,
+            talent_preset_enabled: false,
+            talent_max_points: 70,
+            talent_plan: BTreeMap::new(),
+            life_skill_enabled: false,
+            life_skill_reserve_gold: 0,
+            life_skill_plan: Vec::new(),
+            life_skill_fill_rest: false,
+            merchant_strategy: MerchantStrategySettings::default(),
+            auction_upload_enabled: false,
+            steam_auto_sell_enabled: false,
+            auction_allowed_categories: Vec::new(),
+            auction_force_keep: Vec::new(),
+            steam_pricing_mode: "lowest_listing".to_owned(),
+            risk_confirmed_at: None,
+        }
+    }
+}
+
+impl M14Settings {
+    /// 任一 M14a 写开关是否开启。
+    pub fn any_write_enabled(&self) -> bool {
+        self.gem_cube_enabled
+            || self.rune_cube_enabled
+            || self.equip_cube_enabled
+            || self.talent_preset_enabled
+            || self.life_skill_enabled
+    }
+
+    /// 静态范围与联动校验（写开关 false→true 的 `confirm_risk` 门禁由宿主更新接口按旧值核对）。
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=70).contains(&self.talent_max_points) {
+            return Err("m14.talent_max_points 必须在 1–70 之间".to_owned());
+        }
+        if self.merchant_strategy.return_town_ratio_pct > 100
+            || self.merchant_strategy.reserve_ratio_pct > 100
+        {
+            return Err("m14.merchant_strategy 的比例必须在 0–100 之间".to_owned());
+        }
+        if self.steam_pricing_mode != "lowest_listing"
+            && self.steam_pricing_mode != "highest_buy_order"
+        {
+            return Err(
+                "m14.steam_pricing_mode 只能为 lowest_listing 或 highest_buy_order".to_owned(),
+            );
+        }
+        if self.steam_auto_sell_enabled && !self.auction_upload_enabled {
+            return Err("开启 Steam 自动出售（steam_auto_sell_enabled）必须先开启游戏拍卖上传（auction_upload_enabled）".to_owned());
+        }
+        if self.talent_plan.len() > 16 || self.talent_plan.values().any(|list| list.len() > 256) {
+            return Err("m14.talent_plan 职业或节点数量超出上限".to_owned());
+        }
+        if self.life_skill_plan.len() > 256 || self.auction_force_keep.len() > 512 {
+            return Err("m14 列表长度超出上限".to_owned());
+        }
+        for key in self
+            .talent_plan
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .chain(self.life_skill_plan.iter().map(String::as_str))
+            .chain(self.auction_force_keep.iter().map(String::as_str))
+        {
+            if key.is_empty() || key.chars().count() > 128 || key.chars().any(char::is_control) {
+                return Err("m14 列表中的标识必须为 1–128 个非控制字符".to_owned());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 仓库分区设置（保存在 settings 文档 `storage` 字段，schema 随 settings 为 1）。
@@ -229,6 +372,7 @@ impl Default for Settings {
             hotkeys: HotkeySettings::default(),
             market: MarketSettings::default(),
             storage: StorageSettings::default(),
+            m14: M14Settings::default(),
         }
     }
 }
@@ -328,7 +472,8 @@ impl Settings {
             Hotkey::parse(text).map_err(|e| format!("hotkeys.toggle_window：{e}"))?;
         }
         self.market.validate()?;
-        self.storage.validate()
+        self.storage.validate()?;
+        self.m14.validate()
     }
 
     /// 把一个区块恢复为默认值；`all` 恢复整份文档。
@@ -345,6 +490,7 @@ impl Settings {
             "hotkeys" => self.hotkeys = defaults.hotkeys,
             "market" => self.market = defaults.market,
             "storage" => self.storage = defaults.storage,
+            "m14" => self.m14 = defaults.m14,
             "all" => *self = defaults,
             other => {
                 return Err(format!("未知区块 {other:?}，可选：{}", SECTIONS.join("、")));
@@ -388,7 +534,16 @@ mod tests {
                 "update": {"repository": "", "auto_check": false},
                 "hotkeys": {"toggle_window": null},
                 "market": {"currency": 23, "steam_fee": 0.05, "publisher_fee": 0.1},
-                "storage": {"zones": {"material": 0, "consumable": 0, "equipment": 0, "rune": 0, "gem": 0, "commodity": 0}}
+                "storage": {"zones": {"material": 0, "consumable": 0, "equipment": 0, "rune": 0, "gem": 0, "commodity": 0}},
+                "m14": {
+                    "gem_cube_enabled": false, "rune_cube_enabled": false, "equip_cube_enabled": false,
+                    "talent_preset_enabled": false, "talent_max_points": 70, "talent_plan": {},
+                    "life_skill_enabled": false, "life_skill_reserve_gold": 0, "life_skill_plan": [], "life_skill_fill_rest": false,
+                    "merchant_strategy": {"merchant_enabled": false, "return_town_ratio_pct": 85, "reserve_ratio_pct": 0, "slot_counts": {}},
+                    "auction_upload_enabled": false, "steam_auto_sell_enabled": false,
+                    "auction_allowed_categories": [], "auction_force_keep": [],
+                    "steam_pricing_mode": "lowest_listing", "risk_confirmed_at": null
+                }
             })
         );
     }
