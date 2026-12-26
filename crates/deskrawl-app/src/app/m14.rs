@@ -69,9 +69,9 @@ pub struct CubePendingRecord {
     pub kind: String,
     /// 合成类别文本（`gem` / `rune` / `equip`）。
     pub cube_kind: String,
-    /// 9 个原材料 `ItemUid`。
+    /// 按配方 `count` 个原材料 `ItemUid`（1–10 个）。
     pub uids: Vec<String>,
-    /// 9 个背包格下标。
+    /// 与 `uids` 一一对应的背包格下标。
     pub slot_indices: Vec<u32>,
     /// 配方 `from`。
     pub recipe_from: String,
@@ -87,13 +87,14 @@ pub struct CubePendingRecord {
 
 impl CubePendingRecord {
     fn is_well_formed(&self) -> bool {
+        let n = self.uids.len();
         self.schema == CUBE_PENDING_SCHEMA
             && self.kind == "cube"
-            && self.uids.len() == 9
-            && self.slot_indices.len() == 9
+            && (1..=10).contains(&n)
+            && self.slot_indices.len() == n
             && {
                 let distinct: HashSet<u32> = self.slot_indices.iter().copied().collect();
-                distinct.len() == 9
+                distinct.len() == n
             }
             && self.uids.iter().all(|u| !u.is_empty() && u.len() <= 128)
     }
@@ -177,7 +178,7 @@ impl App {
         })?;
         if !rec.is_well_formed() {
             return Err(AppError::Conflict(
-                "m14-cube-pending.json 结构校验失败（uids/slots 必须为 9 项且 schema=1），已冻结合成写入"
+                "m14-cube-pending.json 结构校验失败（uids/slots 必须为 1–10 个互异项且 schema=1），已冻结合成写入"
                     .to_owned(),
             ));
         }
@@ -1486,7 +1487,7 @@ impl App {
         }))
     }
 
-    /// `POST /api/v1/m14/pending/clear`：仅在只读快照确认 9 件材料都还在背包时允许人工清除陈旧标记。
+    /// `POST /api/v1/m14/pending/clear`：仅在只读快照确认本批全部材料都还在背包时允许人工清除陈旧标记。
     pub fn m14_pending_clear(&self, kind: &str, confirm_risk: bool) -> Result<Value, AppError> {
         if kind != "cube" {
             return Err(AppError::InvalidRequest(
@@ -1510,10 +1511,10 @@ impl App {
             .flat_map(|inv| inv.slots.iter().filter_map(|s| s.uid.clone()))
             .collect();
         let still = rec.uids.iter().filter(|u| bag_uids.contains(*u)).count();
-        if still != 9 {
+        let need = rec.uids.len();
+        if still != need {
             return Err(AppError::Conflict(format!(
-                "检测到 {}/9 件材料仍在背包（已有材料消失或产物生成），拒绝人工清除 pending；请通过只读核验闭环确认结果",
-                still
+                "检测到 {still}/{need} 件材料仍在背包（已有材料消失或产物生成），拒绝人工清除 pending；请通过只读核验闭环确认结果"
             )));
         }
         self.remove_cube_pending()?;

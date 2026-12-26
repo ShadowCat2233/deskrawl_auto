@@ -1,7 +1,7 @@
-//! 宝石 / 符文 / 装备 9 槽合成材料纯规划器（`docs/m14a-spec.md` 第 3.2 节）。
+//! 宝石 / 符文 / 装备合成材料纯规划器（`docs/m14a-spec.md` 第 3.2 节、M15 可变槽位扩展）。
 //!
-//! 纯计算：不读内存、不做 I/O。只规划 `count == 9` 的放置型配方（协议 `CubeTransmute` 固定 9 个
-//! 互异背包格），绝不把 `count != 9` 的配方补满到 9 件；不足 9 件同组材料时返回空批次（不部分提交）。
+//! 纯计算：不读内存、不做 I/O。按实时配方的 `count`（协议允许 1–10 个互异背包格）规划单批材料，
+//! 绝不把不足 `count` 件的材料补满提交；不足时返回空批次。
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -200,7 +200,7 @@ pub fn plan_cube_batch(input: &CubePlanInput) -> CubePlanResult {
         {
             continue;
         }
-        if recipe.count != 9 {
+        if !(1..=10).contains(&recipe.count) {
             unsupported_recipes.push(SkippedRecipeNote {
                 from: recipe.from.clone(),
                 to: recipe.to.clone(),
@@ -209,6 +209,7 @@ pub fn plan_cube_batch(input: &CubePlanInput) -> CubePlanResult {
             });
             continue;
         }
+        let need = recipe.count as usize;
         if recipe.gold_cost < 0 || input.gold < recipe.gold_cost {
             // 记录金币不足但仍统计材料组，便于界面提示缺材料还是缺金币。
             best_group_ready = best_group_ready.max(
@@ -230,15 +231,15 @@ pub fn plan_cube_batch(input: &CubePlanInput) -> CubePlanResult {
                 .iter()
                 .filter(|m| m.item_level < recipe.min_item_level)
                 .count();
-            if low_level > 0 && members.len() >= 9 {
+            if low_level > 0 && members.len() >= need {
                 saw_level_short = true;
             }
             members.retain(|m| m.item_level >= recipe.min_item_level);
-            if members.len() < 9 {
+            if members.len() < need {
                 continue;
             }
             members.sort_by_key(|m| m.slot_index);
-            let chosen: Vec<&CubeCandidateItem> = members.into_iter().take(9).collect();
+            let chosen: Vec<&CubeCandidateItem> = members.into_iter().take(need).collect();
             let slots: Vec<u32> = chosen.iter().map(|m| m.slot_index).collect();
             let uids: Vec<String> = chosen.iter().map(|m| m.uid.clone()).collect();
             let skipped_summary = skip_counts
@@ -267,8 +268,8 @@ pub fn plan_cube_batch(input: &CubePlanInput) -> CubePlanResult {
         .collect();
     let reason = if best_group_ready == 0 {
         "没有符合当前配方与保护规则的材料".to_owned()
-    } else if best_group_ready < 9 {
-        format!("同组合格材料仅 {best_group_ready} 件，不足 9 件不部分提交")
+    } else if best_group_ready < 10 {
+        format!("同组合格材料仅 {best_group_ready} 件，不足配方所需件数不部分提交")
     } else if saw_level_short {
         "同组材料等级未全部达到 minItemLevel".to_owned()
     } else {
@@ -450,7 +451,7 @@ mod tests {
             kind: CubeKind::Equip,
             items,
             recipes: vec![
-                recipe("Legendary", 3, 10, 800),
+                recipe("Legendary", 12, 10, 800),
                 recipe("Legendary", 9, 2000, 800),
             ],
             gold: 100,
@@ -463,6 +464,26 @@ mod tests {
         assert!(out.batch.is_none(), "金币不足不得出批次");
         assert_eq!(out.unsupported_recipes.len(), 1);
         assert_eq!(out.unsupported_recipes[0].reason, "unsupported_slot_count");
+
+        // 3 合 1 配方（同名神圣→远古神圣）按 count=3 出 3 槽批次。
+        let triple = CubePlanInput {
+            gold: 1000,
+            items: (0..5)
+                .map(|i| {
+                    let mut it = item(i, &format!("t{i}"), ItemCategory::Equipment, "Divine", 900);
+                    it.base_item_key = Some("sword_a".to_owned());
+                    it.rarity = 4;
+                    it
+                })
+                .collect(),
+            recipes: vec![recipe("sword_a", 3, 500, 1)],
+            ..input.clone()
+        };
+        let triple_out = plan_cube_batch(&triple);
+        let b = triple_out.batch.expect("3 件同名配方应成批");
+        assert_eq!(b.slots.len(), 3);
+        assert_eq!(b.slots, vec![0, 1, 2]);
+        assert_eq!(b.uids.len(), 3);
 
         // 有金币但 minItemLevel 不满足也不出批次。
         let low = CubePlanInput {
@@ -479,7 +500,7 @@ mod tests {
                 })
                 .collect(),
             recipes: vec![recipe("Legendary", 9, 100, 800)],
-            ..input
+            ..input.clone()
         };
         assert!(plan_cube_batch(&low).batch.is_none());
     }

@@ -51,9 +51,9 @@ impl M14QueryKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CubeTransmuteParams {
-    /// 9 个不同背包格下标。
+    /// 1–10 个不同背包格下标（数量等于配方 `count`）。
     pub slots: Vec<u32>,
-    /// 对应的 9 个 `ItemUid`。
+    /// 与 `slots` 一一对应的 `ItemUid`。
     pub uids: Vec<String>,
 }
 
@@ -626,7 +626,7 @@ impl Command {
                 }
             }
             Self::CubeTransmute { slots, uids } => {
-                if slots.len() != 9 || uids.len() != 9 {
+                if !(1..=10).contains(&slots.len()) || uids.len() != slots.len() {
                     return Err(ProtoError::InvalidParam {
                         kind,
                         field: "slots",

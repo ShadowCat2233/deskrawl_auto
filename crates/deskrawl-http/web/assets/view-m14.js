@@ -199,7 +199,7 @@ export function createM14(ctx, root) {
           ctx.run(e.currentTarget, async () => {
             const ok = await confirmDialog({
               title: `确认执行一次${label}合成`,
-              body: [M14_RISK_TEXT, "仅执行 count == 9 的配方，不足 9 件不部分提交；锁定/穿戴/保留/强化/孔位保护默认生效。"],
+              body: [M14_RISK_TEXT, "按实时配方 count（1–10 槽）执行，包括 3 合 1 同名神圣配方；不足 count 件不部分提交；锁定/穿戴/保留/强化/孔位保护默认生效。"],
               confirmText: "备份并执行一次",
               danger: true,
             });
@@ -238,7 +238,7 @@ export function createM14(ctx, root) {
         ctx.run(e.currentTarget, async () => {
           const ok = await confirmDialog({
             title: "清除陈旧合成在途标记",
-            body: ["仅在当前只读快照确认 9 件原材料全部仍在背包时才会清除；若已有材料消失会被拒绝。"],
+            body: ["仅在当前只读快照确认本批原材料全部仍在背包时才会清除；若已有材料消失会被拒绝。"],
             confirmText: "核对并清除",
           });
           if (!ok) return;

@@ -845,7 +845,7 @@ fn run_m14_inner(
         },
         Command::CubeTransmute { slots, uids } => {
             r.check_write_gates(req_adapter_digest, response)?;
-            if slots.len() != 9 || uids.len() != 9 {
+            if !(1..=10).contains(&slots.len()) || uids.len() != slots.len() {
                 return Err(refused(RefusedReason::UnknownCommand));
             }
             if !bridge::slot_idle(1) {
@@ -862,7 +862,7 @@ fn run_m14_inner(
             }
             let rm = r.rm(M14MethodKey::CubeTransmute)?;
             let recv = r.receiver_for(&rm)?;
-            let mut str_handles = Vec::with_capacity(9);
+            let mut str_handles = Vec::with_capacity(uids.len());
             for u in uids {
                 let h =
                     r.rt.string_new_utf8(u)
