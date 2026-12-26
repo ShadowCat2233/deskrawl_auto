@@ -1110,13 +1110,27 @@ fn equipment_summary(&mut self) -> Result<Option<EquippedSummary>, ManagedError>
   - 步骤 0 `Probe` + `ArmManaged`：`Ok`、`main_thread_ok=true`、`managed_armed=true` 且二次 `Probe` 保持 `managed_armed=true`，关闭会话 `Unload` 干净（`unload_ok=true`、`module_gone=true`）。
   - 步骤 1/2/7 地面拾取：真实地面掉落从 4 件分单批拾取（`PickupGround` `Ok [2,0]` 与 `[1,0]` 批次），背包对应增加，原有装备 uid 全部保留、锁定状态未变；地面清空后后续 `EnterMap` 原生 `UnclaimedLoot` 防丢货门禁核验符合预期。
   - 步骤 2 马车收取：车上残留已销毁引用经 `CarriageCollect` 原生剪枝清理（`NoOp` 路径），装备零丢失。
-  - 步骤 3 开箱：验收时背包全为装备无宝箱，`OpenNextChest` 返回 `NoOp` 且背包 0 变动；锁定箱双锁过滤由批 2 离线 56 项组件测试覆盖（未向背包伪造宝箱）。
+  - 步骤 3 开箱：验收时背包全为装备无宝箱，`OpenNextChest` 返回 `NoOp` 且背包 0 变动；锁定箱双锁过滤由批 2 离线 56 项组件测试覆盖（未向背包伪造宝箱）。（真实宝箱双锁过滤已于 2026-12-27 补验，见下）
   - 步骤 4 换装双链：`EquipItem` 空槽链返回 `Ok (returned_b=2)`、有旧装链返回 `Ok (returned_b=1)`，目标槽穿戴 uid 回读精确一致，背包+穿戴全部 uid 多重集合前后完全相等（零丢失），`partial_equip=false`。
   - 步骤 5 切难度：当前难度 `NoOp`；超上限难度返回 `Refused` 且 `refusal_kind=difficulty_locked`，只读 `selected_difficulty` 不变。
   - 步骤 6 入图与回城：`EnterMap`（普通图）进入目标图 `GameArea=Combat`、`active_map_key` 一致且连续两次稳定；`ReturnTown` 读条 `portal_casting=true`（`Channeling`）后正常落到 `Town` 且 `portal_casting=false` 稳定。首轮实测曾发现角色处于游戏**原生自动推进**（`AutoRunMode=NextStage`）连续跳图状态时读条会被打断——根因是结算面板自动推进倒计时到期只查场景内部开关、不查传送读条状态，`NextStage` 直接调底层换图入口切到下一图。该问题已由 D-036 修复（新增 `get_auto_run`/`set_auto_run`/`settings_manager` 与 kind 19 命令，`ReturnTown` 发起前与已在读条 `NoOp` 分支均先压 `AutoRunMode=Off`，`DeepMachine` 入图/战斗前也主动压制）。修复后专项实机回归：显式把 `AutoRunMode` 设为 `NextStage` 后在普通图发起回城，读条全程无跳图稳定落到 `Town`；读条途中外部重新开启 `NextStage` 再调 `ReturnTown`（返回 `NoOp` 子码 `2`）同样立即把模式压回 `0` 并正常落到 `Town`。
-  - 步骤 8 神话入图门禁：当前 `max_difficulty=Normal`（未达神话难度门槛），`EnterMap(MythicDungeon, tier=1)` 返回 `Refused` 且 `refusal_kind=entry_requirements_failed`，角色仍在 `Town`，未强行重试。
+  - 步骤 8 神话入图门禁：当前 `max_difficulty=Normal`（未达神话难度门槛），`EnterMap(MythicDungeon, tier=1)` 返回 `Refused` 且 `refusal_kind=entry_requirements_failed`，角色仍在 `Town`，未强行重试。（神话入图正向已于 2026-12-27 补验，见下）
   - 步骤 9/10 负向门禁与重连正向：非 `Dead` 状态 `RecoverDeath` 安全拒绝不调用复活；`Playing` 中 `ReconnectSlot` 返回 `Refused(wrong_game_state_or_area)` 不切换角色；重启游戏回到主菜单后调用原生 `ReconnectSlot`（`Local`、槽位序号 0）以 `newCharacter=false` 一次成功加载回原角色（`hero_class` 与断线前一致、`online=false`、落到 `Town`）。`auto_reconnect` 配置默认 false 已核验。未在活体角色上强做自杀式死亡循环测试（避免不必要局损失）。
   - 步骤 11 深度托管短时运行：开启分桶 `common=deposit`（其余品质含 `divine` 均 `keep`）+ 仅 1 条隔离保留规则，从 `Run` 经 `stabilizing → town_native_prep → unlocking_batch → entering_map → stabilizing → in_combat → … → town_native_prep → stopped` 完整走通入图、战斗、回城整理与临时锁清理；发出 `ReturnTownAndStop` 后最终 `Stopped` 且 `stop=returned_to_town`、`area=Town`。全部初始装备 uid 在背包与仓库合并集合中 100% 保全（未命中普通桶按配置入库至仓库），桶后临时锁全部清理（0 残留锁定），回执备份齐全。
+
+#### 10.4.1 2026-12-27 补验记录（本地 `Local` 角色，D-016；验收目录 `deskrawl_auto-acceptance/m13-fill-20261227`）
+
+上轮验收遗留三项本地可补的缺口（步骤 3 无实物宝箱、步骤 8 难度上限未达神话门槛、步骤 9 未走死亡正路径）。经维护者授权，本次先在完整备份后直接修改离线角色存档，补验完成后已恢复原存档并重新载入本地角色（难度与物品栏均回到修改前状态，游戏停在 `Town`）。存档修改仅用于本地验收夹具，不改动任何产品代码路径：
+
+- **存档夹具**：先正常关闭游戏让存档落盘并整文件备份；按游戏自身存档读写路径（`SaveSystem` 读写在 `Assembly-CSharp` 内的加密封装，结构为版本魔数头 + HMAC-SHA256 + IV + AES-256-CBC/PKCS7，密钥由程序内字符串字面量经 SHA-256 派生）解密，再仅修改三处：① `WorldDifficulty` 与 `HighestDifficulty` 设为最高难度 `Inferno1`；② `CompletedMaps` 补齐全部普通地图在 `Normal` 与 `Inferno1` 的完成键（格式沿用游戏完成键规则 `地图键 + 分隔符 + 难度名`）；③ 背包注入 3 个带合法实例记录的消耗品宝箱（1 个槽位锁定、1 个实例锁定、1 个未锁定，内容物为空）。重新加密并以游戏能正常加载的方式写回后启动游戏，在主菜单经原生 `ReconnectSlot(Local, 0)` 一次成功载入角色。
+- **难度门槛**：重载后只读状态 `selected_difficulty=Inferno1`、`max_difficulty=Inferno1`；地图候选中神话图 `mythic_min_diff_ok=true`、`mythic_max_unlocked_tier=1`、`material_ok=true`。
+- **步骤 8 神话入图正向**：`EnterMap(MythicDungeon, 1, require_town=true)` → `Ok (returned_a=1, returned_b=1)`；连续两次稳定确认 `GameArea=Combat`、`active_map_key=MythicDungeon`、`mythic_target_tier=1`；随后 `ReturnTown` → `Ok (1,1)`，稳定回到 `Town` 且 `portal_casting=false`。
+- **步骤 5 切难度正向**：`SetDifficulty(0)` → `Ok (0,1)` 且 `selected_difficulty=Normal`；`SetDifficulty(2)` → `Ok (2,1)` 且 `selected_difficulty=Inferno1`。
+- **步骤 3 真实宝箱双锁过滤**：三只宝箱分别在槽位 1（槽位锁定）、槽位 2（实例锁定）、槽位 3（均未锁定）。执行 `OpenNextChest{min_slot_plus_one:0}` → `Ok (returned_a=3, returned_b=1)`：仅未锁定箱开启并消耗（该格清空），两个锁定箱格子保持 `count=1` 且锁定字段不变；再次执行 `OpenNextChest{0}` → `NoOp (0,0)`，前后两次快照完全一致（第二只锁定箱未被误开）。
+- **步骤 9 死亡恢复正路径**：`Normal` 难度下经 `EnterMap` 进入 70 级普通图 `Volcano7`，等待角色被击杀（`player=Dead`）后：① `RecoverDeath{retreat:true}` → `Ok (1,1)`，稳定回到 `Town` 且 `player != Dead`；② 再次入图等待死亡后 `RecoverDeath{retreat:false}` → `Ok (0,1)`，短时内 `player` 脱离 `Dead`（复活读条 `Channeling`）；③ 复活后被高等级怪再次击杀，用 `RecoverDeath{retreat:true}` 收尾稳定回 `Town`。
+- **回执与备份**：上述全部原生动作均生成 `kind=executor_native`、`source=executor` 回执，回执内 `backup.files > 0` 且 `schema=1`（逐次 D-016 存档备份）；验收证据与解密后的存档夹具留存在仓库外验收目录。
+
+仍待在线角色的项：M12a 在线非空 `RunPlan` 首采、M13 在线角色子集验收（均需在线角色，本地角色不产生对应数据）。
 
 ### 8.2 路由与设置接口（`crates/deskrawl-app/src/routes.rs`、`app/managed.rs`）
 
