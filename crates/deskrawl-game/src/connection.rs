@@ -31,6 +31,7 @@ use crate::runtime::RuntimeTypes;
 use crate::snapshot::lock_target;
 use crate::snapshot::{AssetSource, Snapshot, capture_with_assets};
 use crate::storage::{self, StorageRuntime, StorageState};
+use crate::wave_plan::{WavePlanRuntime, WavePlanTypes};
 use crate::write::{
     ByteWrite, LockField, LockSlot, SaveState, WriteRuntime, compare_and_write,
     identify_game_manager, identify_save_fields, save_directories, slot_identity, uid_digest,
@@ -94,6 +95,7 @@ struct Auxiliary {
     state: StateRuntime,
     character: CharacterRuntime,
     storage: StorageRuntime,
+    wave_plan: WavePlanRuntime,
 }
 
 /// 辅助类型错误只保留原因部分，其余错误保留完整文本。
@@ -154,12 +156,14 @@ fn locate(
     let state = StateTypes::identify(&model);
     let character_types = character::identify(&model);
     let storage_types = storage::identify(&model, logical.get(LogicalKey::Slot));
+    let wave_plan_types = WavePlanTypes::identify(&model);
     let mut indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
     indices.extend(save.iter().chain(&localization).map(|t| t.index));
     indices.extend(manager.iter().map(|(t, _)| t.index));
     indices.extend(state.indices());
     indices.extend(character_types.indices());
     indices.extend(storage_types.indices());
+    indices.extend(wave_plan_types.indices());
     let by_index = type_info_slots_for(model.pe(), &model, &indices)?;
     let addresses = |index: u32| -> Option<Vec<u64>> {
         by_index
@@ -200,6 +204,7 @@ fn locate(
         state: state.into_runtime(addresses),
         character: character_types.into_runtime(addresses),
         storage: storage_types.into_runtime(addresses),
+        wave_plan: wave_plan_types.into_runtime(addresses),
     };
     Ok((runtime, catalog, aux, layouts))
 }
@@ -494,6 +499,15 @@ impl GameConnection {
         self.refresh()?;
         let save = self.aux.save.as_ref().ok();
         Ok(self.aux.character.read(&self.process, &self.runtime, save))
+    }
+
+    /// 读取在线关卡波次掉落计划预览（`docs/m12a-spec.md`，纯只读，不留本地历史）。
+    pub fn wave_plan_preview(&mut self) -> Result<crate::wave_plan::WavePlanPreview, GameError> {
+        self.refresh()?;
+        Ok(self
+            .aux
+            .wave_plan
+            .read(&self.process, self.runtime.offsets()))
     }
 
     /// 读取仓库页与格位布局（`docs/m11b-spec.md` 第 2 节，只读）。

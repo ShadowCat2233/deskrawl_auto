@@ -1279,6 +1279,284 @@ impl App {
         }))
     }
 
+    /// `GET /api/v1/plan/preview`：当前在线战斗关卡的掉落计划预览（M12a，纯只读、不缓存、不落盘）。
+    pub fn plan_preview_json(&self) -> Result<Value, AppError> {
+        use deskrawl_core::plan_preview::{
+            PlanDefInput, PlanItemInput, PlanModifierInput, evaluate_plan_item,
+        };
+        use deskrawl_core::{EnumKind, ItemCategory, Outcome};
+        use deskrawl_game::WavePlanStatus;
+
+        let preview = self.backend.wave_plan_preview()?;
+        let inner = self.inner();
+        let enums = inner.enum_catalog.as_ref().ok_or(AppError::NotConnected)?;
+        let item_catalog = inner.item_catalog.as_ref();
+        let default_lang = item_catalog
+            .and_then(|c| c.default_language())
+            .unwrap_or("English");
+        let lang = effective_language(&inner).unwrap_or_else(|| default_lang.to_owned());
+        let lang = lang.as_str();
+
+        let (ruleset, rules_message) = if inner.rules.rules.is_empty() {
+            (None, Some("规则未编译或为空，本页暂不显示规则高亮"))
+        } else {
+            match inner.rules.compile(enums) {
+                Ok(compiled) => (Some(compiled), None),
+                Err(_) => (None, Some("规则编译失败，本页暂不显示规则高亮")),
+            }
+        };
+        let rules_available = ruleset.is_some();
+        let mut issues = preview.issues.clone();
+        if let Some(msg) = rules_message {
+            issues.push(msg.to_owned());
+        }
+
+        let mut valid_item_count = 0usize;
+        let mut skipped_item_count = 0usize;
+        let mut total_qty = 0i64;
+        let mut total_gold = 0i64;
+        let mut waves = Vec::new();
+
+        if preview.status == WavePlanStatus::Ready {
+            for wave in &preview.waves {
+                total_gold = total_gold.saturating_add(i64::from(wave.gold.max(0)));
+                let mut items = Vec::new();
+                for item in &wave.items {
+                    let def_input = item.def.as_ref().map(|d| PlanDefInput {
+                        item_type: d.item_type,
+                        base_rarity: d.base_rarity,
+                        equip_slot: d.equip_slot,
+                        class_mask: d.class_mask,
+                        max_stack: d.max_stack,
+                        has_ancient_of: d.has_ancient_of,
+                    });
+                    let input = PlanItemInput {
+                        base_item_id: item.base_item_id.clone(),
+                        slot: item.slot.clone(),
+                        rarity: item.rarity.clone(),
+                        item_level: item.item_level,
+                        ancient: item.ancient,
+                        black_mist: item.black_mist,
+                        qty: item.qty,
+                        modifiers: item
+                            .modifiers
+                            .iter()
+                            .map(|m| PlanModifierInput {
+                                stat: m.stat.clone(),
+                                modifier_type: m.modifier_type.clone(),
+                                value: m.value,
+                            })
+                            .collect(),
+                        def: def_input,
+                    };
+                    let ev = evaluate_plan_item(&input, enums, ruleset.as_ref());
+                    if ev.resolvable {
+                        valid_item_count += 1;
+                        total_qty = total_qty.saturating_add(i64::from(item.qty.max(0)));
+                    } else {
+                        skipped_item_count += 1;
+                    }
+
+                    let name = item_catalog
+                        .and_then(|c| c.item_name(&item.base_item_id, lang))
+                        .unwrap_or(&item.base_item_id);
+                    let icon_asset =
+                        if deskrawl_game::icons::is_valid_icon_asset(&item.base_item_id) {
+                            Some(item.base_item_id.clone())
+                        } else {
+                            None
+                        };
+
+                    let rarity_label = ev.rarity_constant.as_deref().map_or_else(
+                        || format!("#{}", ev.rarity_value),
+                        |constant| {
+                            item_catalog
+                                .and_then(|c| c.enum_label(EnumKind::Rarity, constant, lang))
+                                .unwrap_or(constant)
+                                .to_owned()
+                        },
+                    );
+                    let rarity_color = if item.black_mist {
+                        item_catalog
+                            .and_then(|c| c.rarity_color("BlackMist"))
+                            .or_else(|| {
+                                ev.rarity_constant.as_deref().and_then(|constant| {
+                                    item_catalog.and_then(|c| c.rarity_color(constant))
+                                })
+                            })
+                    } else {
+                        ev.rarity_constant.as_deref().and_then(|constant| {
+                            item_catalog.and_then(|c| c.rarity_color(constant))
+                        })
+                    };
+
+                    let slot_name = enums
+                        .name_of(EnumKind::EquipSlot, i64::from(ev.equip_slot_value))
+                        .map(str::to_owned);
+                    let slot_label = slot_name.as_deref().map_or_else(
+                        || ev.equip_slot_value.to_string(),
+                        |constant| {
+                            item_catalog
+                                .and_then(|c| c.enum_label(EnumKind::EquipSlot, constant, lang))
+                                .unwrap_or(constant)
+                                .to_owned()
+                        },
+                    );
+
+                    let category = item_catalog
+                        .and_then(|c| c.item_category(&item.base_item_id))
+                        .or_else(|| {
+                            item.def.as_ref().and_then(|d| {
+                                enums
+                                    .name_of(EnumKind::ItemType, i64::from(d.item_type))
+                                    .map(ItemCategory::from_item_type_name)
+                            })
+                        })
+                        .unwrap_or(ItemCategory::Other);
+
+                    let modifiers: Vec<Value> = item
+                        .modifiers
+                        .iter()
+                        .zip(ev.affixes.iter())
+                        .map(|(m, a)| {
+                            let stat_const = if a.stat_fallback {
+                                None
+                            } else {
+                                enums.name_of(EnumKind::Stat, i64::from(a.stat))
+                            };
+                            let stat_label = match stat_const {
+                                Some(c) => item_catalog
+                                    .and_then(|cat| cat.enum_label(EnumKind::Stat, c, lang))
+                                    .unwrap_or(c)
+                                    .to_owned(),
+                                None => item_catalog
+                                    .and_then(|cat| cat.enum_label(EnumKind::Stat, &m.stat, lang))
+                                    .unwrap_or(&m.stat)
+                                    .to_owned(),
+                            };
+                            let kind_const = if a.kind_fallback {
+                                None
+                            } else {
+                                enums.name_of(EnumKind::ModifierKind, i64::from(a.kind))
+                            };
+                            let kind_label = match kind_const {
+                                Some(c) => item_catalog
+                                    .and_then(|cat| cat.enum_label(EnumKind::ModifierKind, c, lang))
+                                    .unwrap_or(c)
+                                    .to_owned(),
+                                None => m.modifier_type.clone(),
+                            };
+                            let mut warnings = Vec::new();
+                            if a.stat_fallback {
+                                warnings.push("属性名未识别（游戏内将按默认属性结算）");
+                            }
+                            if a.kind_fallback {
+                                warnings.push("词条数值类型未识别（游戏内将按默认类型结算）");
+                            }
+                            if !a.value_valid {
+                                warnings.push("词条数值非有限值，实际效果以游戏结算为准");
+                            }
+                            let warning = if warnings.is_empty() {
+                                Value::Null
+                            } else {
+                                json!(warnings.join("；"))
+                            };
+                            json!({
+                                "stat_label": stat_label,
+                                "kind_label": kind_label,
+                                "value": a.value,
+                                "value_valid": a.value_valid,
+                                "raw_stat": m.stat,
+                                "raw_kind": m.modifier_type,
+                                "warning": warning,
+                            })
+                        })
+                        .collect();
+
+                    let highlight = rules_available
+                        && ev.resolvable
+                        && matches!(ev.outcome, Outcome::Match | Outcome::Unknown);
+                    items.push(json!({
+                        "name": name,
+                        "icon_asset": icon_asset,
+                        "category": category.as_str(),
+                        "category_label": category.label(),
+                        "rarity": {
+                            "value": ev.rarity_value,
+                            "name": ev.rarity_constant,
+                            "label": rarity_label,
+                            "color": rarity_color,
+                            "fallback": ev.rarity_fallback,
+                            "raw": item.rarity,
+                        },
+                        "equip_slot": {
+                            "value": ev.equip_slot_value,
+                            "name": slot_name,
+                            "label": slot_label,
+                            "from_plan": ev.equip_slot_from_plan,
+                        },
+                        "item_level": item.item_level,
+                        "qty": item.qty,
+                        "ancient": item.ancient,
+                        "black_mist": item.black_mist,
+                        "sockets": item.sockets,
+                        "drop_id": item.drop_id,
+                        "base_item_id": item.base_item_id,
+                        "resolvable": ev.resolvable,
+                        "skipped_reason": if ev.resolvable {
+                            Value::Null
+                        } else {
+                            json!("物品定义未解析，实际结算将被跳过")
+                        },
+                        "modifiers": modifiers,
+                        "rule": {
+                            "outcome": ev.outcome,
+                            "decider": ev.decider_name,
+                            "active_names": ev.active_names,
+                            "highlight": highlight,
+                        },
+                    }));
+                }
+                waves.push(json!({
+                    "wave": wave.wave,
+                    "wave_type": wave.wave_type,
+                    "level": wave.level,
+                    "enemy_count": wave.enemy_count,
+                    "boss_groups": wave.boss_groups,
+                    "planned_xp": wave.planned_xp,
+                    "gold": wave.gold,
+                    "potion_charges": wave.potion_charges,
+                    "loot_present": wave.loot_present,
+                    "items": items,
+                }));
+            }
+        }
+
+        Ok(json!({
+            "status": preview.status,
+            "reason": preview.reason,
+            "reason_code": preview.reason_code,
+            "area": preview.area,
+            "game_state": preview.game_state,
+            "character_mode": preview.character_mode,
+            "summary": {
+                "map_id": preview.map_id,
+                "difficulty": preview.difficulty,
+                "mythic_tier": preview.mythic_tier,
+                "is_mythic_map": preview.is_mythic_map,
+                "wave_count": preview.waves.len(),
+                "valid_item_count": valid_item_count,
+                "skipped_item_count": skipped_item_count,
+                "total_qty": total_qty,
+                "total_gold": total_gold,
+                "total_planned_xp": preview.total_planned_xp,
+                "rules_available": rules_available,
+            },
+            "waves": waves,
+            "issues": issues,
+        }))
+    }
+
     /// `POST /api/v1/rules/copy`：按装备复制规则（`docs/m11a-spec.md` 第 4 节）。
     pub fn copy_rule(
         &self,

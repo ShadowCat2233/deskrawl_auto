@@ -1466,3 +1466,151 @@ details.card > summary {
 .storage-receipt-item p {
   margin: 0.15rem 0;
 }
+
+/* 掉落预览（M12a） */
+.plan-banner {
+  margin-bottom: 0.75rem;
+}
+
+.plan-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
+}
+
+.plan-auto-note {
+  font-size: 0.8rem;
+}
+
+.plan-state {
+  color: var(--muted);
+}
+
+.plan-state-error {
+  color: var(--bad);
+}
+
+.plan-summary-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.plan-map-id {
+  font-weight: 700;
+  padding: 0.1rem 0.4rem;
+  background: var(--sunken);
+  border-radius: 4px;
+}
+
+.plan-issues {
+  margin: 0.5rem 0 0;
+  padding-left: 1.2rem;
+}
+
+.plan-wave > summary {
+  display: block;
+  line-height: 1.5;
+}
+
+.plan-loot-line {
+  margin: 0.25rem 0 0.75rem;
+  color: var(--muted);
+}
+
+.plan-item-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+}
+
+.plan-item {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--sunken);
+  padding: 0.7rem 0.8rem;
+}
+
+.plan-item-match {
+  border: 1.5px solid var(--ok);
+  background: color-mix(in srgb, var(--ok) 9%, var(--card));
+}
+
+.plan-item-unknown {
+  border: 1.5px dashed var(--warn);
+  background: color-mix(in srgb, var(--warn) 9%, var(--card));
+}
+
+.plan-item-skipped {
+  opacity: 0.62;
+  border-style: dashed;
+}
+
+.plan-item-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.plan-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.plan-item-qty {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.plan-item-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+  margin-top: 0.35rem;
+}
+
+.plan-item-badges .badge {
+  margin-left: 0;
+}
+
+.plan-badge-bad {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+
+.plan-badge-warn {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.plan-mod-list {
+  margin: 0.45rem 0 0;
+  padding-left: 1.1rem;
+  font-size: 0.85rem;
+}
+
+.plan-mod-item {
+  margin-bottom: 0.2rem;
+}
+
+.plan-mod-kind {
+  font-size: 0.75rem;
+}
+
+.plan-mod-warn {
+  color: var(--warn);
+  font-size: 0.76rem;
+}
+
+.plan-skip-note {
+  margin: 0.45rem 0 0;
+  color: var(--bad);
+  font-size: 0.76rem;
+}

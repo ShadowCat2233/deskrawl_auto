@@ -40,7 +40,7 @@
 | 角色模式 | `SaveSystem` 单例 → 唯一的 `CharacterMode` 类型实例字段 | 枚举 `CharacterMode`：`Local=0`、`Online=1`（实机读取与反汇编常量比较双重核对） |
 | 当前区域 | `GameAreaManager` 单例 → 唯一的 `GameArea` 类型实例字段 | 枚举 `GameArea`：`Combat`、`Town`、`Fishing` |
 | 游戏状态 | `GameManager` 单例 → 唯一的 `GameState` 类型实例字段 | 枚举 `GameState`：`MainMenu`、`Playing` |
-| 当前地图 | `GameManager.ActiveMap`（未混淆字段名） | `MapData` 引用；应与 `WaveManager` 上唯一的 `MapData` 类型实例字段（当前地图）指向同一对象 |
+| 当前地图 | `GameManager.ActiveMap`（未混淆字段名） | `MapData` 引用；应与 `WaveManager` 当前地图引用指向同一对象（注：`WaveManager` 上 `MapData` 类型实例字段有多个，实现时以“其中至少一个字段值等于 `ActiveMap`”核对，不能按类型唯一筛选） |
 | 本局计划引用 | `GameManager` 上唯一的 `RunPlan` 类型实例字段 | `RunPlan` 引用，服务器开局成功响应写入 |
 | 波次装载计划与有效标志 | `GameManager.WaveManager` → `WaveManager` 上唯一的 `RunPlan` 类型实例字段，以及计划装载方法写入的布尔标志字段 | 计划引用与“计划非空且波次数组非空”有效布尔标志 |
 
@@ -71,7 +71,7 @@
 2. `GameState == GameState.Playing`（排除主菜单与登录/结算加载态）。
 3. `SaveSystem` 的 `CharacterMode == CharacterMode.Online`（服务器计划仅在线下发；若后续维护者希望支持本地自定义计划预览，应另起独立规格，不与“在线掉落预览”混用门禁）。
 4. `GameManager` 的本局计划引用 `gm_plan != 0`，且与 `WaveManager` 的计划引用字段值相等（同对象），且 `WaveManager` 的计划有效布尔字段原始字节为 `1`。
-5. `GameManager.ActiveMap != 0` 且其原生对象指针（`m_CachedPtr`）非 0，并与 `WaveManager` 的当前 `MapData` 字段值相等。
+5. `GameManager.ActiveMap != 0` 且其原生对象指针（`m_CachedPtr`）非 0，且 `WaveManager` 的 `MapData` 类型实例字段值中至少有一个等于 `ActiveMap`（该类有多个 `MapData` 字段，修正本节原“唯一 `MapData` 字段”表述）。
 6. `RunPlan.waves` 引用非 0，数组长度在 `1..=MAX_PLAN_WAVES`（建议规范上限取 `1000` 作为合理局波数保护；探针内部通用上限为 `100,000`）。
 7. 地图标识一致：`RunPlan.mapId` 非空，且等于 `ActiveMap` 的原生资产名（第 1 节的无调用 SSO 提取值，做 ordinal 大小写敏感比较）。
 

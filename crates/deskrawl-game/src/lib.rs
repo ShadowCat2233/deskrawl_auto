@@ -43,6 +43,7 @@ pub mod script_layout;
 pub mod snapshot;
 pub mod storage;
 mod sys;
+mod wave_plan;
 pub mod write;
 
 pub use catalog::enum_catalog;
@@ -68,6 +69,9 @@ pub use process::{GameProcess, MemoryReader, MemoryWriter, ProcessWriter};
 pub use registration::MetadataRegistration;
 pub use snapshot::{AssetSource, Snapshot, capture, capture_with_assets};
 pub use storage::{StoragePage, StorageState};
+pub use wave_plan::{
+    WavePlanDefData, WavePlanItem, WavePlanModifier, WavePlanPreview, WavePlanStatus, WavePlanWave,
+};
 pub use write::{
     ByteOutcome, ByteWrite, LockField, LockSlot, SaveState, compare_and_write, uid_digest,
 };

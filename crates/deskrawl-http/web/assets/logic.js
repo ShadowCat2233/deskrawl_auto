@@ -993,3 +993,37 @@ export function captureText(result) {
   }
   return result?.reason === "cancelled" ? "已取消录制。" : "10 秒内没有按下组合键。";
 }
+
+// 千分位整数格式化（非有限数或 null 回退 "0"），用于计划经验与金币显示。
+export function formatGroupedInt(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "0";
+  }
+  const n = Math.trunc(value);
+  const sign = n < 0 ? "-" : "";
+  return sign + String(Math.abs(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+// 严格 #rrggbb 颜色校验，防止把接口返回值拼进 CSS。
+export function isSafeHexColor(value) {
+  return typeof value === "string" && HEX_COLOR.test(value);
+}
+
+// 计划物品数量后缀：qty > 1 显示 ×N，其余不显示。
+export function planQtySuffix(qty) {
+  return typeof qty === "number" && Number.isFinite(qty) && qty > 1 ? `×${Math.trunc(qty)}` : "";
+}
+
+// 非 ready 状态或缺少原因时的中文回退说明。
+export function planStatusMessage(data) {
+  if (data && typeof data.reason === "string" && data.reason.trim() !== "") {
+    return data.reason;
+  }
+  if (data?.status === "unavailable") {
+    return "当前不可预览掉落计划：请使用在线角色进入战斗关卡后查看。";
+  }
+  if (data?.status === "changing") {
+    return "计划数据正在变化，下一轮自动重试。";
+  }
+  return "暂无掉落预览数据。";
+}

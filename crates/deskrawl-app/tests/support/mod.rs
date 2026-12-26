@@ -23,7 +23,7 @@ use deskrawl_core::{
 };
 use deskrawl_game::{
     ByteOutcome, ByteWrite, CharacterEquipment, GameStatus, LockField, LockSlot, SaveState,
-    StoragePage, StorageState, uid_digest,
+    StoragePage, StorageState, WavePlanPreview, uid_digest,
 };
 use deskrawl_http::{Server, ServerConfig, ShutdownHandle};
 use deskrawl_steam::{SteamConfig, TlsRoots as SteamRoots};
@@ -311,6 +311,10 @@ pub struct FakeBackend {
     pub catalog_override: Mutex<Option<EnumCatalog>>,
     /// 模拟的角色已穿戴装备（M11a）。
     pub character: Mutex<Option<CharacterEquipment>>,
+    /// 模拟的掉落计划预览（M12a）；`None` 时返回 `unavailable`。
+    pub wave_plan: Mutex<Option<WavePlanPreview>>,
+    /// 覆盖 `item_catalog()` 返回的物品目录（M12a 测试用）。
+    pub item_catalog_override: Mutex<Option<ItemCatalog>>,
     /// 覆盖快照中的背包非空格子（`Some` 时替换默认夹具；M11b 测试用）。
     pub inventory_slots: Mutex<Option<Vec<Slot>>>,
     /// 覆盖快照中的仓库非空格子（`Some` 时替换默认空仓库；M11b 测试用）。
@@ -508,7 +512,21 @@ impl GameBackend for FakeBackend {
 
     fn item_catalog(&self) -> Result<ItemCatalog, AppError> {
         self.require()?;
-        Ok(item_catalog())
+        Ok(self
+            .item_catalog_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(item_catalog))
+    }
+
+    fn wave_plan_preview(&self) -> Result<WavePlanPreview, AppError> {
+        self.require()?;
+        self.wave_plan
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| AppError::Game("当前后端不支持掉落计划读取".to_owned()))
     }
 
     fn runtime_types(&self) -> Result<Vec<RuntimeType>, AppError> {

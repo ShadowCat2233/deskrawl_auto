@@ -31,6 +31,7 @@ mod eval;
 mod item_catalog;
 pub mod market;
 mod model;
+pub mod plan_preview;
 pub mod power;
 mod preview;
 mod reach;

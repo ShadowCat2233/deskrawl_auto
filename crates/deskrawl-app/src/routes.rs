@@ -46,6 +46,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/game/snapshot", get(game_snapshot))
         .route("/catalog", get(catalog))
         .route("/character", get(character))
+        .route("/plan/preview", get(plan_preview))
         .route("/catalog/icon/{asset}", get(catalog_icon))
         .route("/rules", get(rules))
         .route("/rules/save", post(rules_save))
@@ -263,6 +264,14 @@ async fn game_snapshot(State(app): AppState) -> ApiResult {
 async fn character(State(app): AppState) -> ApiResult {
     let worker = Arc::clone(&app);
     let value = tokio::task::spawn_blocking(move || worker.character_json())
+        .await
+        .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
+    ok(&value)
+}
+
+async fn plan_preview(State(app): AppState) -> ApiResult {
+    let worker = Arc::clone(&app);
+    let value = tokio::task::spawn_blocking(move || worker.plan_preview_json())
         .await
         .map_err(|e| AppError::Internal(format!("后台任务异常结束：{e}")))??;
     ok(&value)

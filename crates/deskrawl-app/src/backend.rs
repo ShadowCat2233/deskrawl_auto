@@ -9,7 +9,7 @@ use deskrawl_core::{ContainerKind, EnumCatalog, ItemCatalog, Snapshot};
 use deskrawl_exec_proto::ActionsFile;
 use deskrawl_game::{
     ByteWrite, CharacterEquipment, GameConnection, GameError, GameInstall, GameModel, GameStatus,
-    LockSlot, SaveState, StorageState, discover_executor_entries, steam_build_id,
+    LockSlot, SaveState, StorageState, WavePlanPreview, discover_executor_entries, steam_build_id,
 };
 
 use crate::error::AppError;
@@ -56,6 +56,11 @@ pub trait GameBackend: Send + Sync {
     /// 仓库页布局与各页解锁/占用状态（M11b，只读）。
     fn storage_state(&self) -> Result<StorageState, AppError> {
         Err(AppError::Game("当前后端不支持仓库页状态读取".to_owned()))
+    }
+
+    /// 当前战斗关卡在线掉落计划预览（M12a，只读，不缓存、不落盘）。
+    fn wave_plan_preview(&self) -> Result<WavePlanPreview, AppError> {
+        Err(AppError::Game("当前后端不支持掉落计划读取".to_owned()))
     }
 
     // ---- 写操作（`docs/write-spec.md`；编排在 `writes` 模块） ----
@@ -200,6 +205,10 @@ impl GameBackend for GameReader {
 
     fn storage_state(&self) -> Result<StorageState, AppError> {
         self.with_connection(GameConnection::storage_state)
+    }
+
+    fn wave_plan_preview(&self) -> Result<WavePlanPreview, AppError> {
+        self.with_connection(GameConnection::wave_plan_preview)
     }
 
     fn write_blocker(&self) -> Option<String> {

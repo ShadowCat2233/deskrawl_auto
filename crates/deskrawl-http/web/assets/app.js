@@ -6,6 +6,7 @@ import { documentWarnings, errorSummary, gameStatusText } from "./logic.js";
 import { createInventory } from "./view-inventory.js";
 import { createStorage } from "./view-storage.js";
 import { createCharacter } from "./view-character.js";
+import { createPlanPreview } from "./view-plan.js";
 import { createRules } from "./view-rules.js";
 import { createAdapt } from "./view-adapt.js";
 import { createLogs } from "./view-logs.js";
@@ -14,7 +15,7 @@ import { createSettings } from "./view-settings.js";
 import { createManaged } from "./view-managed.js";
 import { createSteam } from "./view-steam.js";
 
-const TABS = ["inventory", "storage", "character", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
+const TABS = ["inventory", "storage", "character", "plan", "rules", "managed", "steam", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
@@ -275,6 +276,10 @@ function selectTab(name, focus = false) {
   if (!TABS.includes(name)) {
     return;
   }
+  const previousTab = activeTab;
+  if (previousTab !== name) {
+    views[previousTab]?.hide?.();
+  }
   activeTab = name;
   for (const tab of TABS) {
     const tabButton = document.getElementById(`tab-${tab}`);
@@ -415,6 +420,10 @@ async function start() {
   views.inventory = createInventory(ctx, document.getElementById("panel-inventory"));
   views.storage = createStorage(ctx, document.getElementById("panel-storage"));
   views.character = createCharacter(ctx, document.getElementById("panel-character"));
+  views.plan = createPlanPreview(ctx, document.getElementById("panel-plan"));
+  window.addEventListener("pagehide", () => {
+    views[activeTab]?.hide?.();
+  });
   views.rules = createRules(ctx, document.getElementById("panel-rules"));
   views.managed = createManaged(ctx, document.getElementById("panel-managed"));
   views.steam = createSteam(ctx, document.getElementById("panel-steam"));
