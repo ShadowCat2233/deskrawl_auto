@@ -550,3 +550,11 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 - `POST /m14/manual-auction/preview`：`{ slots: [背包下标整数 | {container:"inventory"|"storage", index}], also_sell_steam: bool, ttl_ms?: 0..=60000 }`。不读取也不修改自动开关/七类名单/强制保留名单；仍要求主城、托管暂停、排除穿戴与原生不可交易物品（不改锁定）。仓库项返回 `need_retrieve_from_storage: true` 与先取回提示且不进入可提交集。`also_sell_steam: true` 时先核验 Steam 会话/账号与行情报价，核验失效直接拒绝预览（400），绝不静默改成 `false`。返回服务端保存的 `preview_id` 与物品明细（含 `expires_at_ms`）。
 - `POST /m14/manual-auction/submit`：`{ preview_id, confirm_risk: true, verify_rounds?, verify_interval_ms? }`。校验预览存在、未过期（60 秒）、未取消、账号指纹一致并先完整备份；逐件复核当前背包 uid/instance_id 与可交易性（变化则跳过该件不影响其余件），以 `consumed_uids` 防同一预览重复提交；执行途中 Steam 核验失效立即中止后续同时出售（不静默降级为纯游戏上传）。已发送请求只走三层日志核验。
 - `POST /m14/manual-auction/cancel`：`{ preview_id }` → `{ cancelled: true, stopped_unsubmitted, note }`。仅停止后续未提交批次；已发送的请求继续由三层日志只核验，不强行撤销已上服务器挂牌。
+
+## 17. M15 对照补齐接口（v2.0.2 对齐第一批）
+
+- `POST /inventory/unlock-all`：`{mode: "dry_run"|"test"|"apply", expected_snapshot, scope?: "all"|"inventory"|"storage"}`。把所选范围内全部已锁定格子（背包与仓库合计，最多 50 格/批）生成解锁批次，响应同写入接口（`operation_id`、`receipt_id`）。无锁定格子返回 400 `invalid_request`；`expected_snapshot` 过期返回 409 `stale_snapshot`；首次 `apply` 仍受“只允许一项”约束。
+- `POST /rules/apply` 新增可选 `scope`（缺省 `all`），仅对所选容器范围内的命中格子生成锁定计划。
+- `GET /inventory/export?scope=all|inventory|storage&format=json|csv`：导出当前快照物品清单（容器、格号、uid、资源名、显示名、类型、部位、数量、等级、品质、强化、远古/黑雾、锁定、规则判定与规则 id、品类），`Content-Disposition: attachment`。
+- `GET /ledger?kind=&limit=`：物品流转台账（从新到旧）。`kind` 可为 `gain` / `remove` / `consume` / `lock` / `unlock`（缺省全部），`limit` 1–2000。连接后首份快照作为基线，后续监视刷新按差分追加条目并落盘到 `<数据目录>/runtime/item-ledger.jsonl`；条目字段：`time`、`kind`、`item`（本地化名称或资源名）、`count`、`source {container,index}`、`target`、`result`。
+- `POST /monitor` 与 `settings.monitor` 新增 `auto_lock_new`（默认 `false`）：开启后监视循环按刷新间隔采样（即使 `enabled=false` 也会为持续监控采样），新获得的装备 uid 命中已启用规则（判定 `match` 且规则动作 `lock`）且未锁定时自动发起锁定批次；基线在连接/首次观察时建立，已有装备不会被处理（与原工具一致）；首次 `apply` 只处理 1 格，其余新增保持待处理状态在下一轮继续。开启后 `GET /state.monitor.auto_lock_new` 可读。
