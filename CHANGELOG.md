@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **M15 对照补齐（v2.0.2 对齐第二/三批）**：
+  - 合成高级选项：跳过符文基础资源键、允许解锁并消耗锁定物品（`needs_unlock` 逐件解锁交接）、命中规则装备参与、最高产出品质过滤；`CubeTransmute` 支持 1–10 槽按实时配方 `count` 规划。
+  - 深度托管：背包宝箱满 N 回城开箱（`return_on_full_chests`）、世界首领难度（`world_boss_difficulty`）、按部位换装偏好（指定暗金/任意暗金/不参与/过渡装）。
+  - 适配包：自动检查（默认关闭，30 秒后 + 每 5 分钟）与回退上一套（`POST /adapt` `action: "rollback"`）。
+  - 仓库：后台自动整理（默认关闭，定时将未锁定宝石/符文及背包空格达阈值时的装备存入分区页，复用搬运预检/备份/回执）；分区与品质处置快捷预设。
+  - Steam：改价重挂（撤单 → 等待库存 → 新价预览 → 上架）与可选的挂单 5 秒自动刷新。
+
 - **M14a / M14b 合成、成长预设、神秘商人只读规划与拍卖行/Steam 联动（规范 `docs/m14a-spec.md`、`docs/m14b-spec.md`，D-037 至 D-048）**：
   - 协议 v4（`deskrawl-exec-proto`）：`SHM_SIZE` 65536（16 KiB 结果区 `result`），钩子消息 `deskrawl_auto.executor.v4`；新增 `ArmM14`、`M14Query`（kind 1–8，含只读 `InventoryInstances` 实例编号/强化/孔数/`gpc` 预检与 `AsyncPoll`/`AsyncClear`）、`CubeTransmute`（固定 9 个互异背包格 uid）、`AuctionUploadStart`、`AuctionLocalRemove`、`TalentAddPoint`、`LifeSkillLearn`，全部 `deny_unknown_fields` 强类型 JSON 参数与规范字一致性校验。
   - `M14Actions` 白名单与组件（`deskrawl-game`、`deskrawl-executor`）：19 方法、8 单例、51 字段、3 常量独立槽（不影响 M13）；`ArmM14` 进程内 token/RVA/代码摘要/参数引用属性/字段偏移类型全核对且失败保持旧槽。原生异步回调采用白名单闭合委托桥（`Action3` 跳板与 `Func<String,Boolean>` 谓词跳板纯内存读取有界拷贝、模块 PIN 防迟到回调崩溃、GC 句柄释放、超时后忽略迟到写入）；所有写命令仅主城 `Playing` 且校验 `save_busy`/云请求/切图忙与 uid/instance_id 精确匹配；天赋白名单明确排除 `gix` 减点。
