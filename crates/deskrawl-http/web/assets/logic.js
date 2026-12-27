@@ -733,7 +733,7 @@ export function gameStatusText(game) {
 
 export function documentWarnings(documents) {
   const out = [];
-  const names = { settings: "设置", rules: "规则" };
+  const names = { settings: "设置", rules: "规则", affix_combos: "词条组合" };
   for (const [key, label] of Object.entries(names)) {
     const status = documents?.[key];
     if (status === "corrupt") {

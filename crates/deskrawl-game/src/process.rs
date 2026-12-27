@@ -262,6 +262,11 @@ impl GameProcess {
         self.pid
     }
 
+    /// 枚举目标进程已提交且可读的区域 `(起始地址, 字节长度)`（纯 `VirtualQueryEx` 属性查询）。
+    pub fn readable_regions(&self) -> Vec<(u64, u64)> {
+        self.handle.readable_regions()
+    }
+
     /// 进程映像路径。
     pub fn image_path(&self) -> &Path {
         &self.image_path

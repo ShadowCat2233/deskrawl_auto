@@ -46,6 +46,7 @@
 | `Rules` | `config/rules.json` | JSON | 1 |
 | `Managed` | `config/managed.json` | JSON | 1 |
 | `Trust` | `config/trust.toml` | TOML | 1 |
+| `AffixCombos` | `config/affix-combos.json` | JSON | 1 |
 
 JSON 文档顶层必须是对象，含整数字段 `"schema"`。TOML 文档顶层含整数键 `schema`。
 

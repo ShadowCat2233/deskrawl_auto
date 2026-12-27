@@ -9,6 +9,7 @@ import { createCharacter } from "./view-character.js";
 import { createPlanPreview } from "./view-plan.js";
 import { createFarmView } from "./view-farm.js";
 import { createRules } from "./view-rules.js";
+import { createCombos } from "./view-combos.js";
 import { createAdapt } from "./view-adapt.js";
 import { createLogs } from "./view-logs.js";
 import { createReceipts } from "./view-receipts.js";
@@ -17,7 +18,7 @@ import { createManaged } from "./view-managed.js";
 import { createSteam } from "./view-steam.js";
 import { createM14 } from "./view-m14.js";
 
-const TABS = ["inventory", "storage", "character", "plan", "farm", "rules", "managed", "steam", "m14", "adapt", "receipts", "logs", "settings"];
+const TABS = ["inventory", "storage", "character", "plan", "farm", "rules", "combos", "managed", "steam", "m14", "adapt", "receipts", "logs", "settings"];
 
 const store = {
   state: null,
@@ -431,6 +432,7 @@ async function start() {
     views[activeTab]?.hide?.();
   });
   views.rules = createRules(ctx, document.getElementById("panel-rules"));
+  views.combos = createCombos(ctx, document.getElementById("panel-combos"));
   views.managed = createManaged(ctx, document.getElementById("panel-managed"));
   views.steam = createSteam(ctx, document.getElementById("panel-steam"));
   views.m14 = createM14(ctx, document.getElementById("panel-m14"));

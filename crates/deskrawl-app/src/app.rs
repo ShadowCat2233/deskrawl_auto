@@ -10,7 +10,9 @@ use deskrawl_adapt::{
     PackageInput, PackageSource, SignatureState, StepStatus, TrustDocument, TrustStore,
     VerifyOptions, check_runtime, verify,
 };
-use deskrawl_core::{EnumCatalog, ItemCatalog, Preview, RuleSet, Snapshot, label_preview, preview};
+use deskrawl_core::{
+    AffixComboDoc, EnumCatalog, ItemCatalog, Preview, RuleSet, Snapshot, label_preview, preview,
+};
 use deskrawl_exec_proto::ActionsFile;
 use deskrawl_http::ShutdownHandle;
 use deskrawl_steam::{SteamClient, SteamConfig};
@@ -28,6 +30,7 @@ use crate::executor::{Executor, Win32Executor};
 use crate::revision::{DocStatus, check_revision, current_revision};
 use crate::settings::{MonitorSettings, Settings, WindowSettings};
 
+mod affix_combos;
 mod farm;
 pub use farm::FarmQuery;
 mod m14;
@@ -180,6 +183,8 @@ struct Inner {
     settings_status: DocStatus,
     rules: RuleSet,
     rules_status: DocStatus,
+    affix_combos: AffixComboDoc,
+    affix_combos_status: DocStatus,
     operation: Option<OperationRecord>,
     adapt: AdaptState,
     monitor_error: Option<String>,
@@ -330,6 +335,25 @@ fn load_rules(store: &Store) -> Result<(RuleSet, DocStatus), AppError> {
     }
 }
 
+/// 读取词条组合文档；无法通过校验的文档视为损坏（不覆盖原文件）。
+fn load_affix_combos(store: &Store) -> Result<(AffixComboDoc, DocStatus), AppError> {
+    match store.load(DocumentKind::AffixCombos) {
+        Ok(Loaded::Missing) => Ok((AffixComboDoc::default(), DocStatus::Ok)),
+        Ok(Loaded::Present(doc)) => match &doc.value {
+            DocumentValue::Json(value) => Ok(match AffixComboDoc::from_value(value) {
+                Ok(doc) => (doc, DocStatus::Ok),
+                Err(_) => (AffixComboDoc::default(), DocStatus::Corrupt),
+            }),
+            DocumentValue::Toml(_) => Ok((AffixComboDoc::default(), DocStatus::Corrupt)),
+        },
+        Err(StoreError::Corrupt { .. } | StoreError::Migration { .. }) => {
+            Ok((AffixComboDoc::default(), DocStatus::Corrupt))
+        }
+        Err(StoreError::TooNew { .. }) => Ok((AffixComboDoc::default(), DocStatus::TooNew)),
+        Err(other) => Err(AppError::from_store(other)),
+    }
+}
+
 /// 生成 UUID v4 文本。
 pub fn new_operation_id() -> Result<String, AppError> {
     let mut b = [0u8; 16];
@@ -396,6 +420,7 @@ impl App {
     pub fn new(parts: AppParts) -> Result<Arc<Self>, AppError> {
         let (settings, settings_status) = load_settings(&parts.store)?;
         let (rules, rules_status) = load_rules(&parts.store)?;
+        let (affix_combos, affix_combos_status) = load_affix_combos(&parts.store)?;
         let managed = managed::load(&parts.store)?;
         let managed_summary = managed::summary(managed.machine());
         let log = ActionLog::new(parts.store.data_dir());
@@ -440,6 +465,8 @@ impl App {
                 settings_status,
                 rules,
                 rules_status,
+                affix_combos,
+                affix_combos_status,
                 operation: None,
                 adapt: AdaptState::default(),
                 monitor_error: None,
@@ -592,6 +619,7 @@ impl App {
             "documents": {
                 "settings": inner.settings_status,
                 "rules": inner.rules_status,
+                "affix_combos": inner.affix_combos_status,
             },
             "offline": self.offline_cli || !inner.settings.network.enabled,
             "write_allowed": write_blockers.is_empty(),

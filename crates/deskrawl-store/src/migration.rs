@@ -26,7 +26,7 @@ impl MigrationError {
 /// 因此当前版本 = 1 + 步骤数。
 #[derive(Debug, Clone, Default)]
 pub struct MigrationTable {
-    steps: [Vec<MigrationFn>; 4],
+    steps: [Vec<MigrationFn>; 5],
 }
 
 impl MigrationTable {

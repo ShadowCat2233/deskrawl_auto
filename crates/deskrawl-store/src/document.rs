@@ -17,6 +17,8 @@ pub enum DocumentKind {
     Managed,
     /// `config/trust.toml`
     Trust,
+    /// `config/affix-combos.json`
+    AffixCombos,
 }
 
 /// 文档的文件格式。
@@ -30,7 +32,13 @@ pub enum DocumentFormat {
 
 impl DocumentKind {
     /// 全部文档。
-    pub const ALL: [Self; 4] = [Self::Settings, Self::Rules, Self::Managed, Self::Trust];
+    pub const ALL: [Self; 5] = [
+        Self::Settings,
+        Self::Rules,
+        Self::Managed,
+        Self::Trust,
+        Self::AffixCombos,
+    ];
 
     /// 枚举名的小写形式，也是备份子目录名。
     pub const fn name(self) -> &'static str {
@@ -39,6 +47,7 @@ impl DocumentKind {
             Self::Rules => "rules",
             Self::Managed => "managed",
             Self::Trust => "trust",
+            Self::AffixCombos => "affix_combos",
         }
     }
 
@@ -46,7 +55,9 @@ impl DocumentKind {
     pub const fn format(self) -> DocumentFormat {
         match self {
             Self::Trust => DocumentFormat::Toml,
-            Self::Settings | Self::Rules | Self::Managed => DocumentFormat::Json,
+            Self::Settings | Self::Rules | Self::Managed | Self::AffixCombos => {
+                DocumentFormat::Json
+            }
         }
     }
 
@@ -65,6 +76,7 @@ impl DocumentKind {
             Self::Rules => "rules.json",
             Self::Managed => "managed.json",
             Self::Trust => "trust.toml",
+            Self::AffixCombos => "affix-combos.json",
         }
     }
 
@@ -79,6 +91,7 @@ impl DocumentKind {
             Self::Rules => 1,
             Self::Managed => 2,
             Self::Trust => 3,
+            Self::AffixCombos => 4,
         }
     }
 }
@@ -233,7 +246,13 @@ mod tests {
         let files: Vec<_> = DocumentKind::ALL.iter().map(|k| k.file_name()).collect();
         assert_eq!(
             files,
-            ["settings.json", "rules.json", "managed.json", "trust.toml"]
+            [
+                "settings.json",
+                "rules.json",
+                "managed.json",
+                "trust.toml",
+                "affix-combos.json"
+            ]
         );
         assert_eq!(DocumentKind::Rules.name(), "rules");
         assert_eq!(

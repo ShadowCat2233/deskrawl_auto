@@ -19,7 +19,7 @@ use crate::secret::{self, SecretDocument};
 use crate::time::{Clock, SystemClock};
 
 // 同一进程内对同一文档的保存与恢复必须串行；放在进程级而非实例级，多个 Store 实例同样互斥。
-static DOCUMENT_LOCKS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+static DOCUMENT_LOCKS: [Mutex<()>; 5] = [const { Mutex::new(()) }; 5];
 static RECEIPT_LOCK: Mutex<()> = Mutex::new(());
 static SECRET_LOCK: Mutex<()> = Mutex::new(());
 
@@ -86,7 +86,7 @@ pub struct Store {
     dir: DataDir,
     clock: Arc<dyn Clock>,
     migrations: MigrationTable,
-    refused: Mutex<[bool; 4]>,
+    refused: Mutex<[bool; 5]>,
 }
 
 impl Store {
@@ -102,7 +102,7 @@ impl Store {
             dir,
             clock: options.clock,
             migrations: options.migrations,
-            refused: Mutex::new([false; 4]),
+            refused: Mutex::new([false; 5]),
         })
     }
 
@@ -392,7 +392,7 @@ impl Store {
         secret::remove_dir(&self.dir.steam_webview_dir())
     }
 
-    fn refused_flags(&self) -> MutexGuard<'_, [bool; 4]> {
+    fn refused_flags(&self) -> MutexGuard<'_, [bool; 5]> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

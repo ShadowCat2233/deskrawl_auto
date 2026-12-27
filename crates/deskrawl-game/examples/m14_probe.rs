@@ -400,9 +400,10 @@ fn run() -> Result<(), BoxError> {
                         if let Ok(ptr) = model.pe().u64_at_va(addr, "ptr") {
                             if let Some(s) = read_il2cpp_str(model.pe(), ptr) {
                                 text.push_str(&format!("  ; str@{ptr:#x} = {s:?}"));
-                            } else if ptr & 0xE000_0000 == 0xA000_0000 {
-                                if let Ok(lit) =
-                                    model.metadata().string_literal((ptr & 0x1FFF_FFFF) as u32)
+                            } else if (ptr >> 29) == 5 && ptr & 1 == 1 {
+                                if let Ok(lit) = model
+                                    .metadata()
+                                    .string_literal(((ptr & 0x1FFF_FFFF) >> 1) as u32)
                                 {
                                     text.push_str(&format!("  ; LIT {:?}", lit));
                                 }
@@ -537,6 +538,184 @@ fn run() -> Result<(), BoxError> {
                             "{full}::{mname} params={} VA={:#x} token={:#x}",
                             mdef.parameter_count, va, mdef.token
                         );
+                    }
+                }
+            }
+        }
+        "hex" => {
+            let va: u64 = u64::from_str_radix(
+                args.get(1).ok_or("hex 需要 VA")?.trim_start_matches("0x"),
+                16,
+            )?;
+            let n = args
+                .get(2)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(32);
+            let b = model.pe().read_va(va, n as u64, "bytes")?;
+            println!("{:02x?}", b);
+            let ptr = model.pe().u64_at_va(va, "ptr")?;
+            println!("u64 = {:#x}", ptr);
+            if let Some(s) = read_il2cpp_str(model.pe(), ptr) {
+                println!("il2cpp str = {s:?}");
+            }
+        }
+        "find-lit" => {
+            let kw = args
+                .get(1)
+                .ok_or("find-lit 需要字符串子串")?
+                .to_ascii_lowercase();
+            let mut lit_indices = Vec::new();
+            for i in 0u32..200_000 {
+                let Ok(lit) = model.metadata().string_literal(i) else {
+                    if i > 40_000 {
+                        break;
+                    }
+                    continue;
+                };
+                if lit.to_ascii_lowercase().contains(&kw) {
+                    lit_indices.push(i);
+                    println!("LIT[{i}] = {lit:?}");
+                }
+            }
+            if lit_indices.is_empty() {
+                println!("未找到匹配字符串字面量");
+            } else {
+                let pe = model.pe();
+                // 先在数据段收集指向目标字面量的 usage 槽 VA：(v >> 29) == 5 且 v & 1 == 1，序号为低 28 位右移 1。
+                let mut slot_vas = BTreeSet::new();
+                for sec in pe.sections().iter().filter(|s| s.is_initialized_data()) {
+                    let len = u64::from(sec.raw_size.min(sec.virtual_size));
+                    let Ok(data) = pe.read_rva(sec.virtual_address, len, "data") else {
+                        continue;
+                    };
+                    for (i, chunk) in data.as_chunks::<8>().0.iter().enumerate() {
+                        let v = u64::from_le_bytes(*chunk);
+                        if (v >> 29) == 5 && v & 1 == 1 {
+                            let idx = ((v & 0x1fff_ffff) >> 1) as u32;
+                            if lit_indices.contains(&idx) {
+                                slot_vas.insert(
+                                    pe.image_base() + u64::from(sec.virtual_address) + 8 * i as u64,
+                                );
+                            }
+                        }
+                    }
+                }
+                println!("字面量槽位数 = {}", slot_vas.len());
+                let mut hits: Vec<(u64, u64)> = Vec::new();
+                for sec in pe
+                    .sections()
+                    .iter()
+                    .filter(|s| s.characteristics & 0x2000_0000 != 0)
+                {
+                    let base = pe.image_base() + u64::from(sec.virtual_address);
+                    let len = u64::from(sec.raw_size.min(sec.virtual_size));
+                    let Ok(data) = pe.read_rva(sec.virtual_address, len, "text") else {
+                        continue;
+                    };
+                    for i in 0..data.len().saturating_sub(8) {
+                        if (data[i] != 0x48 && data[i] != 0x4c)
+                            || data[i + 1] != 0x8d
+                            || (data[i + 2] & 0xc7) != 0x05
+                        {
+                            continue;
+                        }
+                        let disp = i32::from_le_bytes([
+                            data[i + 3],
+                            data[i + 4],
+                            data[i + 5],
+                            data[i + 6],
+                        ]) as i64;
+                        let target = ((base + i as u64 + 7) as i64 + disp) as u64;
+                        if slot_vas.contains(&target) {
+                            hits.push((base + i as u64, target));
+                        }
+                    }
+                }
+                println!("lea 匹配条数 = {}", hits.len());
+                let mut method_vas = Vec::new();
+                let md = model.metadata();
+                for img in md.images() {
+                    let iname = md.string(img.name_index)?;
+                    if iname != "Assembly-CSharp.dll" {
+                        continue;
+                    }
+                    let Some(start) = img.type_start else {
+                        continue;
+                    };
+                    let mut count = 0u64;
+                    for t in start..start + img.type_count {
+                        count += md.method_range(t)?.len() as u64;
+                    }
+                    let module = find_codegen_module(model.pe(), iname, count)?;
+                    let ptrs = model.pe().u64_at_va(module + 16, "方法指针表")?;
+                    for t in start..start + img.type_count {
+                        let full = md.type_full_name(t)?;
+                        for g in md.method_range(t)? {
+                            let mdef = md.method(g)?;
+                            let rid = u64::from(mdef.token & 0x00FF_FFFF);
+                            let pva = model.pe().u64_at_va(ptrs + 8 * (rid - 1), "方法指针")?;
+                            if pva > 0 {
+                                method_vas.push((
+                                    pva,
+                                    format!("{full}::{}", md.string(mdef.name_index)?),
+                                ));
+                            }
+                        }
+                    }
+                }
+                method_vas.sort_by_key(|(v, _)| *v);
+                let keys: Vec<u64> = method_vas.iter().map(|(v, _)| *v).collect();
+                let mut owners = BTreeSet::new();
+                for (ip, slot) in hits {
+                    let name = match keys.binary_search(&ip) {
+                        Ok(i) => method_vas[i].1.clone(),
+                        Err(0) => format!("{ip:#x}"),
+                        Err(i) => format!("{} (+{:#x})", method_vas[i - 1].1, ip - keys[i - 1]),
+                    };
+                    owners.insert(format!("引用 {name}（lea 指令 VA {ip:#x}，槽 {slot:#x}）"));
+                }
+                for line in owners {
+                    println!("  {line}");
+                }
+            }
+        }
+        "method-at" => {
+            let va: u64 = u64::from_str_radix(
+                args.get(1)
+                    .ok_or("method-at 需要十六进制 VA")?
+                    .trim_start_matches("0x"),
+                16,
+            )?;
+            let md = model.metadata();
+            for img in md.images() {
+                let iname = md.string(img.name_index)?;
+                if iname != "Assembly-CSharp.dll" {
+                    continue;
+                }
+                let Some(start) = img.type_start else {
+                    continue;
+                };
+                let mut count = 0u64;
+                for t in start..start + img.type_count {
+                    count += md.method_range(t)?.len() as u64;
+                }
+                let module = find_codegen_module(model.pe(), iname, count)?;
+                let ptrs = model.pe().u64_at_va(module + 16, "Il2CppCodeGenModule")?;
+                for t in start..start + img.type_count {
+                    let full = md.type_full_name(t)?;
+                    for g in md.method_range(t)? {
+                        let mdef = md.method(g)?;
+                        let rid = u64::from(mdef.token & 0x00FF_FFFF);
+                        let pva = model.pe().u64_at_va(ptrs + 8 * (rid - 1), "方法指针")?;
+                        if pva == va {
+                            println!(
+                                "{full}::{} params={} token={:#x} VA={:#x}",
+                                md.string(mdef.name_index)?,
+                                mdef.parameter_count,
+                                mdef.token,
+                                pva
+                            );
+                        }
                     }
                 }
             }

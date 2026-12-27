@@ -24,6 +24,7 @@
 //! # Ok::<(), usize>(())
 //! ```
 
+pub mod affix_combo;
 pub mod auction;
 mod catalog;
 mod compile;
@@ -43,6 +44,11 @@ mod reach;
 mod rules;
 pub mod transfer;
 
+pub use affix_combo::{
+    AFFIX_COMBO_SCHEMA, AffixCombo, AffixComboDoc, AffixComboGroup, ComboEvaluation, ComboStatus,
+    CompiledCombo, CompiledComboEntry, GroupKey, MAX_ASSET_CHARS, MAX_COMBO_GROUPS,
+    MAX_COMBOS_PER_GROUP, MAX_COMBOS_TOTAL, MAX_POOL_STATS, MAX_TOTAL_POOL_STATS, evaluate_combo,
+};
 pub use catalog::{EnumCatalog, EnumKind};
 pub use compile::{CompiledCondition, CompiledEntry, CompiledRule, CompiledRuleSet, RuleStatus};
 pub use error::RuleError;

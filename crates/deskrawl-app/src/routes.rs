@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::HOTKEY_CAPTURE_TIMEOUT;
+use crate::affix_combo_ops;
 use crate::app::{
     App, FarmQuery, StorageMoveSpec, TransferSpec, WriteMode, WriteRequest, WriteSource,
     parse_direction, parse_items, parse_sale_items, parse_transfer_direction,
@@ -71,6 +72,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/rules/capacity", post(rules_capacity))
         .route("/rules/export", get(rules_export))
         .route("/rules/preview", post(rules_preview))
+        .route("/affix-combos", get(affix_combos_get))
+        .route("/affix-combos/save", post(affix_combos_save))
+        .route("/affix-combos/delete", post(affix_combos_delete))
+        .route("/affix-combos/copy", post(affix_combos_copy))
+        .route("/affix-combos/import", post(affix_combos_import))
+        .route("/affix-combos/export", get(affix_combos_export))
+        .route("/affix-combos/preview", post(affix_combos_preview))
         .route("/adapt", get(adapt_get).post(adapt_post))
         .route("/adapt/trust", get(trust_get).post(trust_post))
         .route("/monitor", post(monitor))
@@ -568,6 +576,163 @@ async fn rules_preview(State(app): AppState, body: Bytes) -> ApiResult {
     let compiled = draft.compile(&catalog).map_err(AppError::RuleInvalid)?;
     rules_ops::require_resolved(&compiled, 0, "rule")?;
     ok(&app.preview_rules(&draft)?)
+}
+
+// ---- 词条组合（affix-combo-spec.md） ----
+
+fn parse_import_mode(value: &str) -> Result<ImportMode, AppError> {
+    match value {
+        "append" => Ok(ImportMode::Append),
+        "replace" => Ok(ImportMode::Replace),
+        other => Err(AppError::InvalidRequest(format!(
+            "mode 应为 append 或 replace，实际为 {other}"
+        ))),
+    }
+}
+
+async fn affix_combos_get(State(app): AppState) -> ApiResult {
+    ok(&app.affix_combos_json()?)
+}
+
+async fn affix_combos_save(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let group_key = affix_combo_ops::parse_group_key(required(&map, "group")?, "group")?;
+    let combo_val = required(&map, "combo")?;
+    let expected = string(&map, "expected_revision")?;
+    let (revision, (combo_id, created)) = app.update_affix_combos(expected, |doc, catalog| {
+        let (next, id, created) = affix_combo_ops::save_combo(doc, &group_key, combo_val, catalog)?;
+        Ok((next, (id, created)))
+    })?;
+    app.log(
+        "affix_combos",
+        "affix_combo_saved",
+        format!("保存词条组合 {combo_id}"),
+        json!({ "combo_id": combo_id, "created": created, "revision": revision }),
+    );
+    let document = serde_json::to_value(app.affix_combos())
+        .map_err(|e| AppError::Internal(format!("序列化失败：{e}")))?;
+    ok(
+        &json!({ "combo_id": combo_id, "created": created, "document": document, "revision": revision }),
+    )
+}
+
+async fn affix_combos_delete(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let ids = affix_combo_ops::parse_optional_ids(map.get("ids"), "ids")?;
+    let groups = affix_combo_ops::parse_group_keys(map.get("groups"), "groups")?;
+    let expected = string(&map, "expected_revision")?;
+    let (revision, deleted) = app.update_affix_combos(expected, |doc, _| {
+        let (next, deleted) = affix_combo_ops::delete_combos(doc, ids.as_deref(), &groups)?;
+        Ok((next, deleted))
+    })?;
+    app.log(
+        "affix_combos",
+        "affix_combos_deleted",
+        format!("删除 {deleted} 个词条组合"),
+        json!({ "deleted": deleted, "revision": revision }),
+    );
+    let document = serde_json::to_value(app.affix_combos())
+        .map_err(|e| AppError::Internal(format!("序列化失败：{e}")))?;
+    ok(&json!({ "deleted": deleted, "document": document, "revision": revision }))
+}
+
+async fn affix_combos_copy(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let source_ids = affix_combo_ops::parse_optional_ids(map.get("source_ids"), "source_ids")?
+        .unwrap_or_default();
+    let source_group = match map.get("source_group") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(affix_combo_ops::parse_group_key(v, "source_group")?),
+    };
+    let targets = affix_combo_ops::parse_group_keys(map.get("targets"), "targets")?;
+    let mode = parse_import_mode(string(&map, "mode")?)?;
+    let expected = string(&map, "expected_revision")?;
+    let snapshot = app.cached_snapshot();
+    let (revision, (copied, created_groups)) =
+        app.update_affix_combos(expected, |doc, catalog| {
+            let outcome = affix_combo_ops::copy_combos(
+                doc,
+                &source_ids,
+                source_group.as_ref(),
+                &targets,
+                mode,
+                catalog,
+                snapshot.as_ref(),
+            )?;
+            Ok((outcome.doc, (outcome.copied, outcome.created_groups)))
+        })?;
+    app.log(
+        "affix_combos",
+        "affix_combos_copied",
+        format!("复制生成 {copied} 个词条组合副本"),
+        json!({ "copied": copied, "created_groups": created_groups, "mode": if mode == ImportMode::Append { "append" } else { "replace" }, "revision": revision }),
+    );
+    let document = serde_json::to_value(app.affix_combos())
+        .map_err(|e| AppError::Internal(format!("序列化失败：{e}")))?;
+    ok(
+        &json!({ "copied": copied, "created_groups": created_groups, "document": document, "revision": revision }),
+    )
+}
+
+async fn affix_combos_import(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let document = required(&map, "document")?;
+    let mode = parse_import_mode(string(&map, "mode")?)?;
+    let expected = string(&map, "expected_revision")?;
+    let (revision, (imported, renamed)) = app.update_affix_combos(expected, |doc, _| {
+        let result = affix_combo_ops::import_combos(doc, document, mode)?;
+        Ok((result.doc, (result.imported, result.renamed)))
+    })?;
+    let renamed_json: Vec<Value> = renamed
+        .iter()
+        .map(|(from, to)| json!({ "from": from, "to": to }))
+        .collect();
+    app.log(
+        "affix_combos",
+        "affix_combos_imported",
+        format!("导入 {imported} 个词条组合"),
+        json!({ "imported": imported, "renamed": renamed_json.len(), "revision": revision }),
+    );
+    ok(&json!({ "imported": imported, "renamed": renamed_json, "revision": revision }))
+}
+
+async fn affix_combos_export(State(app): AppState) -> ApiResult {
+    let doc = app.affix_combos();
+    let mut text = serde_json::to_string_pretty(&doc)
+        .map_err(|e| AppError::Internal(format!("词条组合文档序列化失败：{e}")))?;
+    text.push('\n');
+    let mut response = Response::new(Body::from(text));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"affix-combos.json\""),
+    );
+    Ok(response)
+}
+
+async fn affix_combos_preview(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let ids = affix_combo_ops::parse_optional_ids(map.get("ids"), "ids")?;
+    let draft = match map.get("draft") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(d)) => {
+            let group = d
+                .get("group")
+                .cloned()
+                .ok_or_else(|| AppError::InvalidRequest("draft 缺少 group".to_owned()))?;
+            let combo = d
+                .get("combo")
+                .cloned()
+                .ok_or_else(|| AppError::InvalidRequest("draft 缺少 combo".to_owned()))?;
+            Some((group, combo))
+        }
+        Some(_) => return Err(AppError::InvalidRequest("draft 应为对象".to_owned())),
+    };
+    ok(&app.preview_affix_combos(ids, draft)?)
 }
 
 // ---- 适配 ----

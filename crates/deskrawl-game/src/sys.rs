@@ -23,6 +23,11 @@ use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WritePro
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, VirtualQueryEx,
+};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -145,6 +150,52 @@ struct BasicInformation {
 }
 
 impl ProcessHandle {
+    /// 枚举已提交、私有（`MEM_PRIVATE`）且可读的地址区域 `(起始地址, 字节长度)`；纯查询（`VirtualQueryEx`），不读取或修改内存内容。
+    pub(crate) fn readable_regions(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut addr: usize = 0x10000;
+        while addr < 0x0000_8000_0000_0000usize {
+            // SAFETY: MEMORY_BASIC_INFORMATION 为全整数/指针的 C 布局结构体，全零是合法初始位模式。
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { mem::zeroed() };
+            // SAFETY: mbi 为有效可写的局部结构体；仅查询地址属性，不解引用目标进程内存。
+            let n = unsafe {
+                VirtualQueryEx(
+                    self.handle.0,
+                    addr as *const core::ffi::c_void,
+                    &mut mbi,
+                    mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if n == 0 {
+                break;
+            }
+            let protect = mbi.Protect;
+            let readable = mbi.Type == MEM_PRIVATE
+                && mbi.State == MEM_COMMIT
+                && protect & PAGE_NOACCESS == 0
+                && protect & PAGE_GUARD == 0
+                && (protect
+                    & (PAGE_READONLY
+                        | PAGE_READWRITE
+                        | PAGE_WRITECOPY
+                        | PAGE_EXECUTE_READ
+                        | PAGE_EXECUTE_READWRITE
+                        | PAGE_EXECUTE_WRITECOPY))
+                    != 0;
+            if readable && mbi.RegionSize > 0 {
+                out.push((mbi.BaseAddress as u64, mbi.RegionSize as u64));
+            }
+            let Some(next) = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize) else {
+                break;
+            };
+            if next <= addr {
+                break;
+            }
+            addr = next;
+        }
+        out
+    }
+
     /// 进程映像的完整 Win32 路径。
     pub(crate) fn image_path(&self) -> Result<OsString, u32> {
         let mut buffer = vec![0u16; 1024];

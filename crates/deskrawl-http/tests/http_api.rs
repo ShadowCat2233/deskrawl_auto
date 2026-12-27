@@ -471,6 +471,8 @@ fn scripts_avoid_html_injection_and_eval() {
         "logic.js",
         "view-inventory.js",
         "view-rules.js",
+        "view-combos.js",
+        "combos-logic.js",
         "view-adapt.js",
         "view-logs.js",
         "view-settings.js",

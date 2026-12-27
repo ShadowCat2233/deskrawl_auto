@@ -39,6 +39,7 @@
 //! # }
 //! ```
 
+pub mod affix_combo_ops;
 mod app;
 mod backend;
 mod error;

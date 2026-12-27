@@ -148,6 +148,9 @@ describe("格式化", () => {
     assert.equal(warnings.length, 2);
     assert.match(warnings[0], /^设置文件已损坏/);
     assert.match(warnings[1], /^规则文件由更新版本/);
+    const comboWarnings = documentWarnings({ affix_combos: "corrupt" });
+    assert.equal(comboWarnings.length, 1);
+    assert.match(comboWarnings[0], /^词条组合文件已损坏/);
   });
 });
 

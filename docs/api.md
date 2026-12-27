@@ -152,6 +152,10 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | POST | `/api/v1/rules/copy` | M11a | 已实现，见第 14 节：按装备复制规则 `{rule_id, equip_slot, name?, expected_revision}` |
 | POST | `/api/v1/rules/reorder`、`/rules/capacity` | M5 | 调整规则顺序 / 设置各品质词条容量 |
 | POST | `/api/v1/rules/preview` | M5 | `{rule}` → 当前快照中命中的物品 |
+| GET | `/api/v1/affix-combos` | AC1 | 词条组合文档、revision 与逐组合编译状态（见第 20 节） |
+| POST | `/api/v1/affix-combos/save`、`/delete`、`/copy`、`/import` | AC1 | 词条组合新增/替换、批量删除、同部位复制与导入（见第 20 节） |
+| GET | `/api/v1/affix-combos/export` | AC1 | 导出词条组合 JSON 文件（见第 20 节） |
+| POST | `/api/v1/affix-combos/preview` | AC1 | 纯只读词条组合预演（支持草稿，见第 20 节） |
 | POST | `/api/v1/inventory/lock`、`/unlock` | M7 | 已实现，见第 10 节 |
 | POST | `/api/v1/rules/apply` | M7 | 已实现，见第 10 节 |
 | GET | `/api/v1/receipts`、`/receipts/{id}` | M7 | 已实现，见第 10 节 |
@@ -573,3 +577,21 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 - **观星（`ManagedSettings.deep`）**：`observe_stars`（默认 `false`）、`observe_categories`（数组，允许 `divine`/`black_mist`/`four_affix_legendary`/`rule_legendary`/`rune`/`gem`/`chest`/`legendary_rein`/`gold_bar`，空数组=全部）、`observe_miss_action`（`reenter_same` 默认 / `switch_map`）、`observe_switch_map_id`（`switch_map` 且为空时用 `secondary_map_id`）。语义：入图稳定进入 `InCombat` 时记录当前背包高价值物品基线与本局地面拾取轮数；结算面板出现前若 `ground_drops > 0` 先分批 `PickupGround`（最多 8 轮）；结算时重算高价值物品并与基线比较（新增键或同键数量增加=命中）。未命中：不递增 `cycles`、不切换双图游标、`observe_missed_runs += 1`，回城整理后 `ContinueSameMap` 重进当前图（`switch_map` 且目标为可用普通图时改刷目标图）。神话图与未开启 `observe_stars` 时行为不变。`DeepRuntime` 输出新增 `observe_missed_runs`（其余观察状态不持久化，uid 只以摘要作基线键）。
 - **手动上架自动取回仓库物品（`POST /m14/manual-auction/preview` / `submit`）**：预览新增可选 `auto_retrieve_storage`（默认 `false`，保持旧“仓库项仅提示先取回”行为）。为 `true` 时仓库格若未锁定且非空则为 `eligible: true`、`need_retrieve_from_storage: true`、备注“提交时将自动从仓库取回背包后再上架”，并照常计算 Steam 报价估计；锁定仓库项仍为 `storage_locked` 不可提交。预览记录新增 `auto_retrieve_storage` 字段。`submit` 在提交上传前，对该预览中 `eligible && need_retrieve_from_storage` 的仓库格执行 `withdraw` 搬运（复用预演哈希、备份、回执；仅 `outcome == "ok"` 才继续，否则返回 409 并附回执信息）；取回后逐件复核时允许以背包实例的 `instance_id` 为准（仍要求 `tradable`）；响应新增 `withdraw_receipt`。
 - 前端“合成与拍卖”页手动上架区新增“自动取回仓库物品后再上架”勾选（默认勾选），预览载荷随 `auto_retrieve_storage` 变化；`manualPreviewCounts` 把可提交的仓库项计入 `eligible`。
+
+## 20. 词条组合规则体系（AC1，规范见 `affix-combo-spec.md`）
+
+文档存于 `<数据目录>/config/affix-combos.json`（`DocumentKind::AffixCombos`，`schema: 1`），按 `(equip_slot, asset?)` 装备分组组织多个命名组合，每组合含 `main`（全中）、`sub` + `sub_min_hits`（默认全中）、`pool` + `pool_min_hits`（默认 0 不约束）三池条件与 `action`（`lock` / `mark`）、`rarities`（品质过滤）。所有写接口核对 `expected_revision`（SHA-256 前 16 位十六进制），不符返回 409 `conflict`；日志 category 为 `affix_combos`。
+
+| 方法 | 路径 | 请求体 / 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/affix-combos` | `{document, revision, status: [{id, valid, errors}], document_status}`；未连接时 `valid` 为 `null` |
+| POST | `/api/v1/affix-combos/save` | `{group: {equip_slot, asset?}, combo: {...}, expected_revision}` → `{combo_id, created, document, revision}`；`combo.id` 缺省自动生成 `combo-N`，已存在同组则原位替换，跨组同 id 返回 400；已连接时校验常量名可解析 |
+| POST | `/api/v1/affix-combos/delete` | `{ids?: [...], groups?: [{equip_slot, asset?}], expected_revision}`（至少一项非空）→ `{deleted, document, revision}`；不存在的 id/分组返回 404；自动清理空分组 |
+| POST | `/api/v1/affix-combos/copy` | `{source_ids?: [...], source_group?: {...}, targets?: [{equip_slot, asset?}], mode: "append"|"replace", expected_revision}` → `{copied, created_groups, document, revision}`。只复制到同 `equip_slot` 的目标分组，否则 400；`targets` 为空时按当前快照自动收集同部位其它资源名分组（需已连接快照与枚举目录）；`append` 分配新 id，`replace` 清空目标组后写入 |
+| POST | `/api/v1/affix-combos/import` | `{document: <AffixComboDoc JSON>, mode: "append"|"replace", expected_revision}` → `{imported, renamed: [{from, to}], revision}`；导入文档先独立校验（错误路径带 `document.` 前缀），`append` 合并同分组并对冲突 id 自动改名 |
+| GET | `/api/v1/affix-combos/export` | JSON 附件下载（`filename="affix-combos.json"`），正文为纯 `document` 对象 |
+| POST | `/api/v1/affix-combos/preview` | `{ids?: [...], draft?: {group: {...}, combo: {...}}}`（两者不能同时非空；`ids` 显式列表可预览含禁用项的指定组合；`ids` 未传时只选启用组合）→ `{captured_at, snapshot_complete, selected, combos}`。纯只读（未连接返回 409 `not_connected`）；每组合最多列出 500 个命中/未知装备实例（超出 `truncated: true`，计数仍统计全部），`items[]` 含 `{container, index, uid, uid_digest, locked, name, asset, equip_slot, rarity, verdict, reasons}` |
+
+- 命中项写锁定不新增后端原语：前端收集预览中 `action == "lock"`、`verdict == "match"`、`!locked` 的去重格子（最多 50 项并提示截断），复用 `/inventory/lock`（`dry_run` 预演 → 用户确认 → `apply`，含存档备份与回执）。
+- `/state` 的 `documents` 新增 `affix_combos` 状态（`ok` / `corrupt` / `too_new`）；文档损坏启动时以空默认运行且绝不自动覆盖原文件。
+- 前端新增“词条组合”标签页（`tab-combos` / `panel-combos`），纯逻辑在 `assets/combos-logic.js`，界面在 `assets/view-combos.js`。

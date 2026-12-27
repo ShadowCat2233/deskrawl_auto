@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **词条组合规则体系（`docs/affix-combo-spec.md`，D-049）**：新增独立文档 `DocumentKind::AffixCombos`（`config/affix-combos.json`，schema 1，原子写与备份、损坏/版本过新保护与状态横幅）。按 `(equip_slot, asset?)` 装备分组组织多个命名组合，每组合独立配置主词条池（全中）、副词条池（`sub_min_hits` 默认全中）与随机词条池（`pool_min_hits` 默认 0 不约束）三池条件与 `lock`/`mark` 动作、品质过滤。判定复用核心三值判定（三池独立求值合并，支持 `Unknown` 传播与 `NoMatch` 优先、`asset` 未解析为 `Unknown`）。提供 7 个 `/api/v1/affix-combos*` 接口（列表、保存、批量删除组合/分组并清理空组、同部位复制追加或替换（支持按快照自动收集同部位其它装备资源名目标）、导入导出、纯只读预演与草稿预演）与乐观锁 `expected_revision`。命中项写锁定复用既有 `/inventory/lock` 预演→确认→备份→应用流程，不新增后端写原语。前端新增“词条组合”标签页与 `combos-logic.js`/`view-combos.js`，配 core、app 集成与 Node 测试。
+- **M16 只读预研与规范定稿（`docs/m16-native-spike.md`、`docs/m16-spec.md`，D-050）**：新增纯外部只读探针 `recipe_skill_seed_probe`（仅 `ReadProcessMemory`/`VirtualQueryEx`，零钩子零写入）与只读内存区域查询接口 `GameProcess::readable_regions`；扩充静态预研工具 `m14_probe`（`method-at`、`find-lit`、`hex` 子命令及正确的字符串字面量 usage 解码）。实机证实宝石 10 合 1 属于独立 `RecipeData` 制作系统（36 个配方，静态入口 `fb::dij`），技能 4 槽原生装配 `bgx` 不校验等级与已学状态；本轮只落盘证据与实现规范，未接入新写原语。
+
 - **观星（高价值奖励判定，`docs/api.md` 第 19 节）**：`deep.observe_stars`、9 类 `observe_categories`、`observe_miss_action`（重进/切图）、结算前地面拾取与入图基线差分；未命中跳过局不计轮次并累计 `observe_missed_runs`。
 - **手动上架自动取回仓库物品**：`POST /m14/manual-auction/preview` 支持 `auto_retrieve_storage`，`submit` 上传前经搬运链路（预演/备份/回执）取回仓库物品再核验上传，前端默认勾选。
 

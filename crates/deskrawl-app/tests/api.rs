@@ -10,7 +10,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 64] = [
+const ENDPOINTS: [(&str, &str); 71] = [
+    ("GET", "/api/v1/affix-combos"),
+    ("POST", "/api/v1/affix-combos/save"),
+    ("POST", "/api/v1/affix-combos/delete"),
+    ("POST", "/api/v1/affix-combos/copy"),
+    ("POST", "/api/v1/affix-combos/import"),
+    ("GET", "/api/v1/affix-combos/export"),
+    ("POST", "/api/v1/affix-combos/preview"),
     ("GET", "/api/v1/state"),
     ("GET", "/api/v1/events"),
     ("POST", "/api/v1/game/connect"),
@@ -147,7 +154,10 @@ fn state_reports_initial_status() {
     assert_eq!(state["operation"], Value::Null);
     assert_eq!(state["adapt"]["source"], "local");
     assert_eq!(state["catalog"]["status"], "none");
-    assert_eq!(state["documents"], json!({"settings": "ok", "rules": "ok"}));
+    assert_eq!(
+        state["documents"],
+        json!({"settings": "ok", "rules": "ok", "affix_combos": "ok"})
+    );
     assert_eq!(state["write_allowed"], false);
     assert_eq!(state["write_blockers"], json!(["尚未连接游戏"]));
     assert_eq!(
@@ -839,7 +849,7 @@ fn corrupt_documents_run_with_defaults() {
     let state = h.state();
     assert_eq!(
         state["documents"],
-        json!({"settings": "too_new", "rules": "corrupt"})
+        json!({"settings": "too_new", "rules": "corrupt", "affix_combos": "ok"})
     );
     assert_eq!(
         h.get("/api/v1/rules").json()["document"]["rules"],
