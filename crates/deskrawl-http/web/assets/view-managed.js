@@ -655,6 +655,33 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       field("神圣品质桶", dispDivine, "神圣品质只允许保留或存入仓库，禁止出售/分解"),
       field("满仓策略", overflowPolicy),
     ),
+    el(
+      "div",
+      { class: "button-row" },
+      el("span", { class: "muted small", text: "快捷处置预设：" }),
+      ...[
+        {
+          label: "普通/优秀出售，其余分解",
+          values: ["sell", "sell", "salvage", "salvage"],
+        },
+        {
+          label: "全部存入仓库",
+          values: ["deposit", "deposit", "deposit", "deposit"],
+        },
+        { label: "全部保留", values: ["keep", "keep", "keep", "keep"] },
+      ].map((preset) =>
+        button(
+          preset.label,
+          () => {
+            dispEnabled.checked = true;
+            [dispCommon, dispUncommon, dispRare, dispLegendary].forEach((node, i) => {
+              node.value = preset.values[i];
+            });
+          },
+          { title: "仅填充上方控件，不自动保存；仍需点击保存设置" },
+        ),
+      ),
+    ),
     field("每次回城整理后停止", stopAfterTown, "每刷完一局回到城镇整理一次即停止"),
     el("h4", { class: "deep-subtitle", text: "断线自动重连" }),
     field("开启断线自动重连", autoReconnect),

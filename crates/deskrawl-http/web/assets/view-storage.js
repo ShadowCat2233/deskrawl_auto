@@ -208,6 +208,27 @@ export function createStorage(ctx, root) {
       el(
         "div",
         { class: "form-actions" },
+        ctxButton("按类型快捷分区", async () => {
+          const unlocked = pages
+            .filter((p) => p.unlocked)
+            .map((p) => p.index)
+            .sort((a, b) => a - b);
+          const pick = (target) => {
+            const le = unlocked.filter((i) => i <= target);
+            return le.length ? le[le.length - 1] : unlocked[0] ?? 0;
+          };
+          draftZones = {
+            material: pick(0),
+            consumable: pick(0),
+            equipment: pick(0),
+            rune: pick(3),
+            gem: pick(4),
+            commodity: pick(4),
+          };
+          zonesDirty = true;
+          renderZones();
+          toast("已按类型填入快捷分区（未保存），请核对后点击保存分区。", "info");
+        }),
         ctxButton("保存分区", async () => {
           const res = await api.put("/storage/zones", {
             zones: draftZones,
