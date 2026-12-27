@@ -621,3 +621,109 @@ fn town_after_intent_serializes_snake_case() {
         serde_json::json!("stop_after_sort")
     );
 }
+
+#[test]
+fn world_boss_difficulty_switches_then_enters_world_boss() {
+    let obs = obs_with_maps(vec![
+        map_cand("MapA", "Normal", 10),
+        map_cand("WBoss", "WorldBoss", 50),
+    ]);
+    let d = DeepSettings {
+        enabled: true,
+        priority: FarmPriority::WorldBossFirst,
+        primary_map_id: "MapA".to_owned(),
+        world_boss_difficulty: Some("Inferno1".to_owned()),
+        ..Default::default()
+    };
+    let deep = DeepRuntime::default();
+    match choose_next_target(&d, &obs, &deep, 0) {
+        TargetDecision::DifficultyStep { difficulty, label } => {
+            assert_eq!(difficulty, 2);
+            assert_eq!(label, "Inferno1");
+        }
+        other => panic!("期望先切到世界首领难度：{other:?}"),
+    }
+    // 已处于目标难度：直接进入世界首领图。
+    let mut obs2 = obs.clone();
+    obs2.status.selected_difficulty = Some("Inferno1".to_owned());
+    match choose_next_target(&d, &obs2, &deep, 0) {
+        TargetDecision::Target {
+            map_id,
+            is_world_boss,
+            ..
+        } => {
+            assert_eq!(map_id, "WBoss");
+            assert!(is_world_boss);
+        }
+        other => panic!("期望直接进入首领图：{other:?}"),
+    }
+    // 未指定世界首领难度：保持旧行为（不插入难度切换）。
+    let d_none = DeepSettings {
+        world_boss_difficulty: None,
+        ..d.clone()
+    };
+    assert!(matches!(
+        choose_next_target(&d_none, &obs, &deep, 0),
+        TargetDecision::Target { .. }
+    ));
+}
+
+#[test]
+fn return_on_full_chests_and_world_boss_difficulty_validate() {
+    let too_many = DeepSettings {
+        return_on_full_chests: 201,
+        ..Default::default()
+    };
+    assert!(too_many.validate().is_err());
+    let thirty = DeepSettings {
+        return_on_full_chests: 30,
+        ..Default::default()
+    };
+    assert!(thirty.validate().is_ok());
+
+    let unknown = DeepSettings {
+        world_boss_difficulty: Some("Nope".to_owned()),
+        ..Default::default()
+    };
+    assert!(unknown.validate().is_ok(), "纯格式校验不查目录");
+    assert!(
+        unknown.validate_with_catalog(&tables(), false).is_err(),
+        "目录校验拒绝未知难度"
+    );
+    let known = DeepSettings {
+        world_boss_difficulty: Some("Inferno1".to_owned()),
+        ..Default::default()
+    };
+    assert!(known.validate_with_catalog(&tables(), false).is_ok());
+    let empty = DeepSettings {
+        world_boss_difficulty: Some(String::new()),
+        ..Default::default()
+    };
+    assert!(empty.validate().is_err(), "空串非法，应省略字段而非填空串");
+
+    // 部位偏好的槽位名目录校验。
+    let mut bad_eq = deskrawl_managed::EquipUpgradeSettings::default();
+    bad_eq.slot_prefs.insert(
+        "NotASlot".to_owned(),
+        deskrawl_managed::SlotEquipPref::default(),
+    );
+    let bad_pref = DeepSettings {
+        equip_upgrade: bad_eq,
+        ..Default::default()
+    };
+    assert!(bad_pref.validate_with_catalog(&tables(), false).is_err());
+    let mut good_eq = deskrawl_managed::EquipUpgradeSettings::default();
+    good_eq.slot_prefs.insert(
+        "Weapon".to_owned(),
+        deskrawl_managed::SlotEquipPref {
+            mode: deskrawl_managed::SlotEquipMode::LegendaryOnly,
+            legendary_base: Some("blade_a".to_owned()),
+            allow_transition: true,
+        },
+    );
+    let good_pref = DeepSettings {
+        equip_upgrade: good_eq,
+        ..Default::default()
+    };
+    assert!(good_pref.validate_with_catalog(&tables(), false).is_ok());
+}

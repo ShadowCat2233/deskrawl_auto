@@ -291,6 +291,8 @@ pub struct SimGame {
     pub player_dead: bool,
     /// 模拟可开宝箱数。
     pub chests_available: i32,
+    /// 可选物品目录（用于托管按品类统计背包物品，如宝箱阈值；默认 `None`）。
+    pub item_catalog: Option<deskrawl_core::ItemCatalog>,
     /// 当前已穿戴装备摘要。
     pub equipped: EquippedSummary,
     /// 原生动作投递记录（按时间顺序）。
@@ -493,6 +495,7 @@ impl Default for SimGame {
             carriage_items_sim: 0,
             player_dead: false,
             chests_available: 0,
+            item_catalog: None,
             equipped: EquippedSummary {
                 slots: Vec::new(),
                 hero_class: Some(1),
@@ -874,7 +877,7 @@ impl ManagedBackend for SimGame {
             } else {
                 sim_catalog()
             },
-            item_catalog: None,
+            item_catalog: self.item_catalog.clone(),
             write_refusal: self.write_refusal(),
             applied_before: self.applied_before,
             equipment: if self.native_mode {

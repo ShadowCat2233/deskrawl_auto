@@ -1,7 +1,7 @@
 //! M13 深度托管设置（`DeepSettings` 及嵌套子设置）：全部 `#[serde(default)]` + `deny_unknown_fields`，
 //! 默认值安全关闭所有自动写入动作，兼容 schema 1 旧文档（`docs/m13-spec.md` 7.1）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -133,6 +133,31 @@ impl DispositionSettings {
     }
 }
 
+/// 按部位（目标 `EquipSlotId` 常量名）的自动换装偏好模式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotEquipMode {
+    /// 不限制品质与名称（沿用全局职业/词条等约束）。
+    #[default]
+    Unrestricted,
+    /// 只接受暗金（`Legendary`）装备；配合 `legendary_base` 可指定具体暗金基础资源键。
+    LegendaryOnly,
+    /// 该部位不参与自动换装。
+    Skip,
+}
+
+/// 单个部位的自动换装偏好。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlotEquipPref {
+    /// 偏好模式。
+    pub mode: SlotEquipMode,
+    /// 指定暗金的基础资源键（`legendary_only` 时生效；空表示任意暗金）。
+    pub legendary_base: Option<String>,
+    /// 过渡装规则：`legendary_only` 时允许先用未命中指定暗金的装备过渡（仍须满足提升门槛）。
+    pub allow_transition: bool,
+}
+
 /// 自动换装设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -147,6 +172,8 @@ pub struct EquipUpgradeSettings {
     pub legendary_classes: Vec<String>,
     /// 要求候选与当前装备词条全部可计入参考分（`uncounted == 0`）。
     pub require_counted_affixes: bool,
+    /// 按部位（`EquipSlotId` 常量名）覆盖的换装偏好：不限制 / 只接受暗金（可指定暗金名与过渡装）/ 不参与。
+    pub slot_prefs: BTreeMap<String, SlotEquipPref>,
 }
 
 impl Default for EquipUpgradeSettings {
@@ -157,6 +184,7 @@ impl Default for EquipUpgradeSettings {
             skip_slots: Vec::new(),
             legendary_classes: Vec::new(),
             require_counted_affixes: true,
+            slot_prefs: BTreeMap::new(),
         }
     }
 }
@@ -195,6 +223,8 @@ pub struct DeepSettings {
     pub priority: FarmPriority,
     /// 世界首领地图 ID（空为自动选第一个 `WorldBoss` 类型地图）。
     pub world_boss_map_id: String,
+    /// 世界首领图目标难度常量名（进入世界首领图前切到该难度；空表示不切换）。
+    pub world_boss_difficulty: Option<String>,
     /// 神话地图 ID（空为自动选第一个 `Mythic` 类型地图）。
     pub mythic_map_id: String,
     /// 神话入图起始层数。
@@ -225,6 +255,8 @@ pub struct DeepSettings {
     pub field_pickup_max_rounds: u32,
     /// 回城整理阶段是否马车收取。
     pub carriage_collect: bool,
+    /// 背包宝箱达到该数量即回城开箱后继续同一地图（0 关闭；1–200；需同时开启 `auto_open_chests` 才会实际开箱）。
+    pub return_on_full_chests: u32,
     /// 是否自动单步开箱（默认关）。
     pub auto_open_chests: bool,
     /// 每次回城最多开箱数。
@@ -262,6 +294,7 @@ impl Default for DeepSettings {
             runs_per_difficulty: 1,
             priority: FarmPriority::None,
             world_boss_map_id: String::new(),
+            world_boss_difficulty: None,
             mythic_map_id: String::new(),
             mythic_start_tier: 1,
             mythic_max_tier: 1,
@@ -273,6 +306,7 @@ impl Default for DeepSettings {
             return_town_timeout_seconds: 30,
             stabilize_samples: 2,
             pickup_ground: true,
+            return_on_full_chests: 0,
             pickup_in_field: false,
             field_pickup_threshold: 10,
             field_pickup_max_rounds: 4,
@@ -362,6 +396,16 @@ impl DeepSettings {
         if self.mythic_town_every_runs > 1000 {
             errors.push("deep.mythic_town_every_runs 应为 0–1000".to_owned());
         }
+        if let Some(wd) = &self.world_boss_difficulty
+            && (!valid_name_token(wd) || wd.trim().is_empty())
+        {
+            errors.push(
+                "deep.world_boss_difficulty 非空时必须是 1–64 字符的非空难度常量名".to_owned(),
+            );
+        }
+        if self.return_on_full_chests > 200 {
+            errors.push("deep.return_on_full_chests 应为 0–200（0 关闭）".to_owned());
+        }
         if !(1..=20).contains(&self.max_deaths_per_map) {
             errors.push("deep.max_deaths_per_map 应为 1–20".to_owned());
         }
@@ -422,6 +466,19 @@ impl DeepSettings {
                 errors.push(
                     "deep.equip_upgrade.legendary_classes 元素应为 1–64 字符非空字符串".to_owned(),
                 );
+            }
+        }
+        for (slot_name, pref) in &eq.slot_prefs {
+            if !valid_name_token(slot_name) {
+                errors
+                    .push("deep.equip_upgrade.slot_prefs 的键应为 1–64 字符部位常量名".to_owned());
+            }
+            if let Some(base) = &pref.legendary_base
+                && !valid_name_token(base)
+            {
+                errors.push(format!(
+                    "deep.equip_upgrade.slot_prefs.{slot_name}.legendary_base 应为 1–64 字符基础资源键"
+                ));
             }
         }
 
@@ -487,6 +544,23 @@ impl DeepSettings {
                     "deep.equip_upgrade.skip_slots 中的槽位名 {slot_name} 不在 EquipSlotId 常量表中"
                 ));
             }
+        }
+        for slot_name in self.equip_upgrade.slot_prefs.keys() {
+            if valid_name_token(slot_name)
+                && !enums.equip_slot_id.is_empty()
+                && !enums.equip_slot_id.iter().any(|(n, _)| n == slot_name)
+            {
+                errors.push(format!(
+                    "deep.equip_upgrade.slot_prefs 中的槽位名 {slot_name} 不在 EquipSlotId 常量表中"
+                ));
+            }
+        }
+        if let Some(wd) = &self.world_boss_difficulty
+            && !wd.is_empty()
+            && !enums.world_difficulty.is_empty()
+            && !enums.world_difficulty.iter().any(|(n, _)| n == wd)
+        {
+            errors.push("deep.world_boss_difficulty 不在游戏 WorldDifficulty 常量表中".to_owned());
         }
         for cls_name in &self.equip_upgrade.legendary_classes {
             if valid_name_token(cls_name) && !enums.hero_class.iter().any(|(n, _)| n == cls_name) {

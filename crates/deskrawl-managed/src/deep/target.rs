@@ -209,6 +209,20 @@ pub fn choose_next_target(
             && m.prereq_exact
             && m.material_ok
         {
+            // 世界首领指定难度：当前难度不符时先切难度（切换确认后重新选目标）。
+            if let Some(want) = settings
+                .world_boss_difficulty
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                && obs.status.selected_difficulty.as_deref() != Some(want)
+                && let Some((_, v)) = obs.world_difficulties.iter().find(|(n, _)| n == want)
+                && let Ok(diff) = u32::try_from(*v)
+            {
+                return TargetDecision::DifficultyStep {
+                    difficulty: diff,
+                    label: want.to_owned(),
+                };
+            }
             return map_decision(
                 settings,
                 m.map_id.clone(),

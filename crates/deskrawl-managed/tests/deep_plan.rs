@@ -670,3 +670,102 @@ fn unlocked_outside_affected_flags_unlocked_non_white_and_uid_changed() {
     let exposed2 = unlocked_outside_affected(&inv_swapped, &affected);
     assert_eq!(exposed2, vec![0, 2], "uid 不匹配时原 affected 身份保护失效");
 }
+
+#[test]
+fn slot_prefs_skip_legendary_only_named_and_transition() {
+    use deskrawl_managed::{SlotEquipMode, SlotEquipPref};
+    use std::collections::BTreeMap;
+
+    // 两件武器：普通品质 100 分（asset-0）与暗金 60 分（asset-1）；两件头盔：普通 90（asset-2）、暗金 80（asset-3）。
+    let inv = inv_of(vec![
+        gear_with(0, 1, 0, 0, Some(100.0), false, 1, EQ_CODE),
+        gear_with(1, 1, 3, 3, Some(60.0), false, 1, EQ_CODE),
+        gear_with(2, 2, 0, 0, Some(90.0), false, 1, EQ_CODE),
+        gear_with(3, 2, 3, 3, Some(80.0), false, 1, EQ_CODE),
+    ]);
+    let eq = equip_summary(0, 10.0);
+
+    // 不参与：跳过该部位。
+    let mut s = EquipUpgradeSettings::default();
+    s.slot_prefs.insert(
+        "Helm".to_owned(),
+        SlotEquipPref {
+            mode: SlotEquipMode::Skip,
+            ..Default::default()
+        },
+    );
+    let out = plan_eq(&inv, &eq, &s);
+    assert!(out.iter().all(|c| c.equip_slot_name != "Helm"));
+    assert!(
+        out.iter()
+            .any(|c| c.equip_slot_name == "Weapon" && c.src_index == 0)
+    );
+
+    // 只接受暗金：武器选暗金（即便 delta 更低）；头盔若也设暗金则选 asset-3。
+    let mut prefs = BTreeMap::new();
+    prefs.insert(
+        "Weapon".to_owned(),
+        SlotEquipPref {
+            mode: SlotEquipMode::LegendaryOnly,
+            legendary_base: None,
+            allow_transition: false,
+        },
+    );
+    prefs.insert(
+        "Helm".to_owned(),
+        SlotEquipPref {
+            mode: SlotEquipMode::LegendaryOnly,
+            legendary_base: None,
+            allow_transition: false,
+        },
+    );
+    s.slot_prefs = prefs;
+    let out = plan_eq(&inv, &eq, &s);
+    let w = out.iter().find(|c| c.equip_slot_name == "Weapon").unwrap();
+    assert_eq!(w.src_index, 1, "只接受暗金时选择暗金武器");
+    let h = out.iter().find(|c| c.equip_slot_name == "Helm").unwrap();
+    assert_eq!(h.src_index, 3, "头盔选择暗金");
+
+    // 指定暗金：仅 asset-0 的暗金匹配；其余暗金不匹配且不允许过渡 → 该部位无候选。
+    let mut named = BTreeMap::new();
+    named.insert(
+        "Weapon".to_owned(),
+        SlotEquipPref {
+            mode: SlotEquipMode::LegendaryOnly,
+            legendary_base: Some("asset-0".to_owned()),
+            allow_transition: false,
+        },
+    );
+    s.slot_prefs = named.clone();
+    let out = plan_eq(&inv, &eq, &s);
+    assert!(
+        out.iter().all(|c| c.equip_slot_name != "Weapon"),
+        "指定暗金 asset-0 但候选为普通装备，不匹配"
+    );
+
+    // 允许过渡装：非目标装备可作为过渡（仍受提升门槛约束）。
+    named.get_mut("Weapon").unwrap().allow_transition = true;
+    s.slot_prefs = named;
+    let out = plan_eq(&inv, &eq, &s);
+    let w = out.iter().find(|c| c.equip_slot_name == "Weapon").unwrap();
+    assert_eq!(w.src_index, 0, "过渡规则允许更高参考分的普通装备临时换上");
+
+    // 指定暗金存在时优先匹配（asset-0 若为暗金则被选中）。
+    let inv2 = inv_of(vec![
+        gear_with(0, 1, 3, 3, Some(70.0), false, 1, EQ_CODE),
+        gear_with(1, 1, 3, 3, Some(95.0), false, 1, EQ_CODE),
+    ]);
+    let mut named2 = BTreeMap::new();
+    named2.insert(
+        "Weapon".to_owned(),
+        SlotEquipPref {
+            mode: SlotEquipMode::LegendaryOnly,
+            legendary_base: Some("asset-0".to_owned()),
+            allow_transition: false,
+        },
+    );
+    s.slot_prefs = named2;
+    let out = plan_eq(&inv2, &eq, &s);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].src_index, 0, "仅指定暗金 asset-0 可换上");
+}

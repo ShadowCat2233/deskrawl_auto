@@ -9,7 +9,7 @@ use deskrawl_managed::sim::{SimGame, SimSlot};
 use deskrawl_managed::{
     BulkAction, BulkOutcome, Command, DeepSettings, DispositionAction, FarmPriority, FarmStrategy,
     Machine, MachineState, ManagedSettings, MapCandidateLite, NativeAction, NativeResult,
-    OverflowPolicy, Status, StopOutcome, restore_state,
+    OverflowPolicy, Status, StopOutcome, TownAfterIntent, restore_state,
 };
 use std::collections::VecDeque;
 
@@ -1452,4 +1452,76 @@ fn field_pickup_stops_on_no_progress() {
         count_native(&g, |a| matches!(a, NativeAction::PickupGround { .. })) <= 2,
         "零进展时场中拾取自动停止，不陷入拾取死循环"
     );
+}
+
+#[test]
+fn return_on_full_chests_triggers_town_return_before_completion() {
+    let mut g = deep_game();
+    let mut catalog = deskrawl_core::ItemCatalog::default();
+    catalog
+        .item_categories
+        .insert("chest_a".to_owned(), deskrawl_core::ItemCategory::Chest);
+    g.item_catalog = Some(catalog);
+    for i in 0..3 {
+        let mut s = SimSlot::stack(1);
+        s.uid = Some(format!("chest-{i}"));
+        s.asset = "chest_a".to_owned();
+        g.inventory.insert(60 + i, s);
+    }
+    let mut base = deep_settings();
+    base.deep.auto_open_chests = true;
+    base.deep.return_on_full_chests = 3;
+    base.deep.pickup_ground = false;
+    base.deep.carriage_collect = false;
+    let mut m = Machine::new(base, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    drive_until(
+        &mut m,
+        &mut g,
+        200,
+        600,
+        "宝箱满阈值回城",
+        |_m, g| {
+            count_native(g, |a| {
+                matches!(a, NativeAction::ReturnTown { cancel: false })
+            }) >= 1
+        },
+    );
+    assert_eq!(
+        m.state.deep.settle_intent_after_town,
+        Some(TownAfterIntent::ContinueSameMap),
+        "宝箱阈值回城后应继续同一地图（非结算回城）"
+    );
+}
+
+#[test]
+fn return_on_full_chests_zero_keeps_old_flow() {
+    let mut g = deep_game();
+    let mut catalog = deskrawl_core::ItemCatalog::default();
+    catalog
+        .item_categories
+        .insert("chest_a".to_owned(), deskrawl_core::ItemCategory::Chest);
+    g.item_catalog = Some(catalog);
+    for i in 0..5 {
+        let mut s = SimSlot::stack(1);
+        s.uid = Some(format!("chest-{i}"));
+        s.asset = "chest_a".to_owned();
+        g.inventory.insert(60 + i, s);
+    }
+    let mut base = deep_settings();
+    base.deep.auto_open_chests = true;
+    base.deep.return_on_full_chests = 0;
+    base.deep.pickup_ground = false;
+    base.deep.carriage_collect = false;
+    let mut m = Machine::new(base, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    // 阈值关闭：不会仅因背包有宝箱而回城。
+    for _ in 0..20 {
+        tick_dt(&mut m, &mut g, 600);
+        assert_ne!(
+            m.state.status,
+            Status::ReturningTown,
+            "关闭阈值时不应因背包宝箱回城"
+        );
+    }
 }

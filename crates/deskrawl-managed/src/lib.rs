@@ -48,7 +48,7 @@ pub use deep::disposition::{
 pub use deep::equip::{plan_equip_upgrades, relocate_candidate_index};
 pub use deep::settings::{
     DeathPolicy, DeepSettings, DispositionAction, DispositionSettings, EquipUpgradeSettings,
-    FarmPriority, FarmStrategy, GameEnumTables, OverflowPolicy,
+    FarmPriority, FarmStrategy, GameEnumTables, OverflowPolicy, SlotEquipMode, SlotEquipPref,
 };
 pub use deep::target::{
     DIFFICULTY_RETRY_COOLDOWN_MS, PRIORITY_RETRY_COOLDOWN_MS, choose_next_target,

@@ -142,7 +142,7 @@ fn state_reports_initial_status() {
     assert_eq!(state["game"]["status"], "disconnected");
     assert_eq!(
         state["monitor"],
-        json!({"enabled": false, "interval_secs": 5, "error": null})
+        json!({"enabled": false, "interval_secs": 5, "auto_lock_new": false, "error": null})
     );
     assert_eq!(state["operation"], Value::Null);
     assert_eq!(state["adapt"]["source"], "local");
@@ -724,12 +724,12 @@ fn monitor_refreshes_and_persists() {
     );
     assert_eq!(
         response.json(),
-        json!({"monitor": {"enabled": true, "interval_secs": 2}})
+        json!({"monitor": {"enabled": true, "interval_secs": 2, "auto_lock_new": false}})
     );
     let saved = h.get("/api/v1/settings").json();
     assert_eq!(
         saved["settings"]["monitor"],
-        json!({"enabled": true, "interval_secs": 2})
+        json!({"enabled": true, "interval_secs": 2, "auto_lock_new": false})
     );
 
     h.connect();

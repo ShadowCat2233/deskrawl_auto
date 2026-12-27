@@ -1525,6 +1525,26 @@ fn current_map_is_mythic(m: &Machine, obs: &Observation) -> bool {
         .is_some_and(|mp| mp.map_type == "Mythic")
 }
 
+/// 只读统计背包中宝箱道具格数（需物品目录；目录缺失视为 0）。
+fn chest_count_in_inventory(obs: &Observation) -> usize {
+    let Some(catalog) = obs.item_catalog.as_ref() else {
+        return 0;
+    };
+    let Ok(inv) = inventory(obs) else {
+        return 0;
+    };
+    inv.slots
+        .iter()
+        .filter(|s| {
+            s.item
+                .as_ref()
+                .and_then(|d| d.asset.as_deref())
+                .and_then(|a| catalog.item_category(a))
+                == Some(deskrawl_core::ItemCategory::Chest)
+        })
+        .count()
+}
+
 fn step_in_combat(
     m: &mut Machine,
     backend: &mut dyn ManagedBackend,
@@ -1545,6 +1565,26 @@ fn step_in_combat(
         return;
     }
     let is_mythic = current_map_is_mythic(m, obs);
+
+    // 宝箱达到阈值：回城开箱（需开启自动开箱）后继续同一地图。
+    if m.settings.deep.return_on_full_chests > 0
+        && m.settings.deep.auto_open_chests
+        && obs.status.map_completion_shown != Some(true)
+        && obs.status.completion_shown != Some(true)
+    {
+        let chests = chest_count_in_inventory(obs);
+        if chests >= m.settings.deep.return_on_full_chests as usize {
+            report.note(
+                "chest_return",
+                format!(
+                    "背包宝箱已达 {chests} 个（阈值 {}），回城开箱后继续同一地图",
+                    m.settings.deep.return_on_full_chests
+                ),
+            );
+            start_returning_town(m, TownAfterIntent::ContinueSameMap, now, report);
+            return;
+        }
+    }
 
     // max_cycles 预算达成 → 回城整理后停止。
     if m.settings.max_cycles > 0 && m.state.cycles >= u64::from(m.settings.max_cycles) {

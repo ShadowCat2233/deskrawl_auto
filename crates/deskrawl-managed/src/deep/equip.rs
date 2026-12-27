@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use deskrawl_core::{Container, EnumCatalog, EnumKind, compare_affixes, score_affixes};
 use deskrawl_game::uid_digest;
 
-use super::settings::EquipUpgradeSettings;
+use super::settings::{EquipUpgradeSettings, SlotEquipMode};
 use super::types::{EquipCandidate, EquippedSummary};
 
 /// `EquipSlotType` 常量名 → 目标 `EquipSlotId` 常量名候选列表（显式名称映射，绝不按数值强转）。
@@ -86,6 +86,22 @@ pub fn plan_equip_upgrades(
         for target_name in slot_type_to_slot_ids(type_name) {
             if settings.skip_slots.iter().any(|s| s == target_name) {
                 continue;
+            }
+            if let Some(pref) = settings.slot_prefs.get(*target_name) {
+                match pref.mode {
+                    SlotEquipMode::Skip => continue,
+                    SlotEquipMode::LegendaryOnly => {
+                        let matches_pref = inst_rarity == Some("Legendary")
+                            && pref
+                                .legendary_base
+                                .as_deref()
+                                .is_none_or(|base| def.asset.as_deref() == Some(base));
+                        if !matches_pref && !pref.allow_transition {
+                            continue;
+                        }
+                    }
+                    SlotEquipMode::Unrestricted => {}
+                }
             }
             let Some((_, sid_val)) = equip_slot_ids.iter().find(|(n, _)| n == target_name) else {
                 continue;

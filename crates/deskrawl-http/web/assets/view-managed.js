@@ -478,6 +478,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
     d.priority ?? "none",
   );
   const wbMap = text(d.world_boss_map_id, "留空自动选首个世界首领图");
+  const wbDifficulty = text(d.world_boss_difficulty ?? "", "留空不切换；填写难度常量名，如 Inferno1");
   const myMap = text(d.mythic_map_id, "留空自动选首个神话图");
   const mythicStart = num(d.mythic_start_tier ?? 1, 1, 100);
   const mythicMax = num(d.mythic_max_tier ?? 1, 1, 100);
@@ -503,6 +504,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
   const fieldMaxRounds = num(d.field_pickup_max_rounds ?? 4, 1, 16);
   const carriageCollect = checkbox(d.carriage_collect ?? true);
 
+  const returnOnChests = num(d.return_on_full_chests ?? 0, 0, 200);
   const autoChests = checkbox(d.auto_open_chests);
   const maxChests = num(d.max_chests_per_trip ?? 20, 1, 200);
   const chestInterval = num(d.chest_interval_ms ?? 800, 200, 5000);
@@ -516,6 +518,8 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
     "逗号分隔职业常量名，留空表示不限职业",
   );
   const requireCounted = checkbox(eq.require_counted_affixes ?? true);
+  const slotPrefs = el("textarea", { rows: 2 });
+  slotPrefs.value = JSON.stringify(eq.slot_prefs || {});
 
   const dispEnabled = checkbox(dp.enabled);
   const dispOpts = [
@@ -591,6 +595,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       field("每难度局数", runsPerDiff),
       field("优先玩法", priority),
       field("世界首领地图 ID", wbMap),
+      field("世界首领难度", wbDifficulty, "仅进入世界首领图前切到该难度；切换被拒会冷却回退基础策略"),
       field("神话地图 ID", myMap),
       field("神话起始层数", mythicStart),
       field("神话上限层数", mythicMax, "不能小于起始层数（1–100）"),
@@ -618,6 +623,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
     ),
     field("马车收取", carriageCollect, "只收取真实载货列表并用原生剪枝清理空引用，绝不清空或丢弃马车货物"),
     el("h4", { class: "deep-subtitle", text: "自动开箱" }),
+    field("背包宝箱满 N 回城开箱", returnOnChests, "0 关闭（默认）；1–200。需同时开启自动单步开箱，回城开箱后继续同一地图"),
     field("自动单步开箱", autoChests, "默认关闭。组件双层跳过锁定箱，宿主按冷却间隔逐步驱动，不绕过游戏冷却"),
     el(
       "div",
@@ -636,6 +642,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       field("暗金可用职业白名单", legendaryClasses),
     ),
     field("要求词条全部可计分", requireCounted),
+    field("按部位换装偏好（JSON）", slotPrefs, "例如 {\"Weapon\":{\"mode\":\"legendary_only\",\"legendary_base\":\"blade_a\",\"allow_transition\":true},\"Helm\":{\"mode\":\"skip\"}}；mode 为 unrestricted / legendary_only / skip"),
     el("h4", { class: "deep-subtitle", text: "未命中装备 5 档品质处置" }),
     field("启用按品质分桶处置", dispEnabled, "默认关闭（沿用上方“批量操作”）。仅处理未命中规则的品质桶，命中/未知规则与硬保护物品始终保留"),
     el(
@@ -682,6 +689,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       runs_per_difficulty: runsPerDiff.value,
       priority: priority.value,
       world_boss_map_id: wbMap.value,
+      world_boss_difficulty: wbDifficulty.value.trim() || null,
       mythic_map_id: myMap.value,
       mythic_start_tier: mythicStart.value,
       mythic_max_tier: mythicMax.value,
@@ -697,6 +705,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       field_pickup_threshold: fieldThreshold.value,
       field_pickup_max_rounds: fieldMaxRounds.value,
       carriage_collect: carriageCollect.checked,
+      return_on_full_chests: returnOnChests.value,
       auto_open_chests: autoChests.checked,
       max_chests_per_trip: maxChests.value,
       chest_interval_ms: chestInterval.value,
@@ -707,6 +716,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
         skip_slots: skipSlots.value,
         legendary_classes: legendaryClasses.value,
         require_counted_affixes: requireCounted.checked,
+        slot_prefs: JSON.parse(slotPrefs.value || "{}"),
       },
       disposition: {
         enabled: dispEnabled.checked,
