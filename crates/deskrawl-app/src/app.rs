@@ -163,6 +163,8 @@ impl ActivePackage {
 #[derive(Debug, Default)]
 struct AdaptState {
     package: Option<ActivePackage>,
+    /// 上一套已加载的适配包（供“回退上一套”互换）。
+    previous: Option<ActivePackage>,
     message: Option<String>,
     steps: Vec<StepView>,
     checked_source: Option<String>,
@@ -1928,8 +1930,80 @@ impl App {
                 json!(inner.adapt.checked_source),
             );
             map.insert("sources".to_owned(), json!(inner.settings.adapt.sources));
+            map.insert(
+                "has_previous".to_owned(),
+                json!(inner.adapt.previous.is_some()),
+            );
+            map.insert(
+                "previous".to_owned(),
+                inner.adapt.previous.as_ref().map_or(Value::Null, |p| {
+                    json!({
+                        "id": p.id,
+                        "revision": p.revision,
+                        "source": p.source,
+                    })
+                }),
+            );
         }
         value
+    }
+
+    /// 回退到上一套适配包（与当前包互换，不联网、不重新校验）。
+    pub fn rollback_adapt(&self) -> Result<Value, AppError> {
+        self.require_idle()?;
+        {
+            let mut inner = self.inner();
+            let Some(prev) = inner.adapt.previous.take() else {
+                return Err(AppError::Conflict("没有可回退的上一套适配包".to_owned()));
+            };
+            let current = inner.adapt.package.replace(prev);
+            inner.adapt.previous = current;
+            inner.adapt.message = None;
+        }
+        self.log(
+            "adapt",
+            "package_rolled_back",
+            "已回退上一套适配包（两套互换）".to_owned(),
+            json!({}),
+        );
+        self.publish_state();
+        Ok(self.adapt_json())
+    }
+
+    /// 适配自动检查任务：启动 30 秒后一次，之后每 5 分钟一次；仅在 `adapt.auto_check` 开启且存在来源时尝试。
+    pub fn spawn_adapt_checker(self: &Arc<Self>) {
+        let app = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut delay = Duration::from_secs(30);
+            loop {
+                tokio::select! {
+                    () = app.shutdown.triggered() => break,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                delay = Duration::from_secs(300);
+                let (enabled, source_text) = {
+                    let inner = app.inner();
+                    (
+                        inner.settings.adapt.auto_check && inner.settings.network.enabled,
+                        inner.settings.adapt.sources.first().cloned(),
+                    )
+                };
+                let Some(text) = source_text else { continue };
+                if !enabled {
+                    continue;
+                }
+                let Ok(source) = PackageSource::parse(&text) else {
+                    continue;
+                };
+                if source.is_remote() && app.offline() {
+                    continue;
+                }
+                if app.require_idle().is_err() {
+                    continue;
+                }
+                let _ = app.start_adapt(source, true);
+            }
+        });
     }
 
     /// 卸载适配包，回到本机生成。
@@ -2084,7 +2158,17 @@ impl App {
             }
         );
         let mut inner = self.inner();
-        inner.adapt.package = Some(active);
+        let unchanged = inner.adapt.package.as_ref().is_some_and(|cur| {
+            cur.id == active.id && cur.revision == active.revision && cur.source == active.source
+        });
+        if unchanged {
+            // 同一来源同一修订：不覆盖已激活包，也不污染回退栈。
+            inner.adapt.message = None;
+            return Ok(format!("{}（已是当前激活包）", message));
+        }
+        if let Some(old) = inner.adapt.package.replace(active) {
+            inner.adapt.previous = Some(old);
+        }
         inner.adapt.message = None;
         Ok(message)
     }

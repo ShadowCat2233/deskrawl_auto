@@ -588,8 +588,9 @@ async fn adapt_post(State(app): AppState, body: Bytes) -> ApiResult {
         "load" => accepted(&app.start_adapt(source()?, true)?),
         "verify" => accepted(&app.start_adapt(source()?, false)?),
         "unload" => ok(&app.unload_package()?),
+        "rollback" => ok(&app.rollback_adapt()?),
         other => Err(AppError::InvalidRequest(format!(
-            "action 应为 load、unload 或 verify，实际为 {other}"
+            "action 应为 load、verify、unload 或 rollback，实际为 {other}"
         ))),
     }
 }

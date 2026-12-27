@@ -72,6 +72,22 @@ export function createAdapt(ctx, root) {
             }),
           )
         : null,
+      adapt.has_previous
+        ? el(
+            "div",
+            { class: "button-row" },
+            button(
+              `回退上一套适配包（${adapt.previous?.id ?? ""} 修订 ${adapt.previous?.revision ?? ""}）`,
+              (e) =>
+                ctx.run(e.currentTarget, async () => {
+                  adapt = await api.post("/adapt", { action: "rollback" });
+                  toast("已回退上一套适配包。", "ok");
+                  await load();
+                }),
+              { title: "与当前包互换，不联网、不重新校验" },
+            ),
+          )
+        : null,
       el("h3", { text: adapt.checked_source ? `最近一次校验：${adapt.checked_source}` : "校验步骤" }),
       adapt.steps?.length ? steps : el("p", { class: "muted", text: "还没有校验过适配包。" }),
     );
@@ -107,9 +123,35 @@ export function createAdapt(ctx, root) {
     });
   }
 
+  async function saveAdaptSettings(node, patch) {
+    const settings = store.settings;
+    if (!settings) return;
+    const body = {
+      settings: { ...settings.settings, adapt: { ...settings.settings.adapt, ...patch } },
+      expected_revision: settings.revision,
+    };
+    await ctx.run(node, async () => {
+      try {
+        await api.post("/settings", body);
+      } catch (err) {
+        if (err instanceof ApiError && err.info.code === "conflict") {
+          toast("设置已在别处被修改，已重新读取。", "error");
+        } else {
+          throw err;
+        }
+      } finally {
+        await ctx.loadSettings();
+        await load();
+      }
+    });
+  }
+
   function renderSources() {
     const list = adapt?.sources ?? store.settings?.settings?.adapt?.sources ?? [];
     const offline = store.state?.offline;
+    const autoCb = el("input", { type: "checkbox" });
+    autoCb.checked = store.settings?.settings?.adapt?.auto_check === true;
+    autoCb.addEventListener("change", (e) => saveAdaptSettings(e.target, { auto_check: e.target.checked }));
     const input = el("input", { type: "text", placeholder: "file:… / dir:… / https://…", attrs: { "aria-describedby": "source-hint" } });
     const items = el("ul", { class: "source-list" });
     list.forEach((source, index) => {
@@ -135,6 +177,12 @@ export function createAdapt(ctx, root) {
       el("p", { class: "muted small", id: "source-hint", text: "来源格式：file:<zip 路径>、dir:<目录>、https://<地址>。默认没有来源，程序不会联网。" }),
       offline ? el("p", { class: "banner", text: "当前处于离线模式，https: 来源不可用。" }) : null,
       list.length ? items : el("p", { class: "muted", text: "没有保存的来源。" }),
+      el(
+        "label",
+        { class: "check" },
+        autoCb,
+        el("span", { text: "自动检查并加载最新适配包（启动 30 秒后及每 5 分钟检查首个来源；默认关闭）" }),
+      ),
       el(
         "div",
         { class: "form-row" },

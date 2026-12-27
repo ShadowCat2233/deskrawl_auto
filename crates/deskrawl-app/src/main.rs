@@ -208,6 +208,7 @@ fn serve(runtime: &tokio::runtime::Runtime, app: &Arc<App>, server: BoundServer)
     runtime.block_on(async {
         app.spawn_monitor();
         app.spawn_update_checker();
+        app.spawn_adapt_checker();
         app.spawn_leftover_cleanup();
         server.serve().await
     })?;

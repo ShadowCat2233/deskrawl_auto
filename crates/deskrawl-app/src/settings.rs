@@ -361,6 +361,8 @@ pub struct NetworkSettings {
 pub struct AdaptSettings {
     /// 适配包来源，格式同 `gap-spec.md` 第 7 节；默认为空，因此默认不发出网络请求。
     pub sources: Vec<String>,
+    /// 自动适配检查（默认关闭）：启动 30 秒后与每 5 分钟对首个来源尝试校验并加载最新包。
+    pub auto_check: bool,
 }
 
 /// 窗口设置。
@@ -552,7 +554,7 @@ mod tests {
                 "language": null,
                 "monitor": {"enabled": false, "interval_secs": 5, "auto_lock_new": false},
                 "network": {"enabled": true},
-                "adapt": {"sources": []},
+                "adapt": {"sources": [], "auto_check": false},
                 "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": false},
                 "writes": {"allow_online": false},
                 "update": {"repository": "", "auto_check": false},
