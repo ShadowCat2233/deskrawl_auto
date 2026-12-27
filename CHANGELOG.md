@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **观星（高价值奖励判定，`docs/api.md` 第 19 节）**：`deep.observe_stars`、9 类 `observe_categories`、`observe_miss_action`（重进/切图）、结算前地面拾取与入图基线差分；未命中跳过局不计轮次并累计 `observe_missed_runs`。
+- **手动上架自动取回仓库物品**：`POST /m14/manual-auction/preview` 支持 `auto_retrieve_storage`，`submit` 上传前经搬运链路（预演/备份/回执）取回仓库物品再核验上传，前端默认勾选。
+
 - **M15 对照补齐（v2.0.2 对齐第二/三批）**：
   - 合成高级选项：跳过符文基础资源键、允许解锁并消耗锁定物品（`needs_unlock` 逐件解锁交接）、命中规则装备参与、最高产出品质过滤；`CubeTransmute` 支持 1–10 槽按实时配方 `count` 规划。
   - 深度托管：背包宝箱满 N 回城开箱（`return_on_full_chests`）、世界首领难度（`world_boss_difficulty`）、按部位换装偏好（指定暗金/任意暗金/不参与/过渡装）。
