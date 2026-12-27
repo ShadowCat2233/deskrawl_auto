@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use deskrawl_core::ContainerKind;
 use deskrawl_core::cube_plan::{
     CubeCandidateItem, CubeKind, CubePlanInput, CubeRecipeView, plan_cube_batch,
 };
@@ -24,6 +23,7 @@ use deskrawl_core::growth::{
 use deskrawl_core::merchant_plan::{
     MerchantPlanInput, MerchantQuote, MerchantSlotQuota, plan_merchant_purchase,
 };
+use deskrawl_core::{ContainerKind, Outcome, preview};
 use deskrawl_exec_proto::{
     Command as ExecCommand, M14ArmPayload, M14QueryKind, Outcome as ProtoOutcome,
     Request as ExecRequest, adapter_digest,
@@ -614,6 +614,11 @@ impl App {
                 next.equip_cube_enabled,
             ),
             (
+                "cube_consume_locked",
+                old.cube_consume_locked,
+                next.cube_consume_locked,
+            ),
+            (
                 "talent_preset_enabled",
                 old.talent_preset_enabled,
                 next.talent_preset_enabled,
@@ -965,6 +970,24 @@ impl App {
         result
     }
 
+    /// 只读预演当前已启用规则命中的背包 `ItemUid` 集合（不写、不联网）。
+    fn rule_matched_inventory_uids(&self) -> HashSet<String> {
+        let inner = self.inner();
+        let (Some(snapshot), Some(catalog)) = (&inner.snapshot, &inner.enum_catalog) else {
+            return HashSet::new();
+        };
+        let Ok(compiled) = inner.rules.compile(catalog) else {
+            return HashSet::new();
+        };
+        let result = preview(snapshot, &compiled, catalog);
+        result
+            .slots
+            .iter()
+            .filter(|s| s.outcome == Outcome::Match)
+            .filter_map(|s| s.item.uid.clone())
+            .collect()
+    }
+
     fn run_cube_batches_inner(
         &self,
         kind: CubeKind,
@@ -997,6 +1020,14 @@ impl App {
             verify_window_ms
         });
         let mut receipts: Vec<Value> = Vec::new();
+        let cube_settings = self.inner().settings.m14.clone();
+        let skip_bases: HashSet<String> =
+            cube_settings.cube_skip_rune_bases.iter().cloned().collect();
+        let rule_matched = if cube_settings.cube_rule_matched_participate {
+            HashSet::new()
+        } else {
+            self.rule_matched_inventory_uids()
+        };
 
         for round in 0..batches_limit {
             // 1. 每批真实写入门（主城/忙/托管/鼠标/存档）。
@@ -1005,7 +1036,26 @@ impl App {
             // 2. 写前完整备份（严格在打开会话/装钩子之前）。
             let backup = self.m14_backup("cube_batch")?;
             // 3. 只读配方与候选。
-            let recipes = self.fetch_cube_recipes(false)?;
+            let mut recipes = self.fetch_cube_recipes(false)?;
+            let mut output_filter_skipped: Vec<Value> = Vec::new();
+            if let Some(max_out) = &cube_settings.cube_max_output_rarity
+                && let Ok(catalog) = self.backend.enum_catalog()
+            {
+                let cap = catalog.value_of(deskrawl_core::EnumKind::Rarity, max_out);
+                if let Some(cap) = cap {
+                    recipes.retain(|r| {
+                        match catalog.value_of(deskrawl_core::EnumKind::Rarity, &r.to) {
+                            Some(v) => v <= cap,
+                            None => {
+                                output_filter_skipped.push(json!({
+                                    "from": r.from, "to": r.to, "reason": "output_rarity_unknown"
+                                }));
+                                false
+                            }
+                        }
+                    });
+                }
+            }
             let (candidates, gold, free_slots, worn_uids) =
                 self.build_cube_candidates(kind, &keep_set)?;
             let plan = plan_cube_batch(&CubePlanInput {
@@ -1017,6 +1067,10 @@ impl App {
                 force_keep_uids: keep_set.clone(),
                 target_from: target_from.clone(),
                 allow_invested: false,
+                skip_base_keys: skip_bases.clone(),
+                allow_consume_locked: cube_settings.cube_consume_locked,
+                rule_matched_uids: rule_matched.clone(),
+                rule_matched_participate: cube_settings.cube_rule_matched_participate,
             });
             let Some(batch) = plan.batch else {
                 receipts.push(json!({
@@ -1027,10 +1081,34 @@ impl App {
                     "best_group_ready": plan.best_group_ready,
                     "unsupported_recipes": plan.unsupported_recipes,
                     "skipped_summary": plan.skipped_summary,
+                    "output_filter_skipped": output_filter_skipped,
                     "free_slots": free_slots,
                 }));
                 break;
             };
+
+            // 3.5 批次含锁定物品（仅当「允许消耗锁定」开启）：本轮不合成，回报待解锁项，
+            // 由调用方先经 /inventory/unlock 解锁（逐次备份 + 回执）后再重跑。
+            if !batch.locked_slots.is_empty() {
+                receipts.push(json!({
+                    "round": round,
+                    "status": "needs_unlock",
+                    "recipe_from": batch.recipe.from,
+                    "recipe_to": batch.recipe.to,
+                    "group_label": batch.group_label,
+                    "slots": batch.slots,
+                    "uids": batch.uids,
+                    "locked_indices": batch.locked_slots,
+                    "unlock_items": batch
+                        .locked_slots
+                        .iter()
+                        .map(|i| json!({ "container": "inventory", "index": i }))
+                        .collect::<Vec<_>>(),
+                    "backup": backup,
+                    "note": "批次含锁定物品且已开启允许消耗锁定：本轮未合成、未解锁；请先对 unlock_items 执行 /inventory/unlock 后重跑合成",
+                }));
+                break;
+            }
 
             // 4. 发送前原子落盘 pending（失败绝不投递）。
             let rec = CubePendingRecord {

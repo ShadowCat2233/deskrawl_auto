@@ -2,6 +2,8 @@
 // 所有写开关默认关闭；任何开启风险开关或手动写入均弹风险确认框并传 confirm_risk: true。
 
 import { button, confirmDialog, el, field, replace, select, toast } from "./dom.js";
+import { submit } from "./writes.js";
+import { receiptTitle } from "./logic.js";
 import {
   AUCTION_CATEGORY_OPTIONS,
   M14_RISK_TEXT,
@@ -119,6 +121,16 @@ export function createM14(ctx, root) {
     forceKeep.value = (s.auction_force_keep || []).join(", ");
     const pricingSelect = select(STEAM_PRICING_OPTIONS, s.steam_pricing_mode || "lowest_listing", null);
 
+    // 合成高级选项：规则命中是否参与、跳过合成的符文、最高产出品质。
+    const ruleMatchCb = el("input", { type: "checkbox" });
+    ruleMatchCb.checked = s.cube_rule_matched_participate === true;
+    const skipRunes = el("input", { type: "text", value: (s.cube_skip_rune_bases || []).join(", ") });
+    const maxOutRarity = el("input", {
+      type: "text",
+      value: s.cube_max_output_rarity ?? "",
+      placeholder: "留空不限制，例如 Legendary",
+    });
+
     const saveBtn = button(
       "保存 M14 配置",
       (e) =>
@@ -138,6 +150,9 @@ export function createM14(ctx, root) {
           patch.auction_allowed_categories = newCats;
           patch.auction_force_keep = parseKeyList(forceKeep.value);
           patch.steam_pricing_mode = pricingSelect.value;
+          patch.cube_rule_matched_participate = ruleMatchCb.checked;
+          patch.cube_skip_rune_bases = parseKeyList(skipRunes.value);
+          patch.cube_max_output_rarity = maxOutRarity.value.trim() || null;
           patch.merchant_strategy = {
             merchant_enabled: ms.merchant_enabled === true,
             return_town_ratio_pct: parseIntClamped(retRatio.value, 0, 100, 85),
@@ -175,6 +190,10 @@ export function createM14(ctx, root) {
       settingsCard,
       el("h2", { text: "开关与名单（默认全关，七类默认空）" }),
       switchRows,
+      el("h3", { text: "合成高级选项" }),
+      el("label", { class: "check" }, ruleMatchCb, el("span", { text: "命中已启用规则的物品也参与合成（默认排除，防误消耗）" })),
+      field("跳过合成的符文基础资源键（逗号分隔，仅符文合成生效）", skipRunes),
+      field("最高产出品质常量名（留空不限制；超出上限的配方跳过）", maxOutRarity),
       el("h3", { text: "天赋 / 生活技能预设" }),
       field("天赋单职业最多点数 (1–70)", maxPoints, "四职业独立 talent_plan：JSON 对象，值为目标 key 列表（重复次数为目标点数）"),
       field("talent_plan（JSON）", talentJson, "例如 {\"hero_1\":[\"keyA\",\"keyA\",\"keyB\"]} 或 default"),
@@ -205,6 +224,32 @@ export function createM14(ctx, root) {
             });
             if (!ok) return;
             lastOpResult = await api.post("/m14/cube/run", { kind, max_batches: 1, confirm_risk: true });
+            // 批次含锁定物品：逐件解锁（每件独立备份/回执）后重跑一次合成。
+            const first = lastOpResult?.batches?.[0];
+            if (first?.status === "needs_unlock" && Array.isArray(first.unlock_items) && first.unlock_items.length > 0) {
+              const okUnlock = await confirmDialog({
+                title: `批次含 ${first.unlock_items.length} 个已锁定格子`,
+                body: [
+                  "已开启“允许解锁并消耗锁定物品”。本轮尚未合成、尚未解锁。",
+                  "将逐件解锁（每件独立备份与回执），全部成功后再重跑一次合成。",
+                ],
+                confirmText: "逐件解锁并继续合成",
+                danger: true,
+              });
+              if (!okUnlock) {
+                await refreshAll();
+                return;
+              }
+              for (const item of first.unlock_items) {
+                const rec = await submit(api, "/inventory/unlock", { mode: "apply", items: [item] });
+                if (rec.outcome !== "ok") {
+                  toast(`解锁未成功：${receiptTitle(rec)}`, "error");
+                  await refreshAll();
+                  return;
+                }
+              }
+              lastOpResult = await api.post("/m14/cube/run", { kind, max_batches: 1, confirm_risk: true });
+            }
             toast(`合成执行返回：${lastOpResult.status}`, "ok");
             await refreshAll();
           }),

@@ -109,6 +109,14 @@ pub struct M14Settings {
     pub rune_cube_enabled: bool,
     /// 装备合成独立开关。
     pub equip_cube_enabled: bool,
+    /// 命中已启用规则的物品是否参与合成（默认 `false`：命中规则的物品排除，防误消耗）。
+    pub cube_rule_matched_participate: bool,
+    /// 允许消耗锁定物品（默认 `false`；为 `true` 时合成前先逐格解锁选中锁定物品，强制保留与硬保护仍生效）。
+    pub cube_consume_locked: bool,
+    /// 跳过合成的符文基础资源键列表（仅符文合成生效，默认空）。
+    pub cube_skip_rune_bases: Vec<String>,
+    /// 允许的最高产出品质常量名（如 `Legendary`；`None` 不限制；超出上限的配方不参与规划）。
+    pub cube_max_output_rarity: Option<String>,
     /// 天赋预设开关。
     pub talent_preset_enabled: bool,
     /// 天赋最多投入点数（1..=70）。
@@ -145,6 +153,10 @@ impl Default for M14Settings {
             gem_cube_enabled: false,
             rune_cube_enabled: false,
             equip_cube_enabled: false,
+            cube_rule_matched_participate: false,
+            cube_consume_locked: false,
+            cube_skip_rune_bases: Vec::new(),
+            cube_max_output_rarity: None,
             talent_preset_enabled: false,
             talent_max_points: 70,
             talent_plan: BTreeMap::new(),
@@ -196,8 +208,16 @@ impl M14Settings {
         if self.talent_plan.len() > 16 || self.talent_plan.values().any(|list| list.len() > 256) {
             return Err("m14.talent_plan 职业或节点数量超出上限".to_owned());
         }
-        if self.life_skill_plan.len() > 256 || self.auction_force_keep.len() > 512 {
+        if self.life_skill_plan.len() > 256
+            || self.auction_force_keep.len() > 512
+            || self.cube_skip_rune_bases.len() > 512
+        {
             return Err("m14 列表长度超出上限".to_owned());
+        }
+        if let Some(r) = &self.cube_max_output_rarity
+            && (r.is_empty() || r.chars().count() > 64 || r.chars().any(char::is_control))
+        {
+            return Err("m14.cube_max_output_rarity 非空时须为 1–64 个非控制字符".to_owned());
         }
         for key in self
             .talent_plan
@@ -206,6 +226,7 @@ impl M14Settings {
             .map(String::as_str)
             .chain(self.life_skill_plan.iter().map(String::as_str))
             .chain(self.auction_force_keep.iter().map(String::as_str))
+            .chain(self.cube_skip_rune_bases.iter().map(String::as_str))
         {
             if key.is_empty() || key.chars().count() > 128 || key.chars().any(char::is_control) {
                 return Err("m14 列表中的标识必须为 1–128 个非控制字符".to_owned());
@@ -540,6 +561,8 @@ mod tests {
                 "storage": {"zones": {"material": 0, "consumable": 0, "equipment": 0, "rune": 0, "gem": 0, "commodity": 0}},
                 "m14": {
                     "gem_cube_enabled": false, "rune_cube_enabled": false, "equip_cube_enabled": false,
+                    "cube_rule_matched_participate": false, "cube_consume_locked": false,
+                    "cube_skip_rune_bases": [], "cube_max_output_rarity": null,
                     "talent_preset_enabled": false, "talent_max_points": 70, "talent_plan": {},
                     "life_skill_enabled": false, "life_skill_reserve_gold": 0, "life_skill_plan": [], "life_skill_fill_rest": false,
                     "merchant_strategy": {"merchant_enabled": false, "return_town_ratio_pct": 85, "reserve_ratio_pct": 0, "slot_counts": {}},

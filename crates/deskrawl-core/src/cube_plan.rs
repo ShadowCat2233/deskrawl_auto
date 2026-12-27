@@ -105,6 +105,18 @@ pub struct CubePlanInput {
     /// 高级选项：显式允许把已投资装备放入普通材料（默认 `false`，神圣同名规则仍优先限制）。
     #[serde(default)]
     pub allow_invested: bool,
+    /// 跳过合成的符文基础资源键（仅 `CubeKind::Rune` 生效；命中者不作材料）。
+    #[serde(default)]
+    pub skip_base_keys: HashSet<String>,
+    /// 允许消耗锁定物品（默认 `false`；为 `true` 时锁定物品可作材料，批次在 `locked_slots` 标出待解锁槽位，强制保留与硬保护仍优先）。
+    #[serde(default)]
+    pub allow_consume_locked: bool,
+    /// 命中已启用规则的物品 `ItemUid` 集合（由宿主只读预演得出）。
+    #[serde(default)]
+    pub rule_matched_uids: HashSet<String>,
+    /// 命中规则的物品是否参与合成（默认 `false`：命中规则的物品排除，绝不误消耗）。
+    #[serde(default)]
+    pub rule_matched_participate: bool,
 }
 
 /// 一个 9 件合成批次。
@@ -120,6 +132,9 @@ pub struct CubeBatch {
     pub group_label: String,
     /// 选择后预计剩余金币（仅预算参考，实际由原生扣除结果为准）。
     pub gold_after_estimate: i64,
+    /// 批次内当前处于锁定状态、执行前须解锁的背包格下标（升序；`allow_consume_locked` 且确实命中锁定物品时非空）。
+    #[serde(default)]
+    pub locked_slots: Vec<u32>,
 }
 
 /// 被跳过的非 9 槽配方说明。
@@ -174,16 +189,25 @@ pub fn plan_cube_batch(input: &CubePlanInput) -> CubePlanResult {
     for item in &input.items {
         if item.count <= 0 || item.uid.is_empty() {
             bump("empty_or_zero_count");
-        } else if item.locked {
-            bump("locked");
         } else if input.worn_uids.contains(&item.uid) {
             bump("worn");
         } else if input.force_keep_uids.contains(&item.uid) {
             bump("force_keep");
         } else if item.hard_protected {
             bump("hard_protection");
+        } else if item.locked && !input.allow_consume_locked {
+            bump("locked");
         } else if !input.kind.matches_category(item.category) {
             bump("category_mismatch");
+        } else if input.kind == CubeKind::Rune
+            && item
+                .base_item_key
+                .as_deref()
+                .is_some_and(|base| input.skip_base_keys.contains(base))
+        {
+            bump("skip_rune_base");
+        } else if input.rule_matched_uids.contains(&item.uid) && !input.rule_matched_participate {
+            bump("rule_matched");
         } else if item.invested() && !input.allow_invested {
             bump("invested");
         } else {
@@ -242,6 +266,13 @@ pub fn plan_cube_batch(input: &CubePlanInput) -> CubePlanResult {
             let chosen: Vec<&CubeCandidateItem> = members.into_iter().take(need).collect();
             let slots: Vec<u32> = chosen.iter().map(|m| m.slot_index).collect();
             let uids: Vec<String> = chosen.iter().map(|m| m.uid.clone()).collect();
+            let mut locked_slots: Vec<u32> = chosen
+                .iter()
+                .filter(|m| m.locked)
+                .map(|m| m.slot_index)
+                .collect();
+            locked_slots.sort_unstable();
+            locked_slots.dedup();
             let skipped_summary = skip_counts
                 .into_iter()
                 .map(|(reason, count)| SkipReasonCount { reason, count })
@@ -253,6 +284,7 @@ pub fn plan_cube_batch(input: &CubePlanInput) -> CubePlanResult {
                     uids,
                     group_label: gkey.label.clone(),
                     gold_after_estimate: input.gold - recipe.gold_cost,
+                    locked_slots,
                 }),
                 best_group_ready,
                 reason: None,
@@ -411,6 +443,10 @@ mod tests {
             force_keep_uids: keep,
             target_from: None,
             allow_invested: false,
+            skip_base_keys: HashSet::new(),
+            allow_consume_locked: false,
+            rule_matched_uids: HashSet::new(),
+            rule_matched_participate: false,
         };
         let out = plan_cube_batch(&input);
         let b = out.batch.expect("should form batch");
@@ -459,6 +495,10 @@ mod tests {
             force_keep_uids: HashSet::new(),
             target_from: None,
             allow_invested: false,
+            skip_base_keys: HashSet::new(),
+            allow_consume_locked: false,
+            rule_matched_uids: HashSet::new(),
+            rule_matched_participate: false,
         };
         let out = plan_cube_batch(&input);
         assert!(out.batch.is_none(), "金币不足不得出批次");
@@ -524,6 +564,10 @@ mod tests {
             force_keep_uids: HashSet::new(),
             target_from: None,
             allow_invested: false,
+            skip_base_keys: HashSet::new(),
+            allow_consume_locked: false,
+            rule_matched_uids: HashSet::new(),
+            rule_matched_participate: false,
         };
         assert!(
             plan_cube_batch(&by_rarity).batch.is_none(),
@@ -549,5 +593,130 @@ mod tests {
             plan_cube_batch(&invested_named).batch.is_none(),
             "有孔装备默认排除"
         );
+    }
+    #[test]
+    fn skip_rune_bases_excludes_listed_runes() {
+        let items: Vec<_> = (0..12)
+            .map(|i| {
+                let mut it = item(i, &format!("r{i}"), ItemCategory::Rune, "RuneSet", 100);
+                it.base_item_key = Some(if i < 6 {
+                    format!("rune_skip_{i}")
+                } else {
+                    format!("rune_keep_{i}")
+                });
+                it
+            })
+            .collect();
+        let mut input = CubePlanInput {
+            kind: CubeKind::Rune,
+            items,
+            recipes: vec![recipe("RuneSet", 6, 500, 0)],
+            gold: 10_000,
+            worn_uids: HashSet::new(),
+            force_keep_uids: HashSet::new(),
+            target_from: None,
+            allow_invested: false,
+            skip_base_keys: HashSet::new(),
+            allow_consume_locked: false,
+            rule_matched_uids: HashSet::new(),
+            rule_matched_participate: false,
+        };
+        let skipped: HashSet<String> = (0..6).map(|i| format!("rune_skip_{i}")).collect();
+        input.skip_base_keys = skipped;
+        let out = plan_cube_batch(&input);
+        let b = out.batch.expect("剩余的 6 件可成批");
+        assert_eq!(b.slots, vec![6, 7, 8, 9, 10, 11]);
+        assert!(
+            out.skipped_summary
+                .iter()
+                .any(|c| c.reason == "skip_rune_base" && c.count == 6)
+        );
+        let mut equip = input.clone();
+        equip.kind = CubeKind::Equip;
+        assert!(
+            plan_cube_batch(&equip).batch.is_none(),
+            "装备类不匹配符文类别"
+        );
+    }
+
+    #[test]
+    fn locked_items_require_allow_consume_locked_and_report_slots() {
+        let make = |consume: bool| {
+            let mut items: Vec<_> = (0..4)
+                .map(|i| {
+                    item(
+                        i,
+                        &format!("l{i}"),
+                        ItemCategory::Equipment,
+                        "Legendary",
+                        900,
+                    )
+                })
+                .collect();
+            items[1].locked = true;
+            items[2].locked = true;
+            items[2].hard_protected = true;
+            CubePlanInput {
+                kind: CubeKind::Equip,
+                items,
+                recipes: vec![recipe("Legendary", 3, 100, 1)],
+                gold: 1000,
+                worn_uids: HashSet::new(),
+                force_keep_uids: HashSet::new(),
+                target_from: None,
+                allow_invested: false,
+                skip_base_keys: HashSet::new(),
+                allow_consume_locked: consume,
+                rule_matched_uids: HashSet::new(),
+                rule_matched_participate: false,
+            }
+        };
+        let denied = plan_cube_batch(&make(false));
+        assert!(denied.batch.is_none());
+        assert!(denied.skipped_summary.iter().any(|c| c.reason == "locked"));
+        assert!(
+            denied
+                .skipped_summary
+                .iter()
+                .any(|c| c.reason == "hard_protection")
+        );
+
+        let allowed = plan_cube_batch(&make(true));
+        let b = allowed.batch.expect("3 件可成批（排除硬保护）");
+        assert_eq!(b.slots, vec![0, 1, 3]);
+        assert_eq!(b.locked_slots, vec![1]);
+    }
+
+    #[test]
+    fn rule_matched_items_excluded_unless_participating() {
+        let mk = |participate: bool| CubePlanInput {
+            kind: CubeKind::Gem,
+            items: (0..5)
+                .map(|i| item(i, &format!("u{i}"), ItemCategory::Gem, "Rare", 80))
+                .collect(),
+            recipes: vec![recipe("Rare", 3, 100, 0)],
+            gold: 1000,
+            worn_uids: HashSet::new(),
+            force_keep_uids: HashSet::new(),
+            target_from: None,
+            allow_invested: false,
+            skip_base_keys: HashSet::new(),
+            allow_consume_locked: false,
+            rule_matched_uids: HashSet::from(["u0".to_owned(), "u1".to_owned()]),
+            rule_matched_participate: participate,
+        };
+        let excluded = plan_cube_batch(&mk(false));
+        let b = excluded.batch.expect("剩余 u2/u3/u4 三件可成批");
+        assert_eq!(b.slots, vec![2, 3, 4]);
+        assert!(
+            excluded
+                .skipped_summary
+                .iter()
+                .any(|c| c.reason == "rule_matched" && c.count == 2)
+        );
+
+        let included = plan_cube_batch(&mk(true));
+        let b2 = included.batch.expect("全部参与时取前三件");
+        assert_eq!(b2.slots, vec![0, 1, 2]);
     }
 }

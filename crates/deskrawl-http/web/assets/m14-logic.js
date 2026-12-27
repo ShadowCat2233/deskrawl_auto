@@ -23,6 +23,7 @@ export const M14_SWITCH_LABELS = {
   gem_cube_enabled: "宝石合成",
   rune_cube_enabled: "符文合成",
   equip_cube_enabled: "装备合成",
+  cube_consume_locked: "允许解锁并消耗锁定物品",
   talent_preset_enabled: "天赋预设",
   life_skill_enabled: "生活技能预设",
   auction_upload_enabled: "拍卖行自动上传",
