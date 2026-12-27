@@ -135,10 +135,10 @@ export function manualPreviewCounts(preview) {
   let storage = 0;
   let blocked = 0;
   for (const it of items) {
-    if (it?.need_retrieve_from_storage) {
-      storage += 1;
-    } else if (it?.eligible) {
+    if (it?.eligible) {
       eligible += 1;
+    } else if (it?.need_retrieve_from_storage) {
+      storage += 1;
     } else {
       blocked += 1;
     }
@@ -178,15 +178,19 @@ export function canSubmitManualPreview(preview, nowMs) {
 }
 
 // 构造手动上架预览请求体。selections 形如 [{ container: "inventory"|"storage", index: 0 }]。
-export function manualSelectionPayload(selections, alsoSellSteam) {
+export function manualSelectionPayload(selections, alsoSellSteam, autoRetrieveStorage) {
   const list = Array.isArray(selections) ? selections : [];
-  return {
+  const payload = {
     slots: list.map((s) => ({
       container: s.container === "storage" ? "storage" : "inventory",
       index: Number(s.index),
     })),
     also_sell_steam: alsoSellSteam === true,
   };
+  if (autoRetrieveStorage === true) {
+    payload.auto_retrieve_storage = true;
+  }
+  return payload;
 }
 
 export function merchantPlanSummary(plan) {

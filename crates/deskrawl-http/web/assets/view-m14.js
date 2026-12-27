@@ -429,9 +429,18 @@ export function createM14(ctx, root) {
       );
     }
 
-    const storageInput = el("input", { type: "text", value: storageExtraText, placeholder: "如 0, 3（提示先取回）" });
+    const storageInput = el("input", {
+      type: "text",
+      value: storageExtraText,
+      placeholder: "如 0, 3（仓库格号）",
+    });
     storageInput.addEventListener("input", () => {
       storageExtraText = storageInput.value;
+    });
+    const autoRetrieveCb = el("input", { type: "checkbox" });
+    autoRetrieveCb.checked = true;
+    autoRetrieveCb.addEventListener("change", () => {
+      renderPreviewDetail();
     });
     const steamCb = el("input", { type: "checkbox" });
     steamCb.checked = alsoSteamManual;
@@ -480,7 +489,7 @@ export function createM14(ctx, root) {
             const n = Number.parseInt(tok, 10);
             if (Number.isInteger(n) && n >= 0) selections.push({ container: "storage", index: n });
           }
-          const payload = manualSelectionPayload(selections, alsoSteamManual);
+          const payload = manualSelectionPayload(selections, alsoSteamManual, autoRetrieveCb.checked);
           lastPreview = await api.post("/m14/manual-auction/preview", payload);
           toast("预览已生成（不依赖自动名单；also_sell_steam 已严格核验）", "ok");
           renderPreviewDetail();
@@ -500,6 +509,9 @@ export function createM14(ctx, root) {
             title: "确认上架交易所",
             body: [
               M14_RISK_TEXT,
+              lastPreview.auto_retrieve_storage
+                ? "勾选了自动取回仓库物品：提交时先经搬运链路取回背包（含备份与回执），再逐件上传。"
+                : null,
               lastPreview.also_sell_steam
                 ? "已勾选同时挂 Steam：逐件走三层防重日志并按定价上架，核验失效将立即终止后续联动。"
                 : "仅上架游戏拍卖行，不触碰 Steam 市场。",
@@ -539,9 +551,10 @@ export function createM14(ctx, root) {
     replace(
       manualAuctionCard,
       el("h2", { text: "手动多选上架交易所（与自动名单解耦）" }),
-      el("p", { class: "hint", text: "支持背包多选直接上架；仍排除穿戴/绑定/强化/孔位与原生不可交易物品，不改锁定。仓库物品只提示先取回，绝不自动搬运。" }),
+      el("p", { class: "hint", text: "支持背包多选直接上架；仍排除穿戴/绑定/强化/孔位与原生不可交易物品，不改锁定。勾选自动取回后，仓库物品会在提交时先经搬运链路取回背包再上传（含备份与回执）。" }),
       selBox,
-      field("附加仓库格下标（仅生成「先取回」提示）", storageInput),
+      field("附加仓库格下标", storageInput),
+      el("label", { class: "check" }, autoRetrieveCb, el("span", { text: "自动取回仓库物品后再上架（默认开启；未勾选时仅提示先手动取回）" })),
       field("可选同时挂 Steam（also_sell_steam，核验失效不静默降级）", steamCb),
       el("div", { class: "button-row" }, previewBtn, submitBtn, cancelBtn),
       previewBox,

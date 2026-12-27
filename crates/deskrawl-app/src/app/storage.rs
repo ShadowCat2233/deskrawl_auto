@@ -1690,6 +1690,50 @@ impl App {
         )))
     }
 
+    /// 手动上架前置：把指定仓库格（未锁定）取回背包，返回搬运回执；仅当全部步骤成功时成功。
+    pub(super) fn withdraw_storage_for_auction(
+        &self,
+        indices: Vec<u32>,
+    ) -> Result<Value, AppError> {
+        if indices.is_empty() || indices.len() > MAX_TRANSFER_INDICES {
+            return Err(AppError::InvalidRequest("indices 数量无效".to_owned()));
+        }
+        let spec = TransferSpec {
+            direction: TransferDirection::Withdraw,
+            indices,
+            include_locked: false,
+        };
+        let preview = self.storage_transfer_preview(&spec)?;
+        let moves = preview
+            .pointer("/plan/move_steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if moves == 0 {
+            return Err(AppError::Conflict(
+                "没有可自动取回的仓库物品（可能已锁定或仓库内容已变化）".to_owned(),
+            ));
+        }
+        let hash = preview
+            .get("plan_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::Internal("搬运预演缺少 plan_hash".to_owned()))?
+            .to_owned();
+        let _tick_guard = lock(&self.managed_tick_lock);
+        if lock(&self.managed).machine().state.status.is_active() {
+            return Err(AppError::Busy);
+        }
+        let receipt = self.storage_transfer_execute_blocking(spec, &hash)?;
+        let outcome = receipt.get("outcome").and_then(Value::as_str).unwrap_or("");
+        if outcome != "ok" {
+            return Err(AppError::Conflict(format!(
+                "自动取回仓库物品未全部成功（outcome={outcome}，回执 {}）：{}",
+                receipt.get("id").and_then(Value::as_str).unwrap_or(""),
+                receipt.get("detail").and_then(Value::as_str).unwrap_or("")
+            )));
+        }
+        Ok(receipt)
+    }
+
     /// `POST /api/v1/storage/transfer/execute`：预演复核 → 确认 → 存档备份 → 逐步搬运并核对 → 回执。
     pub async fn storage_transfer_execute(
         self: &Arc<Self>,

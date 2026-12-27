@@ -519,6 +519,9 @@ pub struct ManualPreview {
     pub expires_at_ms: u64,
     /// 是否同时挂 Steam（核验失效时绝不清真降级，仅拒绝或终止后续）。
     pub also_sell_steam: bool,
+    /// 预览时是否开启“自动取回仓库物品后再上架”（默认 `false`，保持需先手动取回的旧行为）。
+    #[serde(default)]
+    pub auto_retrieve_storage: bool,
     /// 是否已取消后续未提交批次。
     pub cancelled: bool,
     /// 选中的物品列表。
@@ -2149,6 +2152,10 @@ impl App {
             .get("also_sell_steam")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let auto_retrieve_storage = map
+            .get("auto_retrieve_storage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let slots_val = map
             .get("slots")
             .cloned()
@@ -2241,24 +2248,90 @@ impl App {
             };
 
             if container_name == "storage" {
-                // 仓库物品展示但提示先取回背包，绝不自动搬运。
                 let sslot = storage_container
                     .into_iter()
                     .flat_map(|c| c.slots.iter())
                     .find(|s| s.index == index);
+                let uid = sslot.and_then(|s| s.uid.clone()).unwrap_or_default();
+                let base_key = sslot
+                    .and_then(|s| s.item.as_ref())
+                    .and_then(|d| d.asset.clone())
+                    .unwrap_or_default();
+                if !auto_retrieve_storage {
+                    // 未开启自动取回：仓库物品只展示并提示先取回背包。
+                    items.push(ManualPreviewItem {
+                        slot_index: index,
+                        container: container_name,
+                        uid,
+                        instance_id: String::new(),
+                        base_item_key: base_key,
+                        market_hash_name: None,
+                        eligible: false,
+                        reason: Some(
+                            "请先取回背包后再上架（未开启自动取回仓库物品；可在请求传 auto_retrieve_storage: true）"
+                                .to_owned(),
+                        ),
+                        need_retrieve_from_storage: true,
+                        estimated_buyer_price: None,
+                        estimated_seller_price: None,
+                        note: "仓库物品需先取回".to_owned(),
+                    });
+                    continue;
+                }
+                let locked = sslot.is_some_and(|s| s.is_locked());
+                let mhn = if base_key.is_empty() {
+                    None
+                } else {
+                    self.item_market_name(&base_key)
+                };
+                let (eligible, reason, note) = if uid.is_empty() {
+                    (false, Some("empty_or_no_uid".to_owned()), String::new())
+                } else if locked {
+                    (
+                        false,
+                        Some("storage_locked".to_owned()),
+                        "仓库物品已锁定，未自动取回".to_owned(),
+                    )
+                } else {
+                    (true, None, "提交时将自动从仓库取回背包后再上架".to_owned())
+                };
+                let mut est_buyer = None;
+                let mut est_seller = None;
+                if eligible
+                    && let Some(w) = &wallet
+                    && let Some(name) = &mhn
+                {
+                    let gw = self.steam_api();
+                    let pricing_mode = self.inner().settings.m14.steam_pricing_mode.clone();
+                    match gw
+                        .quote_buyer_price(self, w.app_id, w.currency, name, &pricing_mode)
+                        .await
+                    {
+                        Ok(Some(q)) if q > 0 => {
+                            est_buyer = Some(q);
+                            est_seller = seller_price_with_policy(q, w.policy).map(|f| f.seller);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return Err(AppError::InvalidRequest(format!(
+                                "also_sell_steam=true 行情报价核验失败，已拒绝本次预览（不静默降级）：{e}"
+                            )));
+                        }
+                    }
+                }
                 items.push(ManualPreviewItem {
                     slot_index: index,
                     container: container_name,
-                    uid: sslot.and_then(|s| s.uid.clone()).unwrap_or_default(),
+                    uid,
                     instance_id: String::new(),
-                    base_item_key: String::new(),
-                    market_hash_name: None,
-                    eligible: false,
-                    reason: Some("请先取回背包后再上架（工具不自动搬运仓库物品）".to_owned()),
+                    base_item_key: base_key,
+                    market_hash_name: if eligible { mhn } else { None },
+                    eligible,
+                    reason,
                     need_retrieve_from_storage: true,
-                    estimated_buyer_price: None,
-                    estimated_seller_price: None,
-                    note: "仓库物品需先取回".to_owned(),
+                    estimated_buyer_price: est_buyer,
+                    estimated_seller_price: est_seller,
+                    note,
                 });
                 continue;
             }
@@ -2356,6 +2429,7 @@ impl App {
             created_at_ms: now,
             expires_at_ms: now.saturating_add(ttl_ms),
             also_sell_steam,
+            auto_retrieve_storage,
             cancelled: false,
             items,
             consumed_uids: Vec::new(),
@@ -2457,6 +2531,20 @@ impl App {
         let mut results: Vec<Value> = Vec::new();
         let mut steam_aborted = false;
 
+        // 自动取回仓库物品：上传前经搬运链路（预演、备份、回执）把选中的仓库格取回背包。
+        let mut withdraw_receipt = Value::Null;
+        if preview.auto_retrieve_storage {
+            let indices: Vec<u32> = preview
+                .items
+                .iter()
+                .filter(|it| it.eligible && it.need_retrieve_from_storage)
+                .map(|it| it.slot_index)
+                .collect();
+            if !indices.is_empty() {
+                withdraw_receipt = self.withdraw_storage_for_auction(indices)?;
+            }
+        }
+
         for item in preview.items.iter().filter(|it| it.eligible) {
             // 逐件检查取消标志（其它请求 /cancel 可随时终止后续未提交项）。
             {
@@ -2500,6 +2588,7 @@ impl App {
             }
 
             // 逐件复核当前背包格 uid / instance_id 未变与 gpc 可交易。
+            // 自动取回的仓库物品在预览时没有 instance_id，此时以取回后背包实例为准（仍要求 tradable）。
             let (_, inst_json) = self.m14_query_value(M14QueryKind::InventoryInstances, 0)?;
             let live_item = inst_json
                 .get("items")
@@ -2507,14 +2596,25 @@ impl App {
                 .into_iter()
                 .flatten()
                 .find(|it| it.get("uid").and_then(Value::as_str) == Some(item.uid.as_str()));
-            let identity_ok = live_item.is_some_and(|it| {
-                it.get("instance_id").and_then(Value::as_str) == Some(item.instance_id.as_str())
-                    && it.get("tradable").and_then(Value::as_bool) == Some(true)
-            });
+            let live_iid = live_item
+                .and_then(|it| it.get("instance_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let effective_iid = if item.instance_id.is_empty() {
+                live_iid
+            } else {
+                item.instance_id.clone()
+            };
+            let identity_ok = !effective_iid.is_empty()
+                && live_item.is_some_and(|it| {
+                    it.get("instance_id").and_then(Value::as_str) == Some(effective_iid.as_str())
+                        && it.get("tradable").and_then(Value::as_bool) == Some(true)
+                });
             if !identity_ok {
                 results.push(json!({
                     "uid": item.uid,
-                    "instance_id": item.instance_id,
+                    "instance_id": effective_iid,
                     "status": "skipped_identity_or_tradable_changed"
                 }));
                 continue;
@@ -2535,7 +2635,7 @@ impl App {
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(item.slot_index),
                 uid: item.uid.clone(),
-                instance_id: item.instance_id.clone(),
+                instance_id: effective_iid.clone(),
                 base_item_id: item.base_item_key.clone(),
                 rarity: String::new(),
                 item_level: 0,
@@ -2564,6 +2664,7 @@ impl App {
             "status": "processed",
             "preview_id": preview_id,
             "pre_backup": pre_backup,
+            "withdraw_receipt": withdraw_receipt,
             "steam_aborted": steam_aborted,
             "results": results,
             "note": "取消仅停止后续未提交项；已发送的请求只走三层日志核验，已上服务器挂牌不在本期自动撤销"
