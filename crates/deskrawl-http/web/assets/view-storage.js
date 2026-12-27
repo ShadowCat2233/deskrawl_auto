@@ -205,6 +205,72 @@ export function createStorage(ctx, root) {
       el("h2", { text: "仓库分区（类别 → 目标页）" }),
       el("p", { class: "muted small", text: "保存时校验页号存在；未解锁页在预演与执行前拒绝。修改分区后建议重新预演。" }),
       el("div", { class: "storage-zone-grid" }, ...rows),
+      (() => {
+        const st = store.settings?.settings?.storage ?? {};
+        const autoCb = el("input", { type: "checkbox" });
+        autoCb.checked = st.auto_organize === true;
+        const interval = el("input", {
+          type: "number",
+          min: "2",
+          max: "60",
+          value: String(st.auto_organize_interval_secs ?? 2),
+        });
+        const threshold = el("input", {
+          type: "number",
+          min: "0",
+          max: "80",
+          value: String(st.equip_free_threshold ?? 0),
+        });
+        const scope = el(
+          "select",
+          {},
+          ...[
+            { value: "all", label: "全部装备" },
+            { value: "locked", label: "仅锁定装备" },
+            { value: "unlocked", label: "仅未锁定装备" },
+          ].map((o) => el("option", { value: o.value, text: o.label })),
+        );
+        scope.value = st.equip_scope ?? "all";
+        const saveAuto = ctxButton("保存自动整理设置", async () => {
+          const settings = store.settings;
+          if (!settings) return;
+          await api.post("/settings", {
+            settings: {
+              ...settings.settings,
+              storage: {
+                ...settings.settings.storage,
+                auto_organize: autoCb.checked,
+                auto_organize_interval_secs: Number(interval.value) || 2,
+                equip_free_threshold: Number(threshold.value) || 0,
+                equip_scope: scope.value,
+              },
+            },
+            expected_revision: settings.revision,
+          });
+          toast("自动整理设置已保存。", "ok");
+          await ctx.loadSettings();
+          await ctx.loadStorage();
+        });
+        return el(
+          "div",
+          { class: "auto-organize" },
+          el("h3", { text: "后台自动整理（默认关闭）" }),
+          el(
+            "label",
+            { class: "check" },
+            autoCb,
+            el("span", { text: "启用后台自动整理：定时把宝石/符文与（背包空格 ≤ 阈值时）装备存入各自分区页" }),
+          ),
+          el(
+            "div",
+            { class: "form-row" },
+            field("检查间隔（秒，2–60）", interval),
+            field("背包剩余空格阈值（0 关闭）", threshold),
+            field("装备范围", scope),
+            saveAuto,
+          ),
+        );
+      })(),
       el(
         "div",
         { class: "form-actions" },

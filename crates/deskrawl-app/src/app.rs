@@ -1970,6 +1970,51 @@ impl App {
         Ok(self.adapt_json())
     }
 
+    /// 后台自动整理任务：按 `storage.auto_organize_interval_secs` 周期检查并提交一次搬运；默认关闭。
+    pub fn spawn_auto_organize(self: &Arc<Self>) {
+        let app = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let interval = {
+                    let inner = app.inner();
+                    u64::from(
+                        inner
+                            .settings
+                            .storage
+                            .auto_organize_interval_secs
+                            .clamp(2, 60),
+                    )
+                };
+                tokio::select! {
+                    () = app.shutdown.triggered() => break,
+                    () = tokio::time::sleep(Duration::from_secs(interval)) => {}
+                }
+                let enabled = app.inner().settings.storage.auto_organize;
+                if !enabled
+                    || app.connected_session().is_none()
+                    || app.require_idle().is_err()
+                    || lock(&app.managed).machine().state.status.is_active()
+                {
+                    continue;
+                }
+                match app.auto_organize_once().await {
+                    Ok(Some(message)) => {
+                        app.log("storage", "auto_organize", message, json!({}));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        app.log(
+                            "storage",
+                            "auto_organize_failed",
+                            format!("后台自动整理未执行：{error}"),
+                            json!({ "error": error.to_string() }),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     /// 适配自动检查任务：启动 30 秒后一次，之后每 5 分钟一次；仅在 `adapt.auto_check` 开启且存在来源时尝试。
     pub fn spawn_adapt_checker(self: &Arc<Self>) {
         let app = Arc::clone(self);

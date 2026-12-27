@@ -242,12 +242,29 @@ impl M14Settings {
 pub struct StorageSettings {
     /// 各类别的目标仓库页（0 起）。默认全部归入第 0 页（恒解锁）。
     pub zones: BTreeMap<SlotCategory, u32>,
+    /// 后台自动整理开关（默认关闭）：定时把宝石/符文与（背包空格 ≤ 阈值时的）装备存入对应分区页。
+    pub auto_organize: bool,
+    /// 自动整理检查间隔（秒，2–60，默认 2）。
+    pub auto_organize_interval_secs: u32,
+    /// 背包剩余空格 ≤ 该值时把装备存入仓库（0 关闭，0–80）。
+    pub equip_free_threshold: u32,
+    /// 自动整理的装备范围：`all` / `locked`（仅锁定）/ `unlocked`（仅未锁定）。
+    pub equip_scope: String,
 }
+
+/// 自动整理默认检查间隔（秒）。
+pub const DEFAULT_AUTO_ORGANIZE_INTERVAL_SECS: u32 = 2;
 
 impl Default for StorageSettings {
     fn default() -> Self {
         let zones = SlotCategory::ALL.into_iter().map(|cat| (cat, 0)).collect();
-        Self { zones }
+        Self {
+            zones,
+            auto_organize: false,
+            auto_organize_interval_secs: DEFAULT_AUTO_ORGANIZE_INTERVAL_SECS,
+            equip_free_threshold: 0,
+            equip_scope: "all".to_owned(),
+        }
     }
 }
 
@@ -263,6 +280,15 @@ impl StorageSettings {
                     MAX_STORAGE_PAGE - 1
                 ));
             }
+        }
+        if !(2..=60).contains(&self.auto_organize_interval_secs) {
+            return Err("storage.auto_organize_interval_secs 应为 2–60".to_owned());
+        }
+        if self.equip_free_threshold > 80 {
+            return Err("storage.equip_free_threshold 应为 0–80（0 关闭）".to_owned());
+        }
+        if !matches!(self.equip_scope.as_str(), "all" | "locked" | "unlocked") {
+            return Err("storage.equip_scope 只能为 all、locked 或 unlocked".to_owned());
         }
         Ok(())
     }
@@ -560,7 +586,11 @@ mod tests {
                 "update": {"repository": "", "auto_check": false},
                 "hotkeys": {"toggle_window": null},
                 "market": {"currency": 23, "steam_fee": 0.05, "publisher_fee": 0.1},
-                "storage": {"zones": {"material": 0, "consumable": 0, "equipment": 0, "rune": 0, "gem": 0, "commodity": 0}},
+                "storage": {
+                    "zones": {"material": 0, "consumable": 0, "equipment": 0, "rune": 0, "gem": 0, "commodity": 0},
+                    "auto_organize": false, "auto_organize_interval_secs": 2,
+                    "equip_free_threshold": 0, "equip_scope": "all",
+                },
                 "m14": {
                     "gem_cube_enabled": false, "rune_cube_enabled": false, "equip_cube_enabled": false,
                     "cube_rule_matched_participate": false, "cube_consume_locked": false,

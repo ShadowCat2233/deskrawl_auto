@@ -11,7 +11,9 @@ use deskrawl_core::transfer::{
     Direction as TransferDirection, PageInfo, PlanRequest, SlotCategory, SlotItem, TransferPlan,
     plan_transfer,
 };
-use deskrawl_core::{Container, ContainerKind, EnumCatalog, EnumKind, Slot, Snapshot};
+use deskrawl_core::{
+    Container, ContainerKind, EnumCatalog, EnumKind, ItemCategory, Slot, Snapshot,
+};
 use deskrawl_exec_proto::{
     ArmPayload, Command as ExecCommand, MoveDirection, Outcome as ProtoOutcome,
     Request as ExecRequest, Response as ExecResponse, adapter_digest,
@@ -1585,6 +1587,107 @@ impl App {
         };
         *lock(&self.transfer_done) = Some(done);
         Ok(done)
+    }
+
+    /// 后台自动整理一次：宝石/符文（未锁定）与背包剩余空格 ≤ 阈值时按范围的装备存入各自分区页。
+    /// 返回 `Ok(Some(说明))` 表示提交了一条搬运回执；无可整理项或前置未满足返回 `Ok(None)`。
+    pub async fn auto_organize_once(self: &Arc<Self>) -> Result<Option<String>, AppError> {
+        if self.connected_session().is_none() {
+            return Ok(None);
+        }
+        let (cfg, item_catalog, enum_catalog) = {
+            let inner = self.inner();
+            (
+                inner.settings.storage.clone(),
+                inner.item_catalog.clone(),
+                inner.enum_catalog.clone(),
+            )
+        };
+        if !cfg.auto_organize {
+            return Ok(None);
+        }
+        let snapshot = self.backend.snapshot()?;
+        let Some(inv) = snapshot
+            .containers
+            .iter()
+            .find(|c| c.kind == ContainerKind::Inventory && c.available)
+        else {
+            return Ok(None);
+        };
+        let free_slots = (inv.slot_count as usize).saturating_sub(inv.slots.len());
+        let mut indices: Vec<u32> = Vec::new();
+        let mut include_locked = false;
+        for slot in &inv.slots {
+            let Some(def) = &slot.item else { continue };
+            let category = def
+                .asset
+                .as_deref()
+                .and_then(|a| item_catalog.as_ref().and_then(|c| c.item_category(a)))
+                .or_else(|| {
+                    enum_catalog.as_ref().and_then(|ec| {
+                        ec.name_of(EnumKind::ItemType, i64::from(def.item_type))
+                            .map(ItemCategory::from_item_type_name)
+                    })
+                })
+                .unwrap_or(ItemCategory::Other);
+            let locked = slot.is_locked();
+            match category {
+                ItemCategory::Gem | ItemCategory::Rune => {
+                    if !locked {
+                        indices.push(slot.index);
+                    }
+                }
+                ItemCategory::Equipment
+                    if cfg.equip_free_threshold > 0
+                        && free_slots <= cfg.equip_free_threshold as usize =>
+                {
+                    let take = match cfg.equip_scope.as_str() {
+                        "locked" => locked,
+                        "unlocked" => !locked,
+                        _ => true,
+                    };
+                    if take {
+                        if locked {
+                            include_locked = true;
+                        }
+                        indices.push(slot.index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        let spec = TransferSpec {
+            direction: TransferDirection::Deposit,
+            indices,
+            include_locked,
+        };
+        let preview = self.storage_transfer_preview(&spec)?;
+        let moves = preview
+            .pointer("/plan/move_steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if moves == 0 {
+            return Ok(None);
+        }
+        let hash = preview
+            .get("plan_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::Internal("搬运预演缺少 plan_hash".to_owned()))?
+            .to_owned();
+        let receipt = self.storage_transfer_execute(spec, hash, true).await?;
+        let id = receipt
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        Ok(Some(format!(
+            "后台自动整理已提交搬运（{moves} 步，回执 {id}）"
+        )))
     }
 
     /// `POST /api/v1/storage/transfer/execute`：预演复核 → 确认 → 存档备份 → 逐步搬运并核对 → 回执。
