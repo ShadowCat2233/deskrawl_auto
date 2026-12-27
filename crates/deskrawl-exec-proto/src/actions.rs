@@ -268,6 +268,9 @@ pub struct ActionsFile {
     /// M14 独立白名单段（可选；存在时随 `ActionsFile::validate` 一起校验）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m14: Option<M14Actions>,
+    /// M16 独立白名单段（可选；存在时随 `ActionsFile::validate` 一起校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m16: Option<crate::M16Actions>,
 }
 
 impl ActionsFile {
@@ -296,6 +299,9 @@ impl ActionsFile {
         }
         if let Some(m14) = &self.m14 {
             validate_m14(m14)?;
+        }
+        if let Some(m16) = &self.m16 {
+            crate::validate_m16(m16)?;
         }
         Ok(())
     }

@@ -18,6 +18,7 @@ import {
   parseIntClamped,
   parseKeyList,
 } from "./m14-logic.js";
+import { createM16Sections } from "./view-m16.js";
 
 export function createM14(ctx, root) {
   const { api } = ctx;
@@ -35,6 +36,8 @@ export function createM14(ctx, root) {
   const merchantCard = el("section", { class: "card", attrs: { "aria-label": "神秘商人只读规划" } });
   const autoAuctionCard = el("section", { class: "card", attrs: { "aria-label": "拍卖自动上传与状态" } });
   const manualAuctionCard = el("section", { class: "card", attrs: { "aria-label": "手动多选上架交易所" } });
+  const m16Host = el("div", { class: "stack", attrs: { "aria-label": "M16 宝石制作与技能预设扩展" } });
+  const m16Sections = createM16Sections(ctx, m16Host);
 
   replace(
     root,
@@ -52,6 +55,7 @@ export function createM14(ctx, root) {
       el("div", {}, settingsCard, cubeGrowthCard, merchantCard),
       el("div", {}, autoAuctionCard, manualAuctionCard),
     ),
+    m16Host,
   );
 
   async function refreshAll() {
@@ -575,6 +579,7 @@ export function createM14(ctx, root) {
   return {
     show() {
       refreshAll().catch((err) => ctx.reportError(err));
+      m16Sections.refresh().catch((err) => ctx.reportError(err));
     },
     hide() {},
   };

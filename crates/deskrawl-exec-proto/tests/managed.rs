@@ -98,12 +98,16 @@ fn command_kind_codes_8_to_18_are_contiguous_and_unique() {
         (24, CommandKind::AuctionLocalRemove),
         (25, CommandKind::TalentAddPoint),
         (26, CommandKind::LifeSkillLearn),
+        (27, CommandKind::ArmM16),
+        (28, CommandKind::M16Query),
+        (29, CommandKind::M16CraftRecipe),
+        (30, CommandKind::M16EquipSkill),
     ];
     for (code, kind) in expected {
         assert_eq!(kind.code(), code);
         assert_eq!(CommandKind::from_code(code), Some(kind));
     }
-    assert_eq!(CommandKind::from_code(27), None);
+    assert_eq!(CommandKind::from_code(31), None);
     assert_eq!(CommandKind::from_code(0), None);
 }
 

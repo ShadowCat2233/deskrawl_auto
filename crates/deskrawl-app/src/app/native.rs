@@ -45,6 +45,7 @@ pub(super) struct NativeSessionCache {
     pub(super) session: Option<Box<dyn crate::executor::ExecSession>>,
     pub(super) managed_armed: bool,
     pub(super) m14_armed: bool,
+    pub(super) m16_armed: bool,
     pub(super) key: Option<(u32, String, u64, i64)>,
 }
 
@@ -99,6 +100,7 @@ impl App {
             let mut cache = lock(&self.native_session);
             cache.managed_armed = false;
             cache.m14_armed = false;
+            cache.m16_armed = false;
             cache.key = None;
             cache.session.take()
         };
@@ -551,6 +553,7 @@ impl App {
             }
             cache.managed_armed = false;
             cache.m14_armed = false;
+            cache.m16_armed = false;
             cache.key = None;
         }
 
@@ -822,6 +825,7 @@ impl App {
                 }
                 cache.managed_armed = false;
                 cache.m14_armed = false;
+                cache.m16_armed = false;
                 cache.key = None;
                 (
                     NativeResult {
@@ -841,6 +845,7 @@ impl App {
                 }
                 cache.managed_armed = false;
                 cache.m14_armed = false;
+                cache.m16_armed = false;
                 cache.key = None;
                 (
                     NativeResult {

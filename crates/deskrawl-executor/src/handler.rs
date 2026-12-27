@@ -10,11 +10,12 @@ use deskrawl_exec_proto::{
 };
 
 use crate::arm::{
-    ArmCheckError, check_entries, check_m14_payload, check_managed_payload, check_move_entries,
-    check_payload, check_reads,
+    ArmCheckError, check_entries, check_m14_payload, check_m16_payload, check_managed_payload,
+    check_move_entries, check_payload, check_reads,
 };
 use crate::bridge;
 use crate::m14::run_m14;
+use crate::m16::run_m16;
 use crate::managed::run_native;
 use crate::runtime::{Arg, Il2cppRuntime, InvokeResult, Platform, ReturnKind, Value};
 use crate::state::{ExecutorState, ThreadRecord};
@@ -158,6 +159,7 @@ pub fn handle_request(
             guard.0.armed = None;
             guard.0.managed = None;
             guard.0.m14 = None;
+            guard.0.m16 = None;
             panic_response(&payload, guard.0.threads)
         }
     };
@@ -339,6 +341,36 @@ fn execute(
                     }
                 }
             }
+            Command::ArmM16(payload) => {
+                if !threads.ok {
+                    Outcome::Refused(RefusedReason::ThreadMismatch)
+                } else {
+                    match check_m16_payload(payload, request.adapter_digest, rt, platform) {
+                        Ok(set) => {
+                            state.m16 = Some(set);
+                            Outcome::Ok
+                        }
+                        Err(e) => {
+                            response.exception = Some(e.to_string());
+                            Outcome::Refused(RefusedReason::ArmCheckFailed)
+                        }
+                    }
+                }
+            }
+            Command::M16Query { .. }
+            | Command::M16CraftRecipe { .. }
+            | Command::M16EquipSkill { .. } => match state.m16.clone() {
+                Some(set) => run_m16(
+                    &request.command,
+                    request.adapter_digest,
+                    rt,
+                    platform,
+                    &set,
+                    threads.ok,
+                    &mut response,
+                ),
+                None => Outcome::Refused(RefusedReason::NotArmed),
+            },
             Command::M14Query { .. }
             | Command::CubeTransmute { .. }
             | Command::AuctionUploadStart { .. }
@@ -426,6 +458,18 @@ fn probe(
             Err(_) => {
                 state.m14 = None;
                 bridge::release_all(rt);
+                return Outcome::Refused(RefusedReason::ArmCheckFailed);
+            }
+        }
+    }
+    // M16 槽独立复核：存在时完整重核对，失败清除 M16 槽。
+    if let Some(m) = state.m16.as_ref() {
+        let payload = m.payload.clone();
+        let digest = m.adapter_digest;
+        match check_m16_payload(&payload, digest, rt, platform) {
+            Ok(set) => state.m16 = Some(set),
+            Err(_) => {
+                state.m16 = None;
                 return Outcome::Refused(RefusedReason::ArmCheckFailed);
             }
         }

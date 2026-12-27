@@ -114,6 +114,9 @@ pub enum ProtoError {
     /// `ActionsFile` 缺少 `m14` 段，无法构造 `M14ArmPayload`。
     #[error("actions.json 缺少 m14 段")]
     MissingM14Actions,
+    /// `ActionsFile` 缺少 `m16` 段，无法构造 `M16ArmPayload`。
+    #[error("actions.json 缺少 m16 段")]
+    MissingM16Actions,
     /// 载荷超过载荷区容量。
     #[error("载荷 {len} 字节超过上限 {max} 字节")]
     PayloadTooLarge {

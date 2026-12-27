@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::ArmPayload;
 use crate::layout::MAP_ID_CAPACITY;
-use crate::{M14ArmPayload, ManagedArmPayload, ProtoError};
+use crate::{M14ArmPayload, M16ArmPayload, ManagedArmPayload, ProtoError};
 
 /// M14 只读查询 / 异步通道操作种类（`Command::M14Query` 的 `arg`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,6 +45,67 @@ impl M14QueryKind {
             _ => return None,
         })
     }
+}
+
+/// M16 只读查询种类（`Command::M16Query` 的 `arg`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum M16QueryKind {
+    /// 1：分页读取全部有效 `RecipeData` 配方摘要。
+    CraftRecipes = 1,
+    /// 2：读取 `PlayerAbilityBook` 技能目录、已学状态与当前槽位。
+    AbilityBook = 2,
+}
+
+impl M16QueryKind {
+    /// 编码值。
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// 从编码值解析。
+    pub fn from_code(v: u32) -> Option<Self> {
+        Some(match v {
+            1 => Self::CraftRecipes,
+            2 => Self::AbilityBook,
+            _ => return None,
+        })
+    }
+}
+
+/// 制作材料条目（内容签名的一部分）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M16IngredientSpec {
+    /// 材料物品资源名 `asset`。
+    pub asset: String,
+    /// 数量（1..=10000）。
+    pub amount: i32,
+}
+
+/// `M16CraftRecipe` 的 JSON 参数载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M16CraftParams {
+    /// 产出物品资源名 `asset`。
+    pub output_asset: String,
+    /// 配方材料列表（1–4 项，按资源名与数量多重集合匹配）。
+    pub ingredients: Vec<M16IngredientSpec>,
+    /// 配方金币成本（0..=1_000_000_000）。
+    pub gold_cost: i64,
+    /// 单次调用批量（1..=5；宿主默认逐件传 1）。
+    pub count: u32,
+}
+
+/// `M16EquipSkill` 的 JSON 参数载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M16EquipSkillParams {
+    /// 技能槽位（0..=3）。
+    pub slot: u32,
+    /// 技能字典 key（非空字符串）。
+    pub ability_key: String,
+    /// 宿主投递前外部只读重读的角色等级（1..=200），组件据此复核 `LevelRequirement`。
+    pub player_level: i32,
 }
 
 /// `CubeTransmute` 的 JSON 参数载荷。
@@ -226,6 +287,14 @@ pub enum CommandKind {
     TalentAddPoint = 25,
     /// 26：生活技能学习 1 级（JSON 参数）。
     LifeSkillLearn = 26,
+    /// 27：启用 M16 独立白名单槽，载荷为 `M16ArmPayload`。
+    ArmM16 = 27,
+    /// 28：M16 只读查询（配方分页 / 技能目录）。
+    M16Query = 28,
+    /// 29：按内容签名定位唯一配方并执行一次原生制作（JSON 参数）。
+    M16CraftRecipe = 29,
+    /// 30：单技能槽装配（JSON 参数）。
+    M16EquipSkill = 30,
 }
 
 impl CommandKind {
@@ -263,6 +332,10 @@ impl CommandKind {
             24 => Some(Self::AuctionLocalRemove),
             25 => Some(Self::TalentAddPoint),
             26 => Some(Self::LifeSkillLearn),
+            27 => Some(Self::ArmM16),
+            28 => Some(Self::M16Query),
+            29 => Some(Self::M16CraftRecipe),
+            30 => Some(Self::M16EquipSkill),
             _ => None,
         }
     }
@@ -274,11 +347,14 @@ impl CommandKind {
             Self::Arm
                 | Self::ArmManaged
                 | Self::ArmM14
+                | Self::ArmM16
                 | Self::CubeTransmute
                 | Self::AuctionUploadStart
                 | Self::AuctionLocalRemove
                 | Self::TalentAddPoint
                 | Self::LifeSkillLearn
+                | Self::M16CraftRecipe
+                | Self::M16EquipSkill
         )
     }
 }
@@ -446,6 +522,37 @@ pub enum Command {
         /// 单点费用上限。
         max_cost: u32,
     },
+    /// 启用 M16 独立白名单槽。
+    ArmM16(M16ArmPayload),
+    /// M16 只读查询。
+    M16Query {
+        /// 查询种类。
+        kind: M16QueryKind,
+        /// 分页偏移（0..=4096）。
+        offset: u32,
+        /// 每页条数（1..=32）。
+        limit: u32,
+    },
+    /// 执行一次制作配方（JSON 参数）。
+    M16CraftRecipe {
+        /// 产出物品资源名。
+        output_asset: String,
+        /// 材料列表（1–4 项）。
+        ingredients: Vec<M16IngredientSpec>,
+        /// 金币成本。
+        gold_cost: i64,
+        /// 批量（1..=5）。
+        count: u32,
+    },
+    /// 单技能槽装配（JSON 参数）。
+    M16EquipSkill {
+        /// 槽位 0..=3。
+        slot: u32,
+        /// 技能字典 key。
+        ability_key: String,
+        /// 角色等级（1..=200）。
+        player_level: i32,
+    },
 }
 
 impl Command {
@@ -478,6 +585,10 @@ impl Command {
             Self::AuctionLocalRemove { .. } => CommandKind::AuctionLocalRemove,
             Self::TalentAddPoint { .. } => CommandKind::TalentAddPoint,
             Self::LifeSkillLearn { .. } => CommandKind::LifeSkillLearn,
+            Self::ArmM16(_) => CommandKind::ArmM16,
+            Self::M16Query { .. } => CommandKind::M16Query,
+            Self::M16CraftRecipe { .. } => CommandKind::M16CraftRecipe,
+            Self::M16EquipSkill { .. } => CommandKind::M16EquipSkill,
         }
     }
 
@@ -492,6 +603,7 @@ impl Command {
             Self::RecoverDeath { retreat } => u32::from(*retreat),
             Self::ReconnectSlot { mode, .. } => *mode,
             Self::M14Query { kind, .. } => kind.code(),
+            Self::M16Query { kind, .. } => kind.code(),
             _ => 0,
         }
     }
@@ -515,6 +627,7 @@ impl Command {
             Self::MythicAdvance { next_tier } => [u32::from(*next_tier), 0, 0, 0],
             Self::ReconnectSlot { slot_index, .. } => [*slot_index, 0, 0, 0],
             Self::M14Query { channel, .. } => [*channel, 0, 0, 0],
+            Self::M16Query { offset, limit, .. } => [*offset, *limit, 0, 0],
             _ => [0; 4],
         }
     }
@@ -674,6 +787,54 @@ impl Command {
                     return Err(bad_p0("max_cost", *max_cost));
                 }
             }
+            Self::M16Query { offset, limit, .. } => {
+                if *offset > 4096 {
+                    return Err(bad_p0("offset", *offset));
+                }
+                if !(1..=32).contains(limit) {
+                    return Err(bad_p0("limit", *limit));
+                }
+            }
+            Self::M16CraftRecipe {
+                output_asset,
+                ingredients,
+                gold_cost,
+                count,
+            } => {
+                validate_key_field(kind, "output_asset", output_asset)?;
+                if output_asset.len() > 96 || !(1..=4).contains(&ingredients.len()) {
+                    return Err(bad_p0("ingredients", ingredients.len() as u32));
+                }
+                for ing in ingredients {
+                    if ing.asset.is_empty()
+                        || ing.asset.len() > 96
+                        || ing.amount <= 0
+                        || ing.amount > 10_000
+                    {
+                        return Err(bad_p0("ingredient_amount", ing.amount.max(0) as u32));
+                    }
+                    validate_key_field(kind, "ingredient_asset", &ing.asset)?;
+                }
+                if *gold_cost < 0 || *gold_cost > 1_000_000_000 {
+                    return Err(bad_p0("gold_cost", (*gold_cost).max(0) as u32));
+                }
+                if !(1..=5).contains(count) {
+                    return Err(bad_p0("count", *count));
+                }
+            }
+            Self::M16EquipSkill {
+                slot,
+                ability_key,
+                player_level,
+            } => {
+                if *slot > 3 {
+                    return Err(bad_p0("slot", *slot));
+                }
+                validate_key_field(kind, "ability_key", ability_key)?;
+                if !(1..=200).contains(player_level) {
+                    return Err(bad_p0("player_level", (*player_level).max(0) as u32));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -714,6 +875,26 @@ impl Command {
             Self::LifeSkillLearn { key, max_cost } => encode(&LifeSkillLearnParams {
                 key: key.clone(),
                 max_cost: *max_cost,
+            }),
+            Self::M16CraftRecipe {
+                output_asset,
+                ingredients,
+                gold_cost,
+                count,
+            } => encode(&M16CraftParams {
+                output_asset: output_asset.clone(),
+                ingredients: ingredients.clone(),
+                gold_cost: *gold_cost,
+                count: *count,
+            }),
+            Self::M16EquipSkill {
+                slot,
+                ability_key,
+                player_level,
+            } => encode(&M16EquipSkillParams {
+                slot: *slot,
+                ability_key: ability_key.clone(),
+                player_level: *player_level,
             }),
             _ => Ok(None),
         }

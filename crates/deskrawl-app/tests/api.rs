@@ -10,7 +10,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 71] = [
+const ENDPOINTS: [(&str, &str); 78] = [
+    ("GET", "/api/v1/m16/craft/recipes"),
+    ("POST", "/api/v1/m16/craft/run"),
+    ("POST", "/api/v1/m16/craft/pending/clear"),
+    ("GET", "/api/v1/m16/skills"),
+    ("GET", "/api/v1/m16/skills/presets"),
+    ("POST", "/api/v1/m16/skills/presets"),
+    ("POST", "/api/v1/m16/skills/apply"),
     ("GET", "/api/v1/affix-combos"),
     ("POST", "/api/v1/affix-combos/save"),
     ("POST", "/api/v1/affix-combos/delete"),

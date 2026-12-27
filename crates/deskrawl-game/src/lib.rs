@@ -33,6 +33,7 @@ pub mod install;
 pub mod item_catalog;
 pub mod layouts;
 mod m14_entries;
+mod m16_entries;
 pub mod managed_entries;
 pub mod map_target;
 pub mod metadata;
@@ -69,6 +70,7 @@ pub use layouts::{
     Layouts, build_layouts, generate_layouts, generate_layouts_and_entries, sha256_file,
 };
 pub use m14_entries::discover_m14_actions;
+pub use m16_entries::discover_m16_actions;
 pub use managed_entries::{ManagedEntriesError, discover_managed_actions};
 pub use map_target::MapCandidate;
 pub use metadata::Metadata;

@@ -108,6 +108,7 @@ pub fn m14_actions() -> M14Actions {
         .collect();
 
     let file = ActionsFile {
+        m16: None,
         schema: 1,
         executor: common::actions().executor,
         moves: None,

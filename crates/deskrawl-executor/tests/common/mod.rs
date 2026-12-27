@@ -84,6 +84,7 @@ fn class_ref(namespace: &str, name: &str) -> ClassRef {
 pub fn actions() -> ActionsFile {
     let digest = |rva| code_digest_hex(&fake_code(rva)).unwrap();
     let file = ActionsFile {
+        m16: None,
         schema: 1,
         executor: vec![
             ExecutorEntry {

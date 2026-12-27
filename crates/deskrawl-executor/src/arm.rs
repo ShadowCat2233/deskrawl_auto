@@ -7,15 +7,15 @@ use std::fmt;
 
 use deskrawl_exec_proto::{
     ActionKey, ArmPayload, CODE_DIGEST_LEN, ExecutorEntry, FieldKey, M14ArmPayload, M14MethodKey,
-    M14SingletonKey, ManagedArmPayload, ManagedKey, ManagedMethodMode, MoveKey, Reads,
-    SingletonKey, code_digest_hex,
+    M14SingletonKey, M16MethodKey, M16SingletonKey, ManagedArmPayload, ManagedKey,
+    ManagedMethodMode, MoveKey, Reads, SingletonKey, code_digest_hex,
 };
 
 use crate::runtime::{Il2cppRuntime, Platform, SaveBusyRule};
 use crate::state::{
-    ArmedSet, M14ArmedSet, ManagedArmedSet, ResolvedEntry, ResolvedM14Field, ResolvedM14Method,
-    ResolvedM14Singleton, ResolvedManagedField, ResolvedManagedMethod, ResolvedManagedSingleton,
-    ResolvedMove, ResolvedReceiver,
+    ArmedSet, M14ArmedSet, M16ArmedSet, ManagedArmedSet, ResolvedEntry, ResolvedM14Field,
+    ResolvedM14Method, ResolvedM14Singleton, ResolvedManagedField, ResolvedManagedMethod,
+    ResolvedManagedSingleton, ResolvedMove, ResolvedReceiver,
 };
 
 /// 搬运条目（`actions.json` 的可选 `moves`）核对失败的具体检查项。
@@ -933,5 +933,199 @@ pub fn check_m14_payload(
         fields,
         constants: payload.m14.constants.clone(),
         save_busy,
+    })
+}
+
+fn m16_err(key: &str, check: &'static str) -> ManagedArmError {
+    ManagedArmError::new(key.to_owned(), check)
+}
+
+fn check_m16_method(
+    key: M16MethodKey,
+    entry: &ExecutorEntry,
+    base: usize,
+    rt: &mut dyn Il2cppRuntime,
+) -> Result<crate::state::ResolvedM16Method, ManagedArmError> {
+    let label = key.as_str();
+    let class = rt
+        .resolve_class(
+            &entry.class.image,
+            &entry.class.namespace,
+            &entry.class.name,
+        )
+        .ok_or_else(|| m16_err(label, "声明类型找不到"))?;
+    let method = rt
+        .find_method_by_token(class, entry.method.token)
+        .ok_or_else(|| m16_err(label, "按 token 找不到方法"))?;
+    if method.token != entry.method.token {
+        return Err(m16_err(label, "方法 token 不符"));
+    }
+    if method.is_static != entry.method.is_static {
+        return Err(m16_err(label, "方法静态性不符"));
+    }
+    let expected_count = entry.method.params.len();
+    if method.param_count as usize != expected_count || method.param_types.len() != expected_count {
+        return Err(m16_err(label, "参数个数不符"));
+    }
+    if method.param_types != entry.method.params {
+        return Err(m16_err(label, "参数类型名不符"));
+    }
+    for (i, ty) in method.param_types.iter().enumerate() {
+        let want_ref = !m14_is_value_param_type(ty);
+        if rt.param_is_reference(method.handle, i as u32) != want_ref {
+            return Err(m16_err(label, "参数引用/值类型属性不符"));
+        }
+    }
+    if method.return_type != entry.method.returns {
+        return Err(m16_err(label, "返回类型名不符"));
+    }
+    let expected_address = base
+        .checked_add(entry.rva as usize)
+        .ok_or_else(|| m16_err(label, "方法地址计算溢出"))?;
+    if method.code_address != expected_address {
+        return Err(m16_err(label, "方法代码地址与 RVA 不符"));
+    }
+    let code = rt
+        .read_code_bytes(expected_address, CODE_DIGEST_LEN)
+        .ok_or_else(|| m16_err(label, "入口代码不可读"))?;
+    let digest = code_digest_hex(&code).ok_or_else(|| m16_err(label, "入口代码不可读"))?;
+    if digest != entry.code_sha256_16 {
+        return Err(m16_err(label, "入口代码摘要不符"));
+    }
+
+    let mode = key.mode();
+    let receiver = match mode {
+        ManagedMethodMode::Static | ManagedMethodMode::Dynamic => None,
+        ManagedMethodMode::Singleton => {
+            let r = entry
+                .receiver
+                .as_ref()
+                .ok_or_else(|| m16_err(label, "缺少单例接收者字段"))?;
+            let rclass = rt
+                .resolve_class(&r.class.image, &r.class.namespace, &r.class.name)
+                .ok_or_else(|| m16_err(label, "接收者类与方法声明类不一致"))?;
+            if !rt.is_subclass_or_same(rclass, class) {
+                return Err(m16_err(label, "接收者类与方法声明类不一致"));
+            }
+            let info = rt
+                .field_static_info(rclass, &r.static_field)
+                .ok_or_else(|| m16_err(label, "单例静态字段不存在"))?;
+            if !info.0 || !info.1 {
+                return Err(m16_err(label, "单例静态字段不是自类型静态字段"));
+            }
+            Some(ResolvedReceiver {
+                class: rclass,
+                field: r.static_field.clone(),
+            })
+        }
+    };
+    Ok(crate::state::ResolvedM16Method {
+        key,
+        mode,
+        method,
+        receiver,
+    })
+}
+
+/// 完整核对 `ArmM16` 载荷并构造可启用的 M16 集合；调用方负责核对全部通过后原子替换旧集合。
+pub fn check_m16_payload(
+    payload: &deskrawl_exec_proto::M16ArmPayload,
+    adapter_digest: [u8; 32],
+    rt: &mut dyn Il2cppRuntime,
+    platform: &dyn Platform,
+) -> Result<M16ArmedSet, ManagedArmError> {
+    payload
+        .validate()
+        .map_err(|_| m16_err("payload", "M16 载荷离线校验未通过"))?;
+    let module = platform
+        .game_assembly()
+        .ok_or_else(|| m16_err("", "进程中没有加载 GameAssembly.dll"))?;
+    if module.size != payload.assembly_size {
+        return Err(m16_err("", "GameAssembly.dll 大小与载荷不符"));
+    }
+    if module.mtime_unix != payload.assembly_mtime_unix {
+        return Err(m16_err("", "GameAssembly.dll 修改时间与载荷不符"));
+    }
+    let base = module.base;
+
+    let mut resolved_methods = Vec::with_capacity(M16MethodKey::ALL.len());
+    for key in M16MethodKey::ALL {
+        let entry = payload
+            .m16
+            .method_entry(key)
+            .ok_or_else(|| m16_err(key.as_str(), "缺少 M16 方法条目"))?;
+        resolved_methods.push(check_m16_method(key, entry, base, rt)?);
+    }
+
+    let mut singletons = Vec::with_capacity(M16SingletonKey::ALL.len());
+    for sk in M16SingletonKey::ALL {
+        let s = payload
+            .m16
+            .singleton(sk)
+            .ok_or_else(|| m16_err(sk.as_str(), "缺少 M16 单例描述"))?;
+        let class = rt
+            .resolve_class(&s.class.image, &s.class.namespace, &s.class.name)
+            .ok_or_else(|| m16_err(sk.as_str(), "M16 单例类找不到"))?;
+        let info = rt
+            .field_static_info(class, &s.static_field)
+            .ok_or_else(|| m16_err(sk.as_str(), "M16 单例静态字段找不到"))?;
+        if !info.0 || !info.1 {
+            return Err(m16_err(sk.as_str(), "M16 单例静态字段不是自类型静态字段"));
+        }
+        singletons.push(crate::state::ResolvedM16Singleton {
+            key: sk,
+            class,
+            static_field: s.static_field.clone(),
+        });
+    }
+
+    let mut fields = Vec::with_capacity(payload.m16.fields.len());
+    for f in &payload.m16.fields {
+        let class = rt
+            .resolve_class(&f.class.image, &f.class.namespace, &f.class.name)
+            .ok_or_else(|| m16_err(&f.key, "M16 字段声明类找不到"))?;
+        let handle = rt
+            .find_field_at_offset(class, f.field_offset, false)
+            .ok_or_else(|| m16_err(&f.key, "按偏移找不到 M16 实例字段"))?;
+        if rt.field_is_static(handle) {
+            return Err(m16_err(&f.key, "M16 字段不能为静态字段"));
+        }
+        if rt.field_type_name(handle).as_deref() != Some(f.value_type.as_str()) {
+            return Err(m16_err(&f.key, "M16 字段类型全名不符"));
+        }
+        fields.push(crate::state::ResolvedM16Field {
+            key: f.key.clone(),
+            field: handle,
+        });
+    }
+
+    let recipe_field_cls = &payload
+        .m16
+        .field("recipe_ingredients")
+        .ok_or_else(|| m16_err("recipe_ingredients", "缺少配方材料字段"))?
+        .class;
+    if recipe_field_cls.name != "RecipeData" {
+        return Err(m16_err("recipe_ingredients", "声明类名不是 RecipeData"));
+    }
+    let recipe_class = rt
+        .resolve_class(
+            &recipe_field_cls.image,
+            &recipe_field_cls.namespace,
+            &recipe_field_cls.name,
+        )
+        .ok_or_else(|| m16_err("recipe_ingredients", "RecipeData 类解析失败"))?;
+
+    let save_busy =
+        check_reads(&payload.m16.reads, rt).map_err(|e| m16_err("save_busy", e.reason_text()))?;
+
+    Ok(M16ArmedSet {
+        adapter_digest,
+        payload: payload.clone(),
+        resolved_methods,
+        singletons,
+        fields,
+        constants: payload.m16.constants.clone(),
+        save_busy,
+        recipe_class,
     })
 }

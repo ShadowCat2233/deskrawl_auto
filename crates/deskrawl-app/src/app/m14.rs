@@ -313,6 +313,7 @@ impl App {
             }
             cache.managed_armed = false;
             cache.m14_armed = false;
+            cache.m16_armed = false;
             cache.key = None;
         }
         if cache.session.is_none() {
@@ -362,6 +363,7 @@ impl App {
             };
             if !armed_ok {
                 cache.m14_armed = false;
+                cache.m16_armed = false;
                 cache.managed_armed = false;
                 cache.key = None;
                 if let Some(old) = cache.session.take() {

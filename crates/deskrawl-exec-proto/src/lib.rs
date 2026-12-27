@@ -43,6 +43,7 @@ mod digest;
 mod error;
 pub mod layout;
 mod m14;
+mod m16;
 mod managed;
 mod response;
 mod signature;
@@ -59,8 +60,8 @@ pub use block::{
 };
 pub use command::{
     AuctionLocalRemoveParams, AuctionUploadParams, Command, CommandKind, CubeTransmuteParams,
-    LifeSkillLearnParams, M14QueryKind, MoveDirection, Rarity, TalentAddPointParams,
-    validate_map_id,
+    LifeSkillLearnParams, M14QueryKind, M16CraftParams, M16EquipSkillParams, M16IngredientSpec,
+    M16QueryKind, MoveDirection, Rarity, TalentAddPointParams, validate_map_id,
 };
 pub use digest::{CODE_DIGEST_HEX_LEN, CODE_DIGEST_LEN, code_digest_hex};
 pub use error::{ActionsError, ProtoError};
@@ -73,6 +74,10 @@ pub use layout::{
 pub use m14::{
     M14Actions, M14ArmPayload, M14Constants, M14FieldSpec, M14MethodKey, M14SingletonKey,
     m14_field_specs, validate_m14, validate_m14_method_sig,
+};
+pub use m16::{
+    M16Actions, M16ArmPayload, M16Constants, M16FieldSpec, M16MethodKey, M16SingletonKey,
+    m16_field_specs, validate_m16,
 };
 pub use managed::{
     FieldKey, ManagedActions, ManagedArmPayload, ManagedConstants, ManagedFieldRead, ManagedKey,

@@ -1,0 +1,909 @@
+//! M16 宿主路由与执行安全状态机离线集成测试（`docs/m16-spec.md` 第 5 节）。
+//!
+//! 全部使用假 `Executor`/`ExecSession` 与 `FakeBackend`、临时目录，不连接真实游戏进程。
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use deskrawl_app::{CloseReport, ExecError, ExecSession, Executor, SendOutcome};
+use deskrawl_core::{EnumCatalog, EnumKind, InstanceState, ItemDef, Slot};
+use deskrawl_exec_proto::{
+    ActionsFile, ClassRef, Command, ExecutorEntry, M16Actions, M16Constants, M16MethodKey,
+    M16QueryKind, M16SingletonKey, ManagedFieldRead, ManagedMethodMode, ManagedSingleton,
+    MethodSig, Outcome as ProtoOutcome, Reads, ReceiverRef, RefusedReason, Request, Response,
+    SaveBusyRead, m16_field_specs,
+};
+use serde_json::{Value, json};
+use support::{Harness, TempDir, unreachable_steam};
+
+#[derive(Clone)]
+enum EquipScript {
+    OkUpdate,
+    FailNoChange,
+    OkNoChange,
+}
+
+struct SimState {
+    commands: Vec<Command>,
+    craft_calls: usize,
+    craft_script: VecDeque<Result<SendOutcome, ExecError>>,
+    apply_craft_on_send: bool,
+    apply_even_on_nonok: bool,
+    equip_calls: usize,
+    equip_script: VecDeque<EquipScript>,
+    ability_states: Vec<Value>,
+    slots: [String; 4],
+}
+
+impl Default for SimState {
+    fn default() -> Self {
+        Self {
+            commands: Vec::new(),
+            craft_calls: 0,
+            craft_script: VecDeque::new(),
+            apply_craft_on_send: true,
+            apply_even_on_nonok: false,
+            equip_calls: 0,
+            equip_script: VecDeque::new(),
+            ability_states: vec![
+                json!({"key": "Valiant Strike", "name": "VS", "level_req": 1, "learned": true, "learned_level": 1, "equipped_slot": 0}),
+                json!({"key": "Flame Strike", "name": "FS", "level_req": 5, "learned": true, "learned_level": 1, "equipped_slot": -1}),
+            ],
+            slots: [
+                "Valiant Strike".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+        }
+    }
+}
+
+struct FakeExecutor {
+    sim: Mutex<SimState>,
+    backend_slot: OnceLock<Arc<support::FakeBackend>>,
+    open_calls: AtomicUsize,
+    mouse_down: AtomicBool,
+    now_ms: AtomicU64,
+}
+
+impl Default for FakeExecutor {
+    fn default() -> Self {
+        Self {
+            sim: Mutex::new(SimState::default()),
+            backend_slot: OnceLock::new(),
+            open_calls: AtomicUsize::new(0),
+            mouse_down: AtomicBool::new(false),
+            now_ms: AtomicU64::new(100_000),
+        }
+    }
+}
+
+impl FakeExecutor {
+    fn backend(&self) -> &Arc<support::FakeBackend> {
+        self.backend_slot.get().expect("backend initialized")
+    }
+    fn craft_count(&self) -> usize {
+        self.sim.lock().unwrap().craft_calls
+    }
+    fn equip_count(&self) -> usize {
+        self.sim.lock().unwrap().equip_calls
+    }
+}
+
+struct ArcExec(Arc<FakeExecutor>);
+
+impl Executor for ArcExec {
+    fn mouse_left_down(&self) -> bool {
+        self.0.mouse_down.load(Ordering::SeqCst)
+    }
+    fn monotonic_ms(&self) -> u64 {
+        self.0.now_ms.fetch_add(10, Ordering::SeqCst)
+    }
+    fn window_available(&self, _pid: u32) -> Result<(), ExecError> {
+        Ok(())
+    }
+    fn verify_dll(&self, _executable: &Path) -> Result<(PathBuf, String), ExecError> {
+        Ok((PathBuf::from("fake_deskrawl_executor.dll"), "0".repeat(64)))
+    }
+    fn open_session(&self, _pid: u32, _dll_path: &Path) -> Result<Box<dyn ExecSession>, ExecError> {
+        self.0.open_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(WeakSession {
+            exec: Arc::downgrade(&self.0),
+        }))
+    }
+}
+
+struct WeakSession {
+    exec: std::sync::Weak<FakeExecutor>,
+}
+
+impl ExecSession for WeakSession {
+    fn send(
+        &mut self,
+        request: &Request,
+        _claim_timeout: Duration,
+        _done_timeout: Duration,
+    ) -> Result<SendOutcome, ExecError> {
+        let strong = self
+            .exec
+            .upgrade()
+            .ok_or_else(|| ExecError::Protocol("fake executor dropped".to_owned()))?;
+        send_simulated(&strong, strong.backend(), request.command.clone())
+    }
+
+    fn close(self: Box<Self>) -> CloseReport {
+        CloseReport {
+            unload_ok: true,
+            module_gone: Some(true),
+            detail: None,
+        }
+    }
+}
+
+fn resp_ok(a: i32) -> SendOutcome {
+    let mut r = Response::with_outcome(ProtoOutcome::Ok);
+    r.returned_a = a;
+    r.returned_b = 1;
+    SendOutcome::Responded(r)
+}
+
+fn resp_json(v: Value) -> SendOutcome {
+    let mut r = Response::with_outcome(ProtoOutcome::Ok);
+    r.result = Some(serde_json::to_string(&v).unwrap());
+    SendOutcome::Responded(r)
+}
+
+fn apply_craft_effect(
+    backend: &support::FakeBackend,
+    output_asset: &str,
+    output_qty: i32,
+    ingredients: &[deskrawl_exec_proto::M16IngredientSpec],
+) {
+    let mut guard = backend.inventory_slots.lock().unwrap();
+    let slots = guard.get_or_insert_with(Vec::new);
+    for ing in ingredients {
+        for s in slots.iter_mut() {
+            if s.item.as_ref().and_then(|i| i.asset.as_deref()) == Some(ing.asset.as_str()) {
+                s.count = (s.count - ing.amount).max(0);
+            }
+        }
+    }
+    if let Some(existing) = slots
+        .iter_mut()
+        .find(|s| s.item.as_ref().and_then(|i| i.asset.as_deref()) == Some(output_asset))
+    {
+        existing.count += output_qty;
+    } else {
+        let next_index = slots.iter().map(|s| s.index).max().unwrap_or(0) + 1;
+        slots.push(Slot {
+            index: next_index,
+            count: output_qty,
+            uid: Some(format!("made-{next_index}")),
+            slot_locked: false,
+            item: Some(ItemDef {
+                asset: Some(output_asset.to_owned()),
+                item_type: 6,
+                equip_slot: 0,
+                base_rarity: 0,
+                class_mask: 0,
+                max_stack: 99,
+            }),
+            instance: InstanceState::None,
+            issues: Vec::new(),
+        });
+    }
+}
+
+fn send_simulated(
+    exec: &Arc<FakeExecutor>,
+    backend: &Arc<support::FakeBackend>,
+    cmd: Command,
+) -> Result<SendOutcome, ExecError> {
+    match &cmd {
+        Command::Probe => return Ok(resp_ok(0)),
+        Command::ArmM16(_) => {
+            return Ok(SendOutcome::Responded(Response::with_outcome(
+                ProtoOutcome::Ok,
+            )));
+        }
+        Command::ArmM14(_) => {
+            return Ok(SendOutcome::Responded(Response::with_outcome(
+                ProtoOutcome::Ok,
+            )));
+        }
+        Command::ArmManaged(_) => {
+            let mut r = Response::with_outcome(ProtoOutcome::Ok);
+            r.managed_armed = true;
+            return Ok(SendOutcome::Responded(r));
+        }
+        Command::Unload => return Ok(resp_ok(0)),
+        _ => {}
+    }
+
+    exec.sim.lock().unwrap().commands.push(cmd.clone());
+    match cmd {
+        Command::M16Query {
+            kind: M16QueryKind::CraftRecipes,
+            offset,
+            limit,
+        } => {
+            let recipes = default_recipes();
+            let total = recipes.len();
+            let start = (offset as usize).min(total);
+            let end = start.saturating_add(limit as usize).min(total);
+            let slice: Vec<Value> = recipes[start..end].to_vec();
+            Ok(resp_json(
+                json!({"total": total, "offset": start, "limit": limit, "recipes": slice}),
+            ))
+        }
+        Command::M16Query {
+            kind: M16QueryKind::AbilityBook,
+            ..
+        } => {
+            let sim = exec.sim.lock().unwrap();
+            let current_slots: Vec<Value> = sim.slots.iter().map(|s| json!(s)).collect();
+            let mut abilities = sim.ability_states.clone();
+            for a in abilities.iter_mut() {
+                let key = a["key"].as_str().unwrap_or("");
+                let pos = sim.slots.iter().position(|s| s == key);
+                a["equipped_slot"] = json!(pos.map_or(-1, |i| i as i64));
+            }
+            Ok(resp_json(json!({
+                "book_ready": true,
+                "slots_ready": true,
+                "abilities": abilities,
+                "current_slots": current_slots,
+            })))
+        }
+        Command::M16CraftRecipe {
+            output_asset,
+            ingredients,
+            count,
+            ..
+        } => {
+            let (script, apply_default) = {
+                let mut sim = exec.sim.lock().unwrap();
+                sim.craft_calls += 1;
+                let s = sim
+                    .craft_script
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(resp_ok(1)));
+                (s, sim.apply_craft_on_send)
+            };
+            let apply_flag = match &script {
+                Ok(SendOutcome::Responded(r)) if r.outcome == ProtoOutcome::Ok => apply_default,
+                Ok(SendOutcome::Responded(_)) => {
+                    apply_default && exec.sim.lock().unwrap().apply_even_on_nonok
+                }
+                _ => apply_default,
+            };
+            if apply_flag {
+                apply_craft_effect(backend, &output_asset, count as i32, &ingredients);
+            }
+            script
+        }
+        Command::M16EquipSkill {
+            slot, ability_key, ..
+        } => {
+            let script = {
+                let mut sim = exec.sim.lock().unwrap();
+                sim.equip_calls += 1;
+                sim.equip_script
+                    .pop_front()
+                    .unwrap_or(EquipScript::OkUpdate)
+            };
+            match script {
+                EquipScript::OkUpdate => {
+                    exec.sim.lock().unwrap().slots[slot as usize] = ability_key;
+                    Ok(resp_ok(1))
+                }
+                EquipScript::FailNoChange => {
+                    let mut r = Response::with_outcome(ProtoOutcome::Refused(
+                        RefusedReason::CooldownOrNotReady,
+                    ));
+                    r.returned_a = 0;
+                    Ok(SendOutcome::Responded(r))
+                }
+                EquipScript::OkNoChange => Ok(resp_ok(1)),
+            }
+        }
+        _ => Ok(resp_ok(0)),
+    }
+}
+
+fn cls(name: &str) -> ClassRef {
+    ClassRef {
+        image: "Assembly-CSharp.dll".to_owned(),
+        namespace: String::new(),
+        name: name.to_owned(),
+    }
+}
+
+fn fixture_m16_actions() -> M16Actions {
+    let methods = M16MethodKey::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let mode = key.mode();
+            let cls_name = key.expected_class_name().unwrap_or("fb");
+            ExecutorEntry {
+                key: key.as_str().to_owned(),
+                class: cls(cls_name),
+                method: MethodSig {
+                    token: 0x0600_0001 + i as u32,
+                    is_static: mode == ManagedMethodMode::Static,
+                    params: key
+                        .expected_params()
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
+                    returns: key.expected_returns().to_owned(),
+                },
+                rva: 0x1000 + (i as u32) * 64,
+                code_sha256_16: "0123456789abcdef0123456789abcdef".to_owned(),
+                receiver: if mode == ManagedMethodMode::Singleton {
+                    Some(ReceiverRef {
+                        class: cls(cls_name),
+                        static_field: "myv".to_owned(),
+                    })
+                } else {
+                    None
+                },
+                args: Vec::new(),
+            }
+        })
+        .collect();
+    let singletons = M16SingletonKey::ALL
+        .into_iter()
+        .map(|sk| ManagedSingleton {
+            key: sk.as_str().to_owned(),
+            class: cls(sk.class_name()),
+            static_field: "myv".to_owned(),
+        })
+        .collect();
+    let fields = m16_field_specs()
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| ManagedFieldRead {
+            key: s.key.to_owned(),
+            class: cls(s.class_name),
+            field_offset: 24 + (i as u32) * 4,
+            value_type: s
+                .value_type
+                .unwrap_or(match s.key {
+                    "recipe_ingredients" => "CraftingIngredient[]",
+                    "book_ability_dict" => {
+                        "System.Collections.Generic.Dictionary<System.String,AbilityData>"
+                    }
+                    "save_item_dict" => {
+                        "System.Collections.Generic.Dictionary<System.String,ItemData>"
+                    }
+                    "area_game_area" => "GameArea",
+                    "save_character_mode" => "CharacterMode",
+                    _ => "ItemData",
+                })
+                .to_owned(),
+            is_static: false,
+        })
+        .collect();
+    M16Actions {
+        methods,
+        singletons,
+        fields,
+        constants: M16Constants {
+            game_state_playing: 1,
+            game_area_town: 10,
+            character_mode_online: 1,
+        },
+        reads: Reads {
+            save_busy: SaveBusyRead {
+                class: cls("SaveSystem"),
+                static_field: "Instance".to_owned(),
+                field_offset: 16,
+            },
+        },
+    }
+}
+
+fn fixture_actions_file() -> ActionsFile {
+    let json = r#"{
+  "schema": 1,
+  "executor": [
+    {
+      "key": "salvage_all_by_rarity",
+      "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "ScrapWorks" },
+      "method": { "token": 100663297, "static": true, "params": ["Fixture.Tier"], "returns": "System.Int32" },
+      "rva": 4096,
+      "code_sha256_16": "00112233445566778899aabbccddeeff",
+      "receiver": null,
+      "args": [0, 1, 2, 3]
+    },
+    {
+      "key": "merchant_sell_all",
+      "class": { "image": "Fixture.Game.dll", "namespace": "", "name": "TraderPanel" },
+      "method": { "token": 100663298, "static": false, "params": [], "returns": "System.Void" },
+      "rva": 8192,
+      "code_sha256_16": "ffeeddccbbaa99887766554433221100",
+      "receiver": { "class": { "image": "Fixture.Game.dll", "namespace": "", "name": "TraderPanel" }, "static_field": "Current" },
+      "args": []
+    },
+    {
+      "key": "storage_deposit_all",
+      "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Vault" },
+      "method": { "token": 100663299, "static": false, "params": [], "returns": "System.ValueTuple<System.Int32,System.Int32>" },
+      "rva": 12288,
+      "code_sha256_16": "0123456789abcdef0123456789abcdef",
+      "receiver": { "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Vault" }, "static_field": "Shared" },
+      "args": []
+    }
+  ],
+  "reads": {
+    "save_busy": {
+      "class": { "image": "Fixture.Game.dll", "namespace": "Fixture", "name": "Archivist" },
+      "static_field": "Instance",
+      "field_offset": 49
+    }
+  }
+}"#;
+    let mut file = ActionsFile::parse(json.as_bytes()).unwrap();
+    file.m16 = Some(fixture_m16_actions());
+    file.validate().unwrap();
+    file
+}
+
+fn default_recipes() -> Vec<Value> {
+    vec![
+        json!({
+            "output_asset": "GemRuby2",
+            "output_qty": 1,
+            "gold_cost": 300,
+            "can_craft": true,
+            "ingredients": [{"asset": "GemRuby1", "amount": 10}],
+        }),
+        json!({
+            "output_asset": "GemRuby3",
+            "output_qty": 1,
+            "gold_cost": 1300,
+            "can_craft": true,
+            "ingredients": [{"asset": "GemRuby2", "amount": 10}],
+        }),
+    ]
+}
+
+fn gem_slot(index: u32, asset: &str, count: i32) -> Slot {
+    Slot {
+        index,
+        count,
+        uid: Some(format!("u-{index}")),
+        slot_locked: false,
+        item: Some(ItemDef {
+            asset: Some(asset.to_owned()),
+            item_type: 6,
+            equip_slot: 0,
+            base_rarity: 0,
+            class_mask: 0,
+            max_stack: 99,
+        }),
+        instance: InstanceState::None,
+        issues: Vec::new(),
+    }
+}
+
+struct World {
+    h: Harness,
+    exec: Arc<FakeExecutor>,
+}
+
+fn backup_count(h: &Harness) -> usize {
+    let dir = h.app.store().data_dir().game_saves_backup_dir();
+    fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
+}
+
+fn pending_path(h: &Harness) -> PathBuf {
+    h.app
+        .store()
+        .data_dir()
+        .runtime_dir()
+        .join("m16-craft-pending.json")
+}
+
+fn setup(name: &str) -> World {
+    let dir = TempDir::new(name);
+    let game_dir = dir.path().join("fake-game");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(
+        game_dir.join("GameAssembly.dll"),
+        b"fake-game-assembly-for-m16",
+    )
+    .unwrap();
+
+    let exec = Arc::new(FakeExecutor::default());
+    let h = Harness::start_with_executor(
+        dir,
+        false,
+        unreachable_steam(),
+        Some(Arc::new(ArcExec(Arc::clone(&exec)))),
+    );
+    let backend = Arc::clone(&h.backend);
+    exec.backend_slot.set(backend.clone()).ok();
+
+    *backend.game_dir_override.lock().unwrap() = Some(game_dir);
+    *backend.local_actions.lock().unwrap() = Some(Ok(fixture_actions_file()));
+    let mut ec = EnumCatalog::new();
+    ec.insert(EnumKind::ItemType, vec![("Gem".to_owned(), 6)]);
+    *backend.catalog_override.lock().unwrap() = Some(ec);
+    *backend.inventory_slots.lock().unwrap() = Some(vec![
+        gem_slot(0, "GemRuby1", 30),
+        gem_slot(1, "GemRuby2", 0),
+    ]);
+    *backend.character.lock().unwrap() = Some(deskrawl_game::CharacterEquipment {
+        level: Some(6),
+        gold: Some(10_000),
+        ..Default::default()
+    });
+    h.connect();
+    World { h, exec }
+}
+
+fn patch_m16(h: &Harness, settings: Value) -> Value {
+    let r = h.post(
+        "/api/v1/m16/skills/presets",
+        &json!({ "settings": settings }),
+    );
+    assert_eq!(r.status, 200, "更新 m16 设置失败：{}", r.text());
+    r.json()
+}
+
+#[test]
+fn presets_crud_revision_and_validation() {
+    let w = setup("m16-presets");
+    let initial = w.h.get("/api/v1/m16/skills/presets");
+    assert_eq!(initial.status, 200);
+    assert_eq!(initial.json()["settings"]["skill_preset_enabled"], false);
+
+    let presets = json!([
+        {"name": "低级", "min_player_level": 1, "slots": ["Valiant Strike", "", "", ""]},
+        {"name": "中级", "min_player_level": 5, "slots": ["Flame Strike", "Valiant Strike", "", ""]}
+    ]);
+    let saved = patch_m16(
+        &w.h,
+        json!({"skill_presets": presets, "skill_preset_enabled": true}),
+    );
+    let rev1 = saved["revision"].as_str().unwrap().to_owned();
+    assert_eq!(rev1.len(), 16);
+
+    // 乐观锁冲突返回 409
+    let stale = w.h.post(
+        "/api/v1/m16/skills/presets",
+        &json!({"settings": {"skill_presets": []}, "expected_revision": "0000000000000000"}),
+    );
+    assert_eq!(stale.status, 409, "{}", stale.text());
+
+    // 正确 revision 保存成功
+    let ok_upd = w.h.post(
+        "/api/v1/m16/skills/presets",
+        &json!({"settings": {"skill_presets": presets}, "expected_revision": rev1}),
+    );
+    assert_eq!(ok_upd.status, 200);
+
+    // 同一预设两个非空槽重复技能 → 400
+    let dup = w.h.post(
+        "/api/v1/m16/skills/presets",
+        &json!({"settings": {"skill_presets": [
+            {"name": "重复", "min_player_level": 1, "slots": ["Flame Strike", "Flame Strike", "", ""]}
+        ]}}),
+    );
+    assert_eq!(dup.status, 400, "{}", dup.text());
+
+    // 开自动切换但未开 confirm_auto → 400
+    let auto_no_confirm = w.h.post(
+        "/api/v1/m16/skills/presets",
+        &json!({"settings": {"skill_auto_preset_enabled": true, "confirm_auto": false}}),
+    );
+    assert_eq!(auto_no_confirm.status, 400);
+
+    // 开自动切换且 confirm_auto=true 但 skill_preset_enabled 被关掉 → 400
+    let auto_no_master = w.h.post(
+        "/api/v1/m16/skills/presets",
+        &json!({"settings": {"skill_auto_preset_enabled": true, "confirm_auto": true, "skill_preset_enabled": false}}),
+    );
+    assert_eq!(auto_no_master.status, 400);
+}
+
+#[test]
+fn craft_happy_path_stepwise_backup_and_budget_truncation() {
+    let w = setup("m16-craft-ok");
+    // 未开开关 → 400
+    let off = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 1, "confirm_risk": true}),
+    );
+    assert_eq!(off.status, 400);
+    // 未 confirm_risk → 400
+    patch_m16(&w.h, json!({"gem_recipe_enabled": true}));
+    let no_conf = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 1}),
+    );
+    assert_eq!(no_conf.status, 400);
+    assert_eq!(w.exec.craft_count(), 0);
+
+    // 预算规划预览：金币 10000，reserve 9950 → 剩 50 不够 300 → 不可执行
+    let plan_v =
+        w.h.get("/api/v1/m16/craft/recipes?output_asset=GemRuby2&max_times=5&reserve_gold=9950");
+    assert_eq!(plan_v.status, 200, "{}", plan_v.text());
+    assert_eq!(plan_v.json()["plan"]["executable"], false);
+    assert_eq!(
+        plan_v.json()["plan"]["reason"],
+        "insufficient_gold_after_reserve"
+    );
+
+    let before_backups = backup_count(&w.h);
+    let run = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 2, "reserve_gold": 100, "confirm_risk": true}),
+    );
+    assert_eq!(run.status, 200, "{}", run.text());
+    let v = run.json();
+    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(v["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(w.exec.craft_count(), 2, "每次只调用 count=1 制作一次");
+    assert!(backup_count(&w.h) >= before_backups + 2, "每轮应有独立备份");
+
+    // 背包数量核验：30 - 20 = 10，GemRuby2 产出 2（经只读背包快照接口或直接读 backend）
+    let slots = w.h.backend.inventory_slots.lock().unwrap().clone().unwrap();
+    let mat_count: i32 = slots
+        .iter()
+        .filter(|s| s.item.as_ref().and_then(|i| i.asset.as_deref()) == Some("GemRuby1"))
+        .map(|s| s.count)
+        .sum();
+    let out_count: i32 = slots
+        .iter()
+        .filter(|s| s.item.as_ref().and_then(|i| i.asset.as_deref()) == Some("GemRuby2"))
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(mat_count, 10);
+    assert_eq!(out_count, 2);
+}
+
+#[test]
+fn craft_backup_failure_online_and_pending_gates() {
+    let w = setup("m16-craft-gates");
+    patch_m16(&w.h, json!({"gem_recipe_enabled": true}));
+
+    // 1. 备份失败：不装钩子开会话、0 制作、无 pending
+    *w.h.backend.save_dirs.lock().unwrap() = vec![w.h.dir.path().join("nonexistent-save-dir")];
+    let bf = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 1, "confirm_risk": true}),
+    );
+    assert_eq!(bf.status, 409, "{}", bf.text());
+    assert_eq!(w.exec.open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(w.exec.craft_count(), 0);
+    assert!(!pending_path(&w.h).exists());
+
+    // 恢复备份目录，改在线角色 → 400 且不发命令
+    // 从 Harness 原 save_dirs 恢复：重新建一个真实存在的目录并写入一个假存档文件。
+    let save_dir = w.h.dir.path().join("restored-saves");
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("save.json"), b"{}").unwrap();
+    *w.h.backend.save_dirs.lock().unwrap() = vec![save_dir];
+
+    w.h.backend.online.store(true, Ordering::SeqCst);
+    let onl = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 1, "confirm_risk": true}),
+    );
+    assert_eq!(onl.status, 400, "{}", onl.text());
+    assert_eq!(w.exec.craft_count(), 0);
+    w.h.backend.online.store(false, Ordering::SeqCst);
+
+    // 2. 手动放入合法 pending 标记 → 拒绝叠加 409；清除后可执行
+    let pending_rec = json!({
+        "schema": 1,
+        "intent_id": "manual-intent-1",
+        "output_asset": "GemRuby2",
+        "output_qty": 1,
+        "ingredients": [{"asset": "GemRuby1", "amount": 10}],
+        "materials_before": [{"asset": "GemRuby1", "count": 30}],
+        "output_before": 0,
+        "gold_before": 10000,
+        "gold_cost": 300,
+        "started_at_ms": 1
+    });
+    fs::create_dir_all(pending_path(&w.h).parent().unwrap()).unwrap();
+    fs::write(
+        pending_path(&w.h),
+        serde_json::to_vec(&pending_rec).unwrap(),
+    )
+    .unwrap();
+
+    let conflict = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 1, "confirm_risk": true}),
+    );
+    assert_eq!(conflict.status, 409, "{}", conflict.text());
+    assert_eq!(w.exec.craft_count(), 0);
+
+    let wrong_id = w.h.post(
+        "/api/v1/m16/craft/pending/clear",
+        &json!({"confirm_risk": true, "intent_id": "wrong"}),
+    );
+    assert_eq!(wrong_id.status, 409);
+
+    let clear = w.h.post(
+        "/api/v1/m16/craft/pending/clear",
+        &json!({"confirm_risk": true, "intent_id": "manual-intent-1"}),
+    );
+    assert_eq!(clear.status, 200, "{}", clear.text());
+    assert!(!pending_path(&w.h).exists());
+
+    let run = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 1, "confirm_risk": true}),
+    );
+    assert_eq!(run.status, 200, "{}", run.text());
+    assert_eq!(w.exec.craft_count(), 1);
+}
+
+#[test]
+fn craft_timeout_never_reissues_and_keeps_pending_on_uncertain() {
+    let w = setup("m16-craft-timeout");
+    patch_m16(&w.h, json!({"gem_recipe_enabled": true}));
+
+    // 场景 A：超时且未执行 → 核验未消耗，清理 pending 并停止，craft_calls 保持 1（不重发）
+    {
+        let mut sim = w.exec.sim.lock().unwrap();
+        sim.apply_craft_on_send = false;
+        sim.craft_script.push_back(Ok(SendOutcome::TimedOut));
+    }
+    let r1 = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 5, "confirm_risk": true}),
+    );
+    assert_eq!(r1.status, 200, "{}", r1.text());
+    assert_eq!(r1.json()["status"], "stopped_refused_or_rejected");
+    assert_eq!(w.exec.craft_count(), 1, "超时不允许重发");
+    assert!(!pending_path(&w.h).exists());
+
+    // 场景 B：返回 Ok 但外部快照无变化（无法确认）→ 保留 pending 并冻结后续写入
+    {
+        let mut sim = w.exec.sim.lock().unwrap();
+        sim.craft_script.push_back(Ok(resp_ok(1))); // 下一次脚本成功返回但不应用效果
+        sim.apply_craft_on_send = false;
+    }
+    let r2 = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 3, "confirm_risk": true}),
+    );
+    assert_eq!(r2.status, 200, "{}", r2.text());
+    assert_eq!(r2.json()["status"], "pending_unresolved", "{}", r2.text());
+    assert_eq!(w.exec.craft_count(), 2);
+    assert!(pending_path(&w.h).exists(), "不确定结果必须保留 pending");
+
+    // pending 存在期间新制作请求直接 409
+    let again = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 1, "confirm_risk": true}),
+    );
+    assert_eq!(again.status, 409);
+    assert_eq!(w.exec.craft_count(), 2);
+}
+
+#[test]
+fn skill_apply_stepwise_and_stops_on_first_failure() {
+    let w = setup("m16-skill-apply");
+    patch_m16(
+        &w.h,
+        json!({
+            "skill_preset_enabled": true,
+            "skill_presets": [
+                {"name": "双技能", "min_player_level": 5, "slots": ["Flame Strike", "Valiant Strike", "", ""]}
+            ]
+        }),
+    );
+
+    let ov = w.h.get("/api/v1/m16/skills");
+    assert_eq!(ov.status, 200, "{}", ov.text());
+    assert_eq!(ov.json()["plan"]["status"], "planned");
+    assert_eq!(ov.json()["plan"]["steps"].as_array().unwrap().len(), 2);
+
+    // 手动 apply 不带 confirm_risk → 400
+    let nc = w.h.post("/api/v1/m16/skills/apply", &json!({}));
+    assert_eq!(nc.status, 400);
+
+    // 正常执行：逐步切 2 个槽，最终槽位与预设一致
+    let ok =
+        w.h.post("/api/v1/m16/skills/apply", &json!({"confirm_risk": true}));
+    assert_eq!(ok.status, 200, "{}", ok.text());
+    assert_eq!(ok.json()["status"], "completed", "{}", ok.text());
+    assert_eq!(w.exec.equip_count(), 2);
+    assert_eq!(
+        w.exec.sim.lock().unwrap().slots,
+        ["Flame Strike", "Valiant Strike", "", ""]
+    );
+
+    // 再应用一次 → already_active 不再发写命令
+    let noop = w.h.post(
+        "/api/v1/m16/skills/apply",
+        &json!({"preset_name": "双技能", "confirm_risk": true}),
+    );
+    assert_eq!(noop.status, 200);
+    assert_eq!(noop.json()["status"], "already_active");
+    assert_eq!(w.exec.equip_count(), 2);
+
+    // 第一槽失败立即停止，绝不执行第二槽：构造当前槽全空（制造 2 个差异槽），第一步脚本 FailNoChange
+    {
+        let mut sim = w.exec.sim.lock().unwrap();
+        sim.slots = [
+            String::new(),
+            "Valiant Strike".to_owned(),
+            String::new(),
+            String::new(),
+        ];
+        // 让 4 槽中有 2 个差异：slot0=Flame Strike(不同), slot1=Valiant Strike(相同) → 只构造 1 个差异?
+        // 改预设为 slot0=Flame Strike, slot1=Flame Strike 不行（重复校验）；用另一个双技能预设槽位。
+        sim.slots = [
+            "Valiant Strike".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        sim.equip_script.push_back(EquipScript::FailNoChange);
+    }
+    // 当前 ["Valiant Strike", "", "", ""] vs 预设 ["Flame Strike", "Valiant Strike", "", ""] → 2 个差异槽
+    let fail =
+        w.h.post("/api/v1/m16/skills/apply", &json!({"confirm_risk": true}));
+    assert_eq!(fail.status, 200, "{}", fail.text());
+    assert_eq!(fail.json()["status"], "stopped_unexpected");
+    assert_eq!(fail.json()["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(w.exec.equip_count(), 3, "第一槽失败后不得执行第二槽");
+
+    // 低等级角色指定不可执行预设 → 400 不发命令
+    w.h.backend
+        .character
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .level = Some(2);
+    let locked = w.h.post(
+        "/api/v1/m16/skills/apply",
+        &json!({"preset_name": "双技能", "confirm_risk": true}),
+    );
+    assert_eq!(locked.status, 400, "{}", locked.text());
+    assert_eq!(w.exec.equip_count(), 3);
+
+    // 组件返回 Ok 但外部回读槽位未变 → 判定 readback_mismatch 并立即停止后续槽
+    w.h.backend
+        .character
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .level = Some(6);
+    {
+        let mut sim = w.exec.sim.lock().unwrap();
+        sim.slots = [
+            "Valiant Strike".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        sim.equip_script.push_back(EquipScript::OkNoChange);
+    }
+    let mismatch =
+        w.h.post("/api/v1/m16/skills/apply", &json!({"confirm_risk": true}));
+    assert_eq!(mismatch.status, 200, "{}", mismatch.text());
+    assert_eq!(mismatch.json()["status"], "unknown_stopped_readback");
+    assert_eq!(w.exec.equip_count(), 4, "回读不一致不得继续后续槽位");
+}

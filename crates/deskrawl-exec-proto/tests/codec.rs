@@ -308,7 +308,7 @@ fn every_reserved_byte_must_be_zero() {
 
 #[test]
 fn unknown_kind_is_rejected() {
-    for kind in [27u32, 255, u32::MAX] {
+    for kind in [31u32, 255, u32::MAX] {
         let mut buf = requested(Command::Probe);
         put_u32(&mut buf, OFF_KIND, kind);
         assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownKind(kind)));
@@ -705,4 +705,115 @@ fn host_begin_at_advances_seq_from_idle_and_rejects_non_monotonic() {
     // 后续正常 host_begin 递增到 18。
     assert_eq!(deskrawl_exec_proto::host_begin(&mut buf, &req), Ok(18));
     assert_eq!(component_claim(&mut buf).unwrap().seq, 18);
+}
+
+#[test]
+fn m16_commands_roundtrip_and_validate() {
+    use deskrawl_exec_proto::{M16IngredientSpec, M16QueryKind};
+
+    let cmds = vec![
+        Command::M16Query {
+            kind: M16QueryKind::CraftRecipes,
+            offset: 4,
+            limit: 32,
+        },
+        Command::M16Query {
+            kind: M16QueryKind::AbilityBook,
+            offset: 0,
+            limit: 1,
+        },
+        Command::M16CraftRecipe {
+            output_asset: "GemRuby2".to_owned(),
+            ingredients: vec![M16IngredientSpec {
+                asset: "GemRuby1".to_owned(),
+                amount: 10,
+            }],
+            gold_cost: 300,
+            count: 1,
+        },
+        Command::M16EquipSkill {
+            slot: 2,
+            ability_key: "Flame Strike".to_owned(),
+            player_level: 10,
+        },
+    ];
+    for c in cmds {
+        let mut buf = [0u8; SHM_SIZE];
+        host_init(&mut buf, HOST_PID);
+        let req = request(c);
+        deskrawl_exec_proto::host_begin(&mut buf, &req).unwrap();
+        let block = Block::decode(&buf).unwrap();
+        assert_eq!(block.request.unwrap().command, req.command);
+    }
+
+    // 非法参数：limit=0、slot=4、空 ingredients、level 越界。
+    let bad = [
+        Command::M16Query {
+            kind: M16QueryKind::CraftRecipes,
+            offset: 0,
+            limit: 0,
+        },
+        Command::M16EquipSkill {
+            slot: 4,
+            ability_key: "Valiant Strike".to_owned(),
+            player_level: 10,
+        },
+        Command::M16CraftRecipe {
+            output_asset: "GemRuby2".to_owned(),
+            ingredients: Vec::new(),
+            gold_cost: 300,
+            count: 1,
+        },
+        Command::M16EquipSkill {
+            slot: 0,
+            ability_key: "Valiant Strike".to_owned(),
+            player_level: 0,
+        },
+    ];
+    assert!(bad.iter().all(|c| c.validate_params().is_err()));
+
+    // 合法编码后篡改字节再解码，验证解码端同样拒绝非法参数。
+    let mut b1 = requested(Command::M16Query {
+        kind: M16QueryKind::CraftRecipes,
+        offset: 0,
+        limit: 8,
+    });
+    put_u32(&mut b1, OFF_PARAM_1, 0);
+    assert!(matches!(
+        Block::decode(&b1),
+        Err(ProtoError::InvalidParam { field: "limit", .. })
+    ));
+
+    let mut b2 = requested(Command::M16EquipSkill {
+        slot: 1,
+        ability_key: "Valiant Strike".to_owned(),
+        player_level: 10,
+    });
+    // slot 放在 JSON 载荷中：直接篡改载荷里的 slot 数值位置。
+    let text = String::from_utf8_lossy(&b2[OFF_PAYLOAD + 4..OFF_PAYLOAD + 60]).into_owned();
+    if let Some(pos) = text.find("\"slot\":1") {
+        b2[OFF_PAYLOAD + 4 + pos + 7] = b'4';
+        assert!(Block::decode(&b2).is_err());
+    } else {
+        panic!("载荷中未找到 slot 字段: {text}");
+    }
+
+    // M16Query 禁止非零保留参数 p2/p3，禁止载荷区非零。
+    let mut buf = requested(Command::M16Query {
+        kind: M16QueryKind::CraftRecipes,
+        offset: 0,
+        limit: 8,
+    });
+    put_u32(&mut buf, OFF_PARAM_2, 1);
+    assert!(matches!(
+        Block::decode(&buf),
+        Err(ProtoError::InvalidParam { field: "p2", .. })
+    ));
+
+    // CommandKind 编号连续性：27..=30 映射正确，31 未知。
+    for code in 27u32..=30 {
+        let k = deskrawl_exec_proto::CommandKind::from_code(code).unwrap();
+        assert_eq!(k.code(), code);
+    }
+    assert!(deskrawl_exec_proto::CommandKind::from_code(31).is_none());
 }

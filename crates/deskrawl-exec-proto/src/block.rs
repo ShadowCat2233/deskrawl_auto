@@ -14,8 +14,9 @@ use crate::layout::{
 };
 use crate::{
     ArmPayload, AuctionLocalRemoveParams, AuctionUploadParams, Command, CommandKind,
-    CubeTransmuteParams, LifeSkillLearnParams, M14ArmPayload, M14QueryKind, ManagedArmPayload,
-    MoveDirection, ProtoError, Rarity, Response, TalentAddPointParams,
+    CubeTransmuteParams, LifeSkillLearnParams, M14ArmPayload, M14QueryKind, M16ArmPayload,
+    M16CraftParams, M16EquipSkillParams, M16QueryKind, ManagedArmPayload, MoveDirection,
+    ProtoError, Rarity, Response, TalentAddPointParams,
 };
 
 /// 共享内存中的状态。
@@ -93,6 +94,13 @@ impl Request {
                 Some(json)
             }
             Command::ArmM14(p) => {
+                let json = p.encode()?;
+                if adapter_digest(&p.adapter_id) != self.adapter_digest {
+                    return Err(ProtoError::AdapterDigestMismatch);
+                }
+                Some(json)
+            }
+            Command::ArmM16(p) => {
                 let json = p.encode()?;
                 if adapter_digest(&p.adapter_id) != self.adapter_digest {
                     return Err(ProtoError::AdapterDigestMismatch);
@@ -289,6 +297,35 @@ impl Request {
                 Command::LifeSkillLearn {
                     key: v.key,
                     max_cost: v.max_cost,
+                }
+            }
+            CommandKind::ArmM16 => {
+                let payload = M16ArmPayload::decode(payload_slice(buf)?)?;
+                if adapter_digest(&payload.adapter_id) != adapter {
+                    return Err(ProtoError::AdapterDigestMismatch);
+                }
+                Command::ArmM16(payload)
+            }
+            CommandKind::M16Query => Command::M16Query {
+                kind: M16QueryKind::from_code(arg).ok_or(bad_arg)?,
+                offset: p[0],
+                limit: p[1],
+            },
+            CommandKind::M16CraftRecipe => {
+                let v: M16CraftParams = decode_json_payload(buf)?;
+                Command::M16CraftRecipe {
+                    output_asset: v.output_asset,
+                    ingredients: v.ingredients,
+                    gold_cost: v.gold_cost,
+                    count: v.count,
+                }
+            }
+            CommandKind::M16EquipSkill => {
+                let v: M16EquipSkillParams = decode_json_payload(buf)?;
+                Command::M16EquipSkill {
+                    slot: v.slot,
+                    ability_key: v.ability_key,
+                    player_level: v.player_level,
                 }
             }
         };

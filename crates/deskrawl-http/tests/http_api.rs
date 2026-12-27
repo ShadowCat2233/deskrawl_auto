@@ -480,6 +480,8 @@ fn scripts_avoid_html_injection_and_eval() {
         "view-managed.js",
         "view-m14.js",
         "m14-logic.js",
+        "view-m16.js",
+        "m16-logic.js",
         "managed.js",
         "writes.js",
     ] {

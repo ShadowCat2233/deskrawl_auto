@@ -34,6 +34,7 @@ mod eval;
 pub mod farm_stats;
 pub mod growth;
 mod item_catalog;
+pub mod m16_plan;
 pub mod market;
 pub mod merchant_plan;
 mod model;

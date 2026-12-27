@@ -595,3 +595,18 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 - 命中项写锁定不新增后端原语：前端收集预览中 `action == "lock"`、`verdict == "match"`、`!locked` 的去重格子（最多 50 项并提示截断），复用 `/inventory/lock`（`dry_run` 预演 → 用户确认 → `apply`，含存档备份与回执）。
 - `/state` 的 `documents` 新增 `affix_combos` 状态（`ok` / `corrupt` / `too_new`）；文档损坏启动时以空默认运行且绝不自动覆盖原文件。
 - 前端新增“词条组合”标签页（`tab-combos` / `panel-combos`），纯逻辑在 `assets/combos-logic.js`，界面在 `assets/view-combos.js`。
+
+## 21. M16 宝石 10 合 1 制作与技能预设（规范见 `m16-spec.md` 第 7 节，D-051）
+
+组件协议新增 `ArmM16`（27）、`M16Query`（28）、`M16CraftRecipe`（29）、`M16EquipSkill`（30），使用 `actions.json` 独立 `m16` 段（7 方法 / 3 单例 / 14 字段），与 M13/M14 白名单互不影响。宿主默认仅允许本地（离线）角色写入（宿主查 `save_state.online` + 组件查 `save_character_mode` 双重门禁），手动写操作必须 `confirm_risk: true`。日志 category 为 `m16`。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/m16/craft/recipes` | query：`output_asset?`、`max_times?`（1–10）、`reserve_gold?`；返回 `{gem_10in1_recipes, all_recipe_count, gold, target_output, plan, pending, enabled, risk_text}`。只读。 |
+| POST | `/api/v1/m16/craft/run` | `{output_asset, times: 1..=10, reserve_gold?, confirm_risk: true, expected_revision?}`。首次备份先于装钩子/开会话；每次 `count=1` 独立备份并写 `runtime/m16-craft-pending.json`，外部只读数量核验通过才闭环删除。非 Ok/超时只核验不重发；结果不确定保留 pending 并返回 `pending_unresolved`。存在未闭环 pending 时再次调用返回 409。 |
+| POST | `/api/v1/m16/craft/pending/clear` | `{confirm_risk: true, intent_id}` → 人工核对后清除匹配 pending（附清除时刻外部数量核验快照）。 |
+| GET | `/api/v1/m16/skills` | 只读技能书目录（`abilities`）、当前 4 槽 `current_slots`、`player_level`、`plan` 与 `settings`。 |
+| GET / POST | `/api/v1/m16/skills/presets` | 读/保存 `settings.m16`。POST 请求 `{settings?: <部分字段补丁>, expected_revision?, confirm_risk?}`（也可把补丁字段放顶层），返回 `{settings, revision}`。开启 `skill_auto_preset_enabled` 必须同时 `confirm_auto: true` 且 `skill_preset_enabled: true`。 |
+| POST | `/api/v1/m16/skills/apply` | `{preset_name?, confirm_risk: true}` → 手动应用指定预设（须当前完全可执行）或按等级自动选最高可执行预设；逐步独立备份与回读核验，任一槽失败即停，绝不发送空技能卸下。 |
+
+前端在“合成与拍卖”页底部展示“宝石 10 合 1 制作”和“战斗技能预设”两个卡片（`view-m16.js` / `m16-logic.js`）。真机验收步骤见 `docs/pending-user.md` P-012。

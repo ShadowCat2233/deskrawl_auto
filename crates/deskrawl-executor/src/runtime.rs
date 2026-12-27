@@ -277,6 +277,11 @@ pub trait Il2cppRuntime {
     ) -> Option<Vec<(ObjectHandle, ObjectHandle)>> {
         None
     }
+    /// 只读扫描本进程 IL2CPP 私有堆，返回首字段（对象头类指针）等于 `class` 的候选托管对象句柄
+    ///（最多 `max` 个）。只用于在当前回调内按内容签名进一步过滤，调用方仍需核对字段合法性。
+    fn instances_of_class(&mut self, _class: ClassHandle, _max: usize) -> Vec<ObjectHandle> {
+        Vec::new()
+    }
     /// 在类自身声明的非静态字段中按运行时字段类型全名找唯一字段句柄。
     fn find_instance_field_by_type(
         &mut self,

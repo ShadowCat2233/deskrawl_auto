@@ -17,6 +17,7 @@ mod arm;
 pub mod bridge;
 mod handler;
 mod m14;
+mod m16;
 mod managed;
 pub mod runtime;
 mod state;
@@ -24,7 +25,7 @@ mod sys;
 
 pub use arm::{
     ArmCheckError, ManagedArmError, MoveCheckError, check_entries, check_m14_payload,
-    check_managed_payload, check_move_entries, check_payload, check_reads,
+    check_m16_payload, check_managed_payload, check_move_entries, check_payload, check_reads,
 };
 pub use handler::{COMPONENT_VERSION, HandleReport, SkipReason, handle_request};
 pub use runtime::{
@@ -33,9 +34,10 @@ pub use runtime::{
     StaticFieldRead, Value,
 };
 pub use state::{
-    ArmedSet, ExecutorState, M14ArmedSet, ManagedArmedSet, ReentryFlag, ReentryToken,
-    ResolvedEntry, ResolvedM14Field, ResolvedM14Method, ResolvedM14Singleton, ResolvedManagedField,
-    ResolvedManagedMethod, ResolvedManagedSingleton, ResolvedMove, ResolvedReceiver, ThreadRecord,
+    ArmedSet, ExecutorState, M14ArmedSet, M16ArmedSet, ManagedArmedSet, ReentryFlag, ReentryToken,
+    ResolvedEntry, ResolvedM14Field, ResolvedM14Method, ResolvedM14Singleton, ResolvedM16Field,
+    ResolvedM16Method, ResolvedM16Singleton, ResolvedManagedField, ResolvedManagedMethod,
+    ResolvedManagedSingleton, ResolvedMove, ResolvedReceiver, ThreadRecord,
 };
 pub use sys::{deskrawl_executor_hook_proc, deskrawl_executor_version};
 

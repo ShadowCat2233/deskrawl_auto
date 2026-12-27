@@ -33,9 +33,9 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_LANGUAGE_CHARS: usize = 64;
 
 /// 可以单独重置的区块。
-pub const SECTIONS: [&str; 12] = [
+pub const SECTIONS: [&str; 13] = [
     "language", "monitor", "network", "adapt", "window", "writes", "update", "hotkeys", "market",
-    "storage", "m14", "all",
+    "storage", "m14", "m16", "all",
 ];
 /// 仓库分区目标页号上限（与 `deskrawl-game` 的 `MAX_PAGES = 8` 一致）。
 pub const MAX_STORAGE_PAGE: u32 = 8;
@@ -72,6 +72,80 @@ pub struct Settings {
     pub storage: StorageSettings,
     /// M14 合成、成长预设、神秘商人规划与拍卖上传/出售配置（全部写开关默认关闭）。
     pub m14: M14Settings,
+    /// M16 宝石 10 合 1 制作与技能预设配置（`#[serde(default)]`，全部开关默认关闭）。
+    #[serde(default)]
+    pub m16: M16Settings,
+}
+
+/// M16 宝石制作与技能预设设置（全部开关默认关闭）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct M16Settings {
+    /// 宝石 10 合 1 制作写功能开关（默认 `false`）。
+    pub gem_recipe_enabled: bool,
+    /// 手动技能预设切换写功能开关（默认 `false`）。
+    pub skill_preset_enabled: bool,
+    /// 后台按解锁等级自动切换开关（默认 `false`；仅在 `confirm_auto` 同时为 true 时生效）。
+    pub skill_auto_preset_enabled: bool,
+    /// 自动后台切换二次确认开关（默认 `false`）。
+    pub confirm_auto: bool,
+    /// 技能预设列表（最多 32 个，`name` 唯一）。
+    pub skill_presets: Vec<deskrawl_core::m16_plan::SkillPreset>,
+    /// 最近一次确认 M16 风险文案的时间。
+    pub risk_confirmed_at: Option<String>,
+}
+
+impl M16Settings {
+    /// 校验配置合法性与值域。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.skill_auto_preset_enabled && !self.skill_preset_enabled {
+            return Err(
+                "开启 skill_auto_preset_enabled 必须先开启 skill_preset_enabled".to_owned(),
+            );
+        }
+        if self.skill_presets.len() > 32 {
+            return Err("m16.skill_presets 最多 32 个预设".to_owned());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for (i, p) in self.skill_presets.iter().enumerate() {
+            if p.name.trim().is_empty()
+                || p.name.chars().count() > 64
+                || p.name.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "m16.skill_presets[{i}].name 须为 1–64 个非控制字符"
+                ));
+            }
+            if !names.insert(p.name.clone()) {
+                return Err(format!(
+                    "m16.skill_presets[{i}].name 预设名称重复：{}",
+                    p.name
+                ));
+            }
+            if !(1..=200).contains(&p.min_player_level) {
+                return Err(format!(
+                    "m16.skill_presets[{i}].min_player_level 必须在 1–200 之间"
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for s in &p.slots {
+                if s.is_empty() {
+                    continue;
+                }
+                if s.chars().count() > 128 || s.chars().any(char::is_control) {
+                    return Err(format!(
+                        "m16.skill_presets[{i}].slots 技能 key 非法（长度需 ≤128 且无控制字符）"
+                    ));
+                }
+                if !seen.insert(s.as_str()) {
+                    return Err(format!(
+                        "m16.skill_presets[{i}] 同一技能不能出现在两个非空槽位：{s}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 神秘商人只读规划参数（M14a 恒为 `plan_only`，不执行原生购买）。
@@ -424,6 +498,7 @@ impl Default for Settings {
             market: MarketSettings::default(),
             storage: StorageSettings::default(),
             m14: M14Settings::default(),
+            m16: M16Settings::default(),
         }
     }
 }
@@ -525,7 +600,8 @@ impl Settings {
         }
         self.market.validate()?;
         self.storage.validate()?;
-        self.m14.validate()
+        self.m14.validate()?;
+        self.m16.validate()
     }
 
     /// 把一个区块恢复为默认值；`all` 恢复整份文档。
@@ -543,6 +619,7 @@ impl Settings {
             "market" => self.market = defaults.market,
             "storage" => self.storage = defaults.storage,
             "m14" => self.m14 = defaults.m14,
+            "m16" => self.m16 = defaults.m16,
             "all" => *self = defaults,
             other => {
                 return Err(format!("未知区块 {other:?}，可选：{}", SECTIONS.join("、")));
@@ -601,6 +678,14 @@ mod tests {
                     "auction_upload_enabled": false, "steam_auto_sell_enabled": false,
                     "auction_allowed_categories": [], "auction_force_keep": [],
                     "steam_pricing_mode": "lowest_listing", "risk_confirmed_at": null
+                },
+                "m16": {
+                    "gem_recipe_enabled": false,
+                    "skill_preset_enabled": false,
+                    "skill_auto_preset_enabled": false,
+                    "confirm_auto": false,
+                    "skill_presets": [],
+                    "risk_confirmed_at": null,
                 }
             })
         );

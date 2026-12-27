@@ -33,9 +33,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress,
 };
 use windows_sys::Win32::System::Memory::{
-    FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEMORY_BASIC_INFORMATION,
+    FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION,
     MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, PAGE_GUARD, PAGE_NOACCESS,
-    UnmapViewOfFile, VirtualQuery,
+    PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -1798,6 +1798,75 @@ impl Il2cppRuntime for ProcessRuntime {
             }
             Some(ObjectHandle(arr as usize))
         }
+    }
+
+    fn instances_of_class(&mut self, class: ClassHandle, max: usize) -> Vec<ObjectHandle> {
+        if class.0 == 0 || max == 0 {
+            return Vec::new();
+        }
+        const CHUNK: usize = 1024 * 1024;
+        let klass_val = class.0 as u64;
+        let mut out: Vec<ObjectHandle> = Vec::new();
+        let mut addr: usize = 0x10000;
+        let upper: usize = 0x0000_8000_0000_0000usize;
+        // SAFETY: MEMORY_BASIC_INFORMATION 为纯整数与指针的 C 布局结构体，全零为合法初始位模式。
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { mem::zeroed() };
+        while addr < upper {
+            // SAFETY: mbi 为有效可写的局部结构体，VirtualQuery 只查询本进程地址空间属性。
+            let n = unsafe {
+                VirtualQuery(
+                    addr as *const c_void,
+                    &mut mbi,
+                    mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if n == 0 {
+                break;
+            }
+            let region_base = mbi.BaseAddress as usize;
+            let region_size = mbi.RegionSize;
+            if region_size == 0 {
+                break;
+            }
+            let protect = mbi.Protect;
+            let is_rw_private = mbi.State == MEM_COMMIT
+                && mbi.Type == MEM_PRIVATE
+                && protect == PAGE_READWRITE
+                && (protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+            if is_rw_private {
+                let mut off: usize = 0;
+                while off < region_size {
+                    let step = (region_size - off).min(CHUNK);
+                    let base_ptr = (region_base + off) as *const u8;
+                    // 读入本地字节缓冲再按 8 字节对齐解释 u64，避免直接对目标地址解引用发生对齐或越界问题。
+                    let mut buf = vec![0u8; step];
+                    // SAFETY: 区域已核实为 MEM_COMMIT 且 PAGE_READWRITE，范围不超出该已提交区域。
+                    unsafe {
+                        ptr::copy_nonoverlapping(base_ptr, buf.as_mut_ptr(), step);
+                    }
+                    for (idx, chunk) in buf.as_chunks::<8>().0.iter().enumerate() {
+                        let v = u64::from_le_bytes(*chunk);
+                        if v == klass_val {
+                            let obj_addr = region_base + off + idx * 8;
+                            out.push(ObjectHandle(obj_addr));
+                            if out.len() >= max {
+                                return out;
+                            }
+                        }
+                    }
+                    off += step;
+                }
+            }
+            // 下一区域从当前区域末尾继续（注意溢出保护）。
+            match (region_base + region_size)
+                .checked_add(0xfff)
+                .map(|v| v & !0xfff)
+            {
+                Some(next) if next > addr => addr = next.max(region_base + region_size),
+                _ => break,
+            }
+        }
+        out
     }
 
     fn dict_ref_entries(

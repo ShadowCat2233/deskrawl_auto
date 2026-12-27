@@ -1,6 +1,6 @@
-# M16 规范（草案）：宝石 10 合 1 原生制作与战斗技能预设自动切换
+# M16 规范：宝石 10 合 1 原生制作与战斗技能预设自动切换
 
-本文只依据 `m16-native-spike.md`（本仓库自研只读预研证据）与既有架构规范撰写，供实现组按洁净室流程实现。未实施前 `roadmap.md` M15 行保持“进行中”，不得提前标已完成。
+本文依据 `m16-native-spike.md`（本仓库自研只读预研证据）与既有架构规范撰写。**代码与离线门禁已实施（D-051）**；最终编码参数、字段数与原因码映射以本文件第 7 节及代码常量为准，实机验收项见 `docs/pending-user.md` P-012。
 
 ## 1. 总体隔离原则（沿用 D-026 / D-037 模式）
 
@@ -108,4 +108,20 @@
 
 - D-049：词条组合规则体系。
 - D-050：M16 原生边界与隔离设计（见 `docs/decisions.md`）。
-- 实现 M16 时可再追加一条实施记录决策（如 D-051）固定最终 `CommandKind` 编号与 `Settings` 字段名。
+- D-051：M16 实施定稿（命令编号、`settings.m16` 字段名、14 字段与原因码映射）。
+
+## 7. 实施定稿参数（代码常量权威，D-051）
+
+- **`CommandKind` 编号**：`ArmM16 = 27`、`M16Query = 28`、`M16CraftRecipe = 29`、`M16EquipSkill = 30`（协议版本仍为 v4，`SHM_SIZE` 与布局偏移不变）。`M16Query` 的 `arg` 为 `M16QueryKind`（`CraftRecipes=1`、`AbilityBook=2`），`p0=offset`（0..=4096），`p1=limit`（1..=32），`p2/p3` 必须为 0，不走载荷区；`M16CraftRecipe` 与 `M16EquipSkill` 走 JSON 载荷区并严格拒绝未知字段与越界参数。
+- **白名单规模**：`M16Actions` 固定 **7 方法、3 单例、14 字段、3 常量与 `reads.save_busy`**。14 个字段在草案 12 项基础上增加 `area_game_area`（`GameAreaManager` 区域枚举字段）与 `save_character_mode`（`SaveSystem` 角色模式字段），使组件能在回调内独立校验城镇区域与本地（非 Online）角色模式；`M16Actions` 字典字段按 `Dictionary<System.String, ...>` 前缀/后缀校验类型全名，`craft_can_craft` 与 `craft_execute` 校验同宿主类。实机识别结果：7 个方法 token 依次为 `0x6000a6b`（`die`）、`0x6000a70`（`dij`）、`0x60001be`（`bfh`）、`0x60001bf`（`bfi`）、`0x60001c0`（`bfj`）、`0x60001de`（`bgs`）、`0x60001e3`（`bgx`）。适配包 `generate` 与 `discover_executor_entries` 自动写入 `actions.json` 可选 `m16` 段。
+- **独立状态槽与缓存**：组件 `ExecutorState.m16` 独立管理（`ArmM16` 原子替换，`Probe` 独立复核，`Unload`/panic 清空），不改 M13/M14 白名单。宿主 `NativeSessionCache` 增加 `m16_armed`；`m16_with_session` 在会话重建时同步清 `m14_armed`/`m16_armed`，`ArmM16` 失败只清自身标志并返回错误，不关闭已就绪的 M14 会话。
+- **堆实例枚举**：`Il2cppRuntime::instances_of_class`（默认返回空，生产 `sys.rs` 用进程内 `VirtualQuery` 只读扫描 `MEM_PRIVATE` + `PAGE_READWRITE` 提交页，仅匹配对象头类指针），候选仍须经 `object_alive`、物品字典反查与全部字段合法性校验后，按 `(output_asset, gold_cost, 聚合排序材料列表)` 内容签名要求**恰好 1 个**匹配。
+- **不新增 `RefusedReason`/`Outcome` 枚举与响应标志位**：复用现有编码——非 Local 或非城镇返回 `Refused(WrongGameStateOrArea)`；存档忙返回 `Refused(SaveBusy)`；找不到/重复配方、未知技能返回 `Refused(ItemNotFound)`；材料金币 `can_craft=false` 或技能等级/已学门禁不过返回 `Refused(EntryRequirementsFailed)`；`bgx` 标签拒绝且槽未变返回 `Refused(CooldownOrNotReady)`；`dij` 返回 `false` 或回读不一致返回 `Outcome::Unknown`（宿主只外部核验不重发）。`ArmM16` 成功以 `Outcome::Ok` 判定。
+- **设置位置**：`settings.m16`（`M16Settings`，`#[serde(default)]` 且 `deny_unknown_fields`）：`gem_recipe_enabled`、`skill_preset_enabled`、`skill_auto_preset_enabled`、`confirm_auto`（全部默认 `false`）、`skill_presets: Vec<SkillPreset>`（`name` 1–64 唯一、`min_player_level` 1–200、`slots: [String; 4]` 非空技能不重复）、`risk_confirmed_at`。`SECTIONS` 支持 `"m16"` 重置。
+- **API（全部 `/api/v1/m16/...`）**：
+  - `GET /m16/craft/recipes`（query：`output_asset?`、`max_times?`（默认 5，限 1–10）、`reserve_gold?`）→ 10 合 1 配方选项、金币、执行计划预览、`pending` 与 `enabled`。
+  - `POST /m16/craft/run`：`{output_asset, times: 1..=10, reserve_gold>=0, confirm_risk: true, expected_revision?}`。首次完整备份在开会话/装钩子**之前**完成（备份失败时 `open_session=0`、业务写命令 0、无 pending）；每次单件（固定 `count=1`）前独立备份并原子落盘 `runtime/m16-craft-pending.json`（记录材料/产物执行前快照），外部只读快照核验数量差闭环后才删 pending 进入下一轮；非 Ok/超时先外部核验（已生效则清 pending 停止后续，明确未生效则清 pending 停止，不确定则**保留 pending 冻结后续写入**）。`POST /m16/craft/pending/clear`（`{confirm_risk: true, intent_id}`）供人工核对后清除。
+  - `GET /m16/skills`（技能目录、当前 4 槽、`player_level`、规划预览 `plan` 与 `settings.m16`）；`GET /m16/skills/presets` 与 `POST /m16/skills/presets`（合并 patch 保存，`expected_revision` 可选乐观锁；`skill_auto_preset_enabled=true` 要求同时 `confirm_auto=true` 且 `skill_preset_enabled=true`）。
+  - `POST /m16/skills/apply`：`{preset_name?, confirm_risk: true}`（手动必须 `confirm_risk: true`；指定 `preset_name` 时该预设必须当前完全可执行，否则 400 且不发命令）。组件层 `M16EquipSkill` 强制 `bgx` 前先查 `ability_is_learned == true` 且 `ability_level_req <= player_level`（`player_level` 由宿主投递前外部 `CharacterEquipment.level` 现场重读），写后同回调 `bgs` 指针回读，宿主再外部查询确认槽位变化；任一槽失败立即停止后续槽。不支持空 key 卸下技能。
+- **后台自动切换**：`App::spawn_skill_preset_watcher`（每 15 秒一次）仅在 `skill_auto_preset_enabled && confirm_auto && skill_preset_enabled` 同时为 true、已连接、非托管运行、空闲且运行时门（含本地角色、城镇）通过时计算规划，仅 `status == "planned"` 时调用自动应用并记 `m16` 日志。
+- **前端**：在“合成与拍卖”页底部挂载 M16 双卡片（`view-m16.js` / 纯逻辑 `m16-logic.js`），通过静态脚本 `innerHTML`/`eval` 安全扫描与 Node 测试。

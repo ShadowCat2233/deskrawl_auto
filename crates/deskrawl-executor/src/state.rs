@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use deskrawl_exec_proto::{
     ActionKey, FieldKey, M14Actions, M14ArmPayload, M14Constants, M14MethodKey, M14SingletonKey,
-    ManagedArmPayload, ManagedConstants, ManagedKey, ManagedMethodMode, MoveKey, Reads,
-    SingletonKey,
+    M16ArmPayload, M16Constants, M16MethodKey, M16SingletonKey, ManagedArmPayload,
+    ManagedConstants, ManagedKey, ManagedMethodMode, MoveKey, Reads, SingletonKey,
 };
 
 use crate::runtime::{ClassHandle, FieldHandle, MethodInfo, SaveBusyRule};
@@ -226,6 +226,77 @@ impl M14ArmedSet {
     }
 }
 
+/// `ArmM16` 核对通过的一个方法条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedM16Method {
+    /// 逻辑键。
+    pub key: M16MethodKey,
+    /// 接收模式。
+    pub mode: ManagedMethodMode,
+    /// 解析出的方法。
+    pub method: MethodInfo,
+    /// 单例接收者位置（仅 `Singleton` 模式有值）。
+    pub receiver: Option<ResolvedReceiver>,
+}
+
+/// `ArmM16` 核对通过的一个单例位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedM16Singleton {
+    /// 单例逻辑键。
+    pub key: M16SingletonKey,
+    /// 声明类。
+    pub class: ClassHandle,
+    /// 自类型静态字段名。
+    pub static_field: String,
+}
+
+/// `ArmM16` 核对通过的一个字段位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedM16Field {
+    /// 字段逻辑键文本。
+    pub key: String,
+    /// 字段句柄。
+    pub field: FieldHandle,
+}
+
+/// `ArmM16` 核对通过后原子替换的启用集合；与 `managed`、`m14` 槽相互独立。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M16ArmedSet {
+    /// 适配包标识摘要。
+    pub adapter_digest: [u8; 32],
+    /// 原始 `ArmM16` 载荷（供 `Probe` 完整重核对）。
+    pub payload: M16ArmPayload,
+    /// 核对通过的 7 个方法。
+    pub resolved_methods: Vec<ResolvedM16Method>,
+    /// 核对通过的 3 个单例位置。
+    pub singletons: Vec<ResolvedM16Singleton>,
+    /// 核对通过的 14 个字段句柄。
+    pub fields: Vec<ResolvedM16Field>,
+    /// 3 个枚举常量。
+    pub constants: M16Constants,
+    /// 核对通过的存档系统“忙”标志读取规则。
+    pub save_busy: SaveBusyRule,
+    /// `RecipeData` 类句柄（`recipe_ingredients` 字段声明类，Arm 时核对类名为 `RecipeData`）。
+    pub recipe_class: ClassHandle,
+}
+
+impl M16ArmedSet {
+    /// 按逻辑键取方法。
+    pub fn get_method(&self, key: M16MethodKey) -> Option<&ResolvedM16Method> {
+        self.resolved_methods.iter().find(|m| m.key == key)
+    }
+
+    /// 按逻辑键取单例位置。
+    pub fn get_singleton(&self, key: M16SingletonKey) -> Option<&ResolvedM16Singleton> {
+        self.singletons.iter().find(|s| s.key == key)
+    }
+
+    /// 按字段键文本取字段句柄。
+    pub fn get_field(&self, key: &str) -> Option<FieldHandle> {
+        self.fields.iter().find(|f| f.key == key).map(|f| f.field)
+    }
+}
+
 /// 第一次处理时记录的线程编号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadRecord {
@@ -241,6 +312,7 @@ pub struct ExecutorState {
     pub(crate) armed: Option<ArmedSet>,
     pub(crate) managed: Option<ManagedArmedSet>,
     pub(crate) m14: Option<M14ArmedSet>,
+    pub(crate) m16: Option<M16ArmedSet>,
     pub(crate) threads: Option<ThreadRecord>,
     pub(crate) in_progress: bool,
     pub(crate) last_seq: u64,
@@ -282,6 +354,16 @@ impl ExecutorState {
         self.m14.as_ref()
     }
 
+    /// M16 槽是否已启用。
+    pub fn is_m16_armed(&self) -> bool {
+        self.m16.is_some()
+    }
+
+    /// 已启用的 M16 集合。
+    pub fn m16(&self) -> Option<&M16ArmedSet> {
+        self.m16.as_ref()
+    }
+
     /// 记录的线程编号。
     pub fn threads(&self) -> Option<ThreadRecord> {
         self.threads
@@ -307,6 +389,7 @@ impl ExecutorState {
         self.armed = None;
         self.managed = None;
         self.m14 = None;
+        self.m16 = None;
         self.threads = None;
         self.last_seq = 0;
     }

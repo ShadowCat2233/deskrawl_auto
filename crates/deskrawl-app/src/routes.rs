@@ -159,7 +159,136 @@ pub fn router(app: Arc<App>) -> Router {
             "/m14/manual-auction/cancel",
             post(m14_manual_auction_cancel),
         )
+        .route("/m16/craft/recipes", get(m16_craft_recipes))
+        .route("/m16/craft/run", post(m16_craft_run))
+        .route("/m16/craft/pending/clear", post(m16_craft_pending_clear))
+        .route("/m16/skills", get(m16_skills))
+        .route(
+            "/m16/skills/presets",
+            get(m16_skills_presets_get).post(m16_skills_presets_post),
+        )
+        .route("/m16/skills/apply", post(m16_skills_apply))
         .with_state(app)
+}
+
+fn optional_query_str(uri: &Uri, name: &str) -> Result<Option<String>, AppError> {
+    for pair in uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_component(raw_key)? == name {
+            let v = decode_component(raw_value)?;
+            return if v.is_empty() { Ok(None) } else { Ok(Some(v)) };
+        }
+    }
+    Ok(None)
+}
+
+async fn m16_craft_recipes(State(app): AppState, uri: Uri) -> ApiResult {
+    let target = optional_query_str(&uri, "output_asset")?;
+    let max_times = optional_query_str(&uri, "max_times")?
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(5)
+        .clamp(1, 10);
+    let reserve_gold = optional_query_str(&uri, "reserve_gold")?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    let v = tokio::task::spawn_blocking(move || {
+        app.m16_craft_overview(target.as_deref(), max_times, reserve_gold)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("M16 配方查询任务异常：{e}")))??;
+    ok(&v)
+}
+
+async fn m16_craft_run(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let output_asset = string(&map, "output_asset")?.to_owned();
+    let times = optional_u32(&map, "times")?.unwrap_or(1);
+    let reserve_gold = map.get("reserve_gold").and_then(Value::as_i64).unwrap_or(0);
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let expected_revision = optional_string(&map, "expected_revision")?.map(str::to_owned);
+    let v = tokio::task::spawn_blocking(move || {
+        app.m16_craft_run(
+            &output_asset,
+            times,
+            reserve_gold,
+            confirm_risk,
+            expected_revision.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("M16 制作任务异常：{e}")))??;
+    ok(&v)
+}
+
+async fn m16_craft_pending_clear(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let intent_id = string(&map, "intent_id")?.to_owned();
+    let v = app.m16_clear_craft_pending(confirm_risk, &intent_id)?;
+    ok(&v)
+}
+
+async fn m16_skills(State(app): AppState) -> ApiResult {
+    let v = tokio::task::spawn_blocking(move || app.m16_skills_overview())
+        .await
+        .map_err(|e| AppError::Internal(format!("M16 技能查询任务异常：{e}")))??;
+    ok(&v)
+}
+
+async fn m16_skills_presets_get(State(app): AppState) -> ApiResult {
+    ok(&app.m16_skill_presets_json()?)
+}
+
+async fn m16_skills_presets_post(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let expected_revision = optional_string(&map, "expected_revision")?.map(str::to_owned);
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let patch = match map.get("settings") {
+        Some(Value::Object(o)) => Value::Object(o.clone()),
+        Some(_) => {
+            return Err(AppError::InvalidRequest(
+                "settings 应为 JSON 对象".to_owned(),
+            ));
+        }
+        None => {
+            let mut m = map.clone();
+            m.remove("confirm_risk");
+            m.remove("expected_revision");
+            Value::Object(m)
+        }
+    };
+    let v =
+        app.m16_update_skill_preset_settings(&patch, expected_revision.as_deref(), confirm_risk)?;
+    ok(&v)
+}
+
+async fn m16_skills_apply(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let preset_name = optional_string(&map, "preset_name")?.map(str::to_owned);
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let v =
+        tokio::task::spawn_blocking(move || app.m16_skills_apply(preset_name, confirm_risk, false))
+            .await
+            .map_err(|e| AppError::Internal(format!("M16 技能切换任务异常：{e}")))??;
+    ok(&v)
 }
 
 fn ok(value: &Value) -> ApiResult {

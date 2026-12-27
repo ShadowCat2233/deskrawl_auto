@@ -210,6 +210,7 @@ fn serve(runtime: &tokio::runtime::Runtime, app: &Arc<App>, server: BoundServer)
         app.spawn_update_checker();
         app.spawn_adapt_checker();
         app.spawn_auto_organize();
+        app.spawn_skill_preset_watcher();
         app.spawn_leftover_cleanup();
         server.serve().await
     })?;
