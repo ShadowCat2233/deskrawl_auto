@@ -110,6 +110,40 @@
 - D-050：M16 原生边界与隔离设计（见 `docs/decisions.md`）。
 - D-051：M16 实施定稿（命令编号、`settings.m16` 字段名、14 字段与原因码映射）。
 
+## 8. 神秘商人原生自动购买（M16b，D-052）
+
+用户明确要求实现神秘商人自动购买，撤销 D-041 的 `plan_only` 限制；保留原有 `plan_merchant_purchase` 只读规划展示不变，新增可执行原生购买路径。
+
+### 8.1 原生预研结论（静态 metadata 与精确函数边界反汇编）
+- `MerchantUI` 是通用商店购买面板（`MerchantUI::Show(String, ItemData[], ItemData)` 支持 `MerchantCurrencyOverride` 材料/商品货币，非 Material/Commodity 回退金币），其单例 `<qts>` 在运行中常驻非空；购买方法 `iae` 不读面板槽位列表字段。
+- `MerchantUI::iae(ItemData, System.Int32) -> System.Void`（本机 token `0x6001af7`，生成期按签名唯一识别不写死 token）：内部读取 `SaveSystem` 在线标志，非 0 直接提示 `UI.NoChestBuyOnline` / `UI.NoGearBuyOnline` 并返回（原生拒绝在线购买）；本地分支检查 `hzw` 价格、货币余额、背包容量（`Inventory::fuk`/`fur`）与 `UI.MaterialLimitReached` 后发放商品并保存。
+- 禁止将 `hzy`（对 `RandomEquipment` 商品直接以 `count=10` 调用 `iae` 十连）或 `iak`（随机装备 roll 赌博）写入白名单；本实现只购买能通过 `save_item_dict` 按 `asset` 解析的确定性 `ItemData` 商品。
+
+### 8.2 白名单扩充（并入独立 `M16Actions`，M13/M14 不变）
+- `M16MethodKey` 由 7 扩至 **9 项**：`merchant_unit_price`（`Static`，`MerchantUI::hzw` 实为静态方法 `(ItemData)->System.Int32`）与 `merchant_buy_execute`（`Singleton` `merchant_ui`，`(ItemData,System.Int32)->Void`）。实机生成期识别 token 分别为 `0x6001aef` 与 `0x6001af7`。
+- `M16SingletonKey` 由 3 扩至 **4 项**：`merchant_ui`（类名 `MerchantUI`，自类型静态字段）。
+- `M16FieldKey` 由 14 扩至 **15 项**：`mui_currency_item`（`MerchantUI` 上 `value_type=="ItemData"` 的唯一实例字段 `qtx`）。
+- `CommandKind` 追加 `M16MerchantBuy = 31`（JSON 载荷参数 `base_item_id`、`currency_asset?: String|null`、`max_unit_price: i32`），不改动既有编号。
+
+### 8.3 组件执行契约（`Command::M16MerchantBuy`）
+顺序门禁（同一回调内完成）：
+1. 线程、适配包摘要、存不忙、`save_character_mode` 可读且不等于 `character_mode_online`（非 Local 拒绝）。
+2. 由 `save_item_dict` 字典精确匹配字符串键 `base_item_id` 取得唯一 `ItemData*`（字典枚举值找到且类对象有效），找不到返回 `Refused(ItemNotFound)`。
+3. 货币上下文核对（防错扣金币）：读 `mui_currency_item`（`qtx`）：
+   - `currency_asset == None`：要求 `qtx == null`，否则拒绝（`Refused(WrongGameStateOrArea)`，result JSON `{"error":"currency_context_mismatch"}`）；
+   - `currency_asset == Some(a)`：要求 `qtx != 0` 且 `qtx` 通过物品字典反查出的资源名 `== a`，否则同样拒绝。
+4. 调用 `merchant_unit_price`（`hzw(item)`）得单价 `price`，要求 `0 < price <= max_unit_price`，否则 `Refused(EntryRequirementsFailed)`。
+5. 单次调用 `merchant_buy_execute`（`iae(item, 1)`，`ReturnKind::Void`）：`ManagedException` → `Failed(ManagedException)`；正常返回 → `Outcome::Ok`，`returned_a = price`（报价），由宿主外部只读快照核验真实扣款与到货，绝不重发。
+
+### 8.4 宿主、规划器与 API
+- 设置：`settings.m16.merchant_buy_enabled: bool`（默认 `false`）。`M16Settings` 仍全默认关闭。
+- Core 纯函数 `plan_merchant_buy_steps`：输入报价列表（`base_item_id`、`slot`、`price`）、货币预算（当前材料/灵魂碎片或金币数）、保留预算 `reserve`、最大件数 `max_count`（1..=20）、单价上限 `max_unit_price`；过滤 `price > 0 && price <= max_unit_price`，按报价顺序（或配置部位优先）累计选择满足 `已选总花费 + price <= budget - reserve` 的单件步骤（允许同商品重复购买多次直到件数上限或预算耗尽），纯函数返回步骤序列。
+- API（挂 `/api/v1/m16/merchant/...`）：
+  - `GET /m16/merchant/overview`：拉取 `M14Query(MerchantState)` 报价、`enabled`、当前金币、`currency_asset` 对应材料在背包的持有量、`pending` 标记。
+  - `POST /m16/merchant/run`：`{currency_asset?: String|null, reserve_amount?: i64>=0, max_count: 1..=20（默认 1）, max_unit_price?: i32（默认 1000000）, quotes?: 可选显式报价数组覆盖（测试/指定目标）, confirm_risk: true, expected_revision?}`。开关未开或 `confirm_risk!=true` 返回 400；仅本地离线角色；有未闭环 pending 返回 409；首次备份先于开会话；逐步重新核算预算、逐件独立备份并写 `runtime/m16-merchant-pending.json`（记录 `currency_asset`、`base_item_id`、货币前值、目标物品背包数量前值），投递一次 `M16MerchantBuy` 后外部快照核验目标 `asset` 背包数量增加 `>=1` 且对应货币减少 `>=1`（`currency_asset=None` 核验金币减少 `>=1`）才闭环删除继续下一件；非 Ok/超时先外部核验，未生效清 pending 停止、已生效清 pending 停止、不确定保留 pending 冻结。
+  - `POST /m16/merchant/pending/clear`：`{confirm_risk: true, intent_id}` 人工核对清除残留 pending。
+- 前端：“合成与拍卖”页 M16 区域新增“神秘商人自动购买”卡片（报价表、币种与保留预算输入、最大件数与单价上限、开关与风险确认、执行结果与 pending 处理）。真机验收并入 `pending-user.md` P-013（需已原生解锁神秘商人的本地角色或金币模式可买商品环境）。
+
 ## 7. 实施定稿参数（代码常量权威，D-051）
 
 - **`CommandKind` 编号**：`ArmM16 = 27`、`M16Query = 28`、`M16CraftRecipe = 29`、`M16EquipSkill = 30`（协议版本仍为 v4，`SHM_SIZE` 与布局偏移不变）。`M16Query` 的 `arg` 为 `M16QueryKind`（`CraftRecipes=1`、`AbilityBook=2`），`p0=offset`（0..=4096），`p1=limit`（1..=32），`p2/p3` 必须为 0，不走载荷区；`M16CraftRecipe` 与 `M16EquipSkill` 走 JSON 载荷区并严格拒绝未知字段与越界参数。

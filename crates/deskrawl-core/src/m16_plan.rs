@@ -272,6 +272,72 @@ pub fn plan_skill_preset(
     }
 }
 
+/// 神秘商人报价条目（供自动购买规划）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MerchantBuyQuote {
+    /// 商品基础资源名 `asset`（`baseItemId`）。
+    pub base_item_id: String,
+    /// 部位字符串。
+    #[serde(default)]
+    pub slot: String,
+    /// 报价单价。
+    pub price: i64,
+}
+
+/// 自动购买规划出的单件步骤。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MerchantBuyStep {
+    /// 商品基础资源名 `asset`。
+    pub base_item_id: String,
+    /// 部位字符串。
+    pub slot: String,
+    /// 规划时报价（执行时作为组件 `max_unit_price` 上限，防涨价多扣）。
+    pub quoted_price: i64,
+}
+
+/// 神秘商人单件自动购买预算规划（纯函数，保留线 + 单价上限 + 件数上限）。
+///
+/// 每轮从报价顺序中选第一个 `price > 0 && price <= max_unit_price && price <= 剩余可用预算` 的报价，
+/// 直到选满 `max_count` 或一轮内没有任何报价负担得起。
+#[must_use]
+pub fn plan_merchant_buy_steps(
+    quotes: &[MerchantBuyQuote],
+    budget: i64,
+    reserve: i64,
+    max_count: u32,
+    max_unit_price: i64,
+) -> Vec<MerchantBuyStep> {
+    let mut spendable = (budget.saturating_sub(reserve)).max(0);
+    let cap = max_count.clamp(1, 20);
+    let valid: Vec<&MerchantBuyQuote> = quotes
+        .iter()
+        .filter(|q| {
+            !q.base_item_id.is_empty()
+                && q.price > 0
+                && q.price <= max_unit_price
+                && q.base_item_id.len() <= 96
+        })
+        .collect();
+    let mut steps = Vec::new();
+    loop {
+        if steps.len() >= cap as usize {
+            break;
+        }
+        let Some(pick) = valid.iter().find(|q| q.price <= spendable) else {
+            break;
+        };
+        spendable -= pick.price;
+        steps.push(MerchantBuyStep {
+            base_item_id: pick.base_item_id.clone(),
+            slot: pick.slot.clone(),
+            quoted_price: pick.price,
+        });
+    }
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +489,31 @@ mod tests {
         }];
         let p3 = plan_skill_preset(10, &bad_dup, &abilities, &cur);
         assert_eq!(p3.status, "no_executable_preset");
+    }
+
+    #[test]
+    fn merchant_buy_steps_respect_reserve_unit_cap_and_count() {
+        let quotes: Vec<MerchantBuyQuote> = serde_json::from_value(json!([
+            {"base_item_id": "ItemA", "slot": "Head", "price": 300},
+            {"base_item_id": "ItemExpensive", "slot": "Chest", "price": 5000},
+            {"base_item_id": "ItemB", "slot": "Hands", "price": 200}
+        ]))
+        .unwrap();
+        // 预算 1000，保留 100 → 可用 900：先买 A(300)，再跳过 B? B 200 可买，再买 B(200)，再买 A(300)，花 800，剩 100 不够任何 → 3 步
+        let steps = plan_merchant_buy_steps(&quotes, 1000, 100, 10, 2000);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps.iter().map(|s| s.quoted_price).sum::<i64>(), 900);
+        assert!(steps.iter().all(|s| s.base_item_id != "ItemExpensive"));
+
+        // 件数上限 2 截断
+        assert_eq!(
+            plan_merchant_buy_steps(&quotes, 10_000, 0, 2, 2000).len(),
+            2
+        );
+        // 单价上限拒绝高价品但仍可买低价品
+        let only_b = plan_merchant_buy_steps(&quotes, 10_000, 0, 5, 250);
+        assert!(only_b.iter().all(|s| s.base_item_id == "ItemB"));
+        // 预算不足 → 空列表
+        assert!(plan_merchant_buy_steps(&quotes, 150, 0, 5, 2000).is_empty());
     }
 }

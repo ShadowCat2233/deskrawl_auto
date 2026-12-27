@@ -59,10 +59,11 @@ pub use app::{
     CubePendingRecord, Event, FarmQuery, INVENTORY_TTL, ItemOutcome, LoginPoll,
     M14_DEFAULT_CUBE_VERIFY_MS, M14_RISK_TEXT, M14AssetLite, M14BoxFuture, M14ListingLite,
     M14SellError, M14SellOutcome, M14SteamApi, M14WalletLite, M16_RISK_TEXT, M16CraftPendingRecord,
-    MAX_BATCH, MAX_STEAM_ITEMS, OperationRecord, OperationStatus, Persistence, QUOTE_TTL,
-    RECEIPT_SCHEMA, SaleItem, ShellStatus, StepView, StorageMoveSpec, TransferSpec, UpdateStatus,
-    WriteMode, WriteRequest, WriteSource, WriteTarget, new_operation_id, parse_direction,
-    parse_sale_items, parse_transfer_direction, parse_transfer_indices,
+    M16MerchantPendingRecord, MAX_BATCH, MAX_STEAM_ITEMS, MerchantBuyRunParams, OperationRecord,
+    OperationStatus, Persistence, QUOTE_TTL, RECEIPT_SCHEMA, SaleItem, ShellStatus, StepView,
+    StorageMoveSpec, TransferSpec, UpdateStatus, WriteMode, WriteRequest, WriteSource, WriteTarget,
+    new_operation_id, parse_direction, parse_sale_items, parse_transfer_direction,
+    parse_transfer_indices,
 };
 pub use backend::{
     ConnectInfo, Desktop, GameBackend, GameReader, open_in_explorer, runtime_types_of,

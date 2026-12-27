@@ -61,7 +61,8 @@ pub use block::{
 pub use command::{
     AuctionLocalRemoveParams, AuctionUploadParams, Command, CommandKind, CubeTransmuteParams,
     LifeSkillLearnParams, M14QueryKind, M16CraftParams, M16EquipSkillParams, M16IngredientSpec,
-    M16QueryKind, MoveDirection, Rarity, TalentAddPointParams, validate_map_id,
+    M16MerchantBuyParams, M16QueryKind, MoveDirection, Rarity, TalentAddPointParams,
+    validate_map_id,
 };
 pub use digest::{CODE_DIGEST_HEX_LEN, CODE_DIGEST_LEN, code_digest_hex};
 pub use error::{ActionsError, ProtoError};

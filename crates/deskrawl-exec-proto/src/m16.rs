@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::{
     ActionsFile, ClassRef, ExecutorEntry, MAX_FIELD_OFFSET, Reads, TYPE_BOOLEAN, TYPE_INT32,
-    str_problem, validate_adapter_id,
+    TYPE_VOID, str_problem, validate_adapter_id,
 };
 use crate::layout::PAYLOAD_MAX_JSON;
 use crate::managed::{ManagedFieldRead, ManagedMethodMode, ManagedSingleton};
@@ -36,11 +36,15 @@ pub enum M16MethodKey {
     AbilitySlotGet,
     /// 标准技能槽装配入口 `bgx`（`Dynamic` PlayerAbilityController，校验标签相容）。
     AbilitySlotEquip,
+    /// 商人单价纯计算 `hzw`（`Singleton` merchant_ui）。
+    MerchantUnitPrice,
+    /// 商人单件购买执行 `iae`（`Singleton` merchant_ui，固定 `count=1` 调用）。
+    MerchantBuyExecute,
 }
 
 impl M16MethodKey {
     /// 全部 7 个逻辑键。
-    pub const ALL: [M16MethodKey; 7] = [
+    pub const ALL: [M16MethodKey; 9] = [
         Self::CraftCanCraft,
         Self::CraftExecute,
         Self::AbilityByKey,
@@ -48,6 +52,8 @@ impl M16MethodKey {
         Self::AbilityLevel,
         Self::AbilitySlotGet,
         Self::AbilitySlotEquip,
+        Self::MerchantUnitPrice,
+        Self::MerchantBuyExecute,
     ];
 
     /// JSON 中的 snake_case 键名。
@@ -60,6 +66,8 @@ impl M16MethodKey {
             Self::AbilityLevel => "ability_level",
             Self::AbilitySlotGet => "ability_slot_get",
             Self::AbilitySlotEquip => "ability_slot_equip",
+            Self::MerchantUnitPrice => "merchant_unit_price",
+            Self::MerchantBuyExecute => "merchant_buy_execute",
         }
     }
 
@@ -72,24 +80,33 @@ impl M16MethodKey {
     pub fn mode(self) -> ManagedMethodMode {
         use ManagedMethodMode::{Dynamic, Singleton, Static};
         match self {
-            Self::CraftCanCraft | Self::CraftExecute => Static,
-            Self::AbilityByKey | Self::AbilityIsLearned | Self::AbilityLevel => Singleton,
+            Self::CraftCanCraft | Self::CraftExecute | Self::MerchantUnitPrice => Static,
             Self::AbilitySlotGet | Self::AbilitySlotEquip => Dynamic,
+            _ => Singleton,
         }
     }
 
     /// 固定声明类名（`craft_*` 宿主类名为混淆名，故为 `None`，由两键同类约束保证）。
     pub fn expected_class_name(self) -> Option<&'static str> {
         match self.mode() {
-            ManagedMethodMode::Singleton => Some(M16SingletonKey::AbilityBook.class_name()),
+            ManagedMethodMode::Singleton => self.singleton_key().map(|sk| sk.class_name()),
             ManagedMethodMode::Dynamic => Some("PlayerAbilityController"),
+            ManagedMethodMode::Static if self == M16MethodKey::MerchantUnitPrice => {
+                Some(M16SingletonKey::MerchantUi.class_name())
+            }
             ManagedMethodMode::Static => None,
         }
     }
 
     /// 预期使用的单例键（仅 `Singleton` 模式）。
     pub fn singleton_key(self) -> Option<M16SingletonKey> {
-        (self.mode() == ManagedMethodMode::Singleton).then_some(M16SingletonKey::AbilityBook)
+        match self {
+            Self::AbilityByKey | Self::AbilityIsLearned | Self::AbilityLevel => {
+                Some(M16SingletonKey::AbilityBook)
+            }
+            Self::MerchantBuyExecute => Some(M16SingletonKey::MerchantUi),
+            _ => None,
+        }
     }
 
     /// 预期参数类型全名列表。
@@ -101,6 +118,8 @@ impl M16MethodKey {
             Self::AbilityIsLearned | Self::AbilityLevel => &["AbilityData"],
             Self::AbilitySlotGet => &[I],
             Self::AbilitySlotEquip => &[I, "AbilityData"],
+            Self::MerchantUnitPrice => &["ItemData"],
+            Self::MerchantBuyExecute => &["ItemData", I],
         }
     }
 
@@ -110,7 +129,8 @@ impl M16MethodKey {
             Self::CraftCanCraft | Self::AbilityIsLearned | Self::AbilitySlotEquip => B,
             Self::CraftExecute => B,
             Self::AbilityByKey | Self::AbilitySlotGet => "AbilityData",
-            Self::AbilityLevel => I,
+            Self::AbilityLevel | Self::MerchantUnitPrice => I,
+            Self::MerchantBuyExecute => TYPE_VOID,
         }
     }
 }
@@ -124,11 +144,18 @@ pub enum M16SingletonKey {
     SaveSystem,
     /// `area_manager`（`GameAreaManager`）。
     AreaManager,
+    /// `merchant_ui`（`MerchantUI`）。
+    MerchantUi,
 }
 
 impl M16SingletonKey {
-    /// 全部 3 个单例键。
-    pub const ALL: [M16SingletonKey; 3] = [Self::AbilityBook, Self::SaveSystem, Self::AreaManager];
+    /// 全部 4 个单例键。
+    pub const ALL: [M16SingletonKey; 4] = [
+        Self::AbilityBook,
+        Self::SaveSystem,
+        Self::AreaManager,
+        Self::MerchantUi,
+    ];
 
     /// JSON 键名。
     pub fn as_str(self) -> &'static str {
@@ -136,6 +163,7 @@ impl M16SingletonKey {
             Self::AbilityBook => "ability_book",
             Self::SaveSystem => "save_system",
             Self::AreaManager => "area_manager",
+            Self::MerchantUi => "merchant_ui",
         }
     }
 
@@ -150,6 +178,7 @@ impl M16SingletonKey {
             Self::AbilityBook => "PlayerAbilityBook",
             Self::SaveSystem => "SaveSystem",
             Self::AreaManager => "GameAreaManager",
+            Self::MerchantUi => "MerchantUI",
         }
     }
 }
@@ -165,7 +194,7 @@ pub struct M16FieldSpec {
     pub value_type: Option<&'static str>,
 }
 
-const M16_FIELD_SPECS: [M16FieldSpec; 14] = [
+const M16_FIELD_SPECS: [M16FieldSpec; 15] = [
     M16FieldSpec {
         key: "recipe_ingredients",
         class_name: "RecipeData",
@@ -235,6 +264,11 @@ const M16_FIELD_SPECS: [M16FieldSpec; 14] = [
         key: "save_character_mode",
         class_name: "SaveSystem",
         value_type: None,
+    },
+    M16FieldSpec {
+        key: "mui_currency_item",
+        class_name: "MerchantUI",
+        value_type: Some("ItemData"),
     },
 ];
 
@@ -398,7 +432,10 @@ pub fn validate_m16(m: &M16Actions) -> Result<(), ActionsError> {
                 ),
             ));
         }
-        if key.mode() == ManagedMethodMode::Static {
+        if matches!(
+            key,
+            M16MethodKey::CraftCanCraft | M16MethodKey::CraftExecute
+        ) {
             if let Some(prev) = craft_class {
                 if prev != &entry.class {
                     return Err(m_err(
@@ -772,9 +809,9 @@ mod tests {
     #[test]
     fn m16_counts_and_validation() {
         let m = valid_m16();
-        assert_eq!(m.methods.len(), 7);
-        assert_eq!(m.singletons.len(), 3);
-        assert_eq!(m.fields.len(), 14);
+        assert_eq!(m.methods.len(), 9);
+        assert_eq!(m.singletons.len(), 4);
+        assert_eq!(m.fields.len(), 15);
         m.validate().unwrap();
 
         // Dynamic 条目不允许带 receiver

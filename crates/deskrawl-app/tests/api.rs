@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::{CHINESE, Harness, TempDir, signed_package, wait_until};
 
-const ENDPOINTS: [(&str, &str); 78] = [
+const ENDPOINTS: [(&str, &str); 81] = [
+    ("GET", "/api/v1/m16/merchant/overview"),
+    ("POST", "/api/v1/m16/merchant/run"),
+    ("POST", "/api/v1/m16/merchant/pending/clear"),
     ("GET", "/api/v1/m16/craft/recipes"),
     ("POST", "/api/v1/m16/craft/run"),
     ("POST", "/api/v1/m16/craft/pending/clear"),

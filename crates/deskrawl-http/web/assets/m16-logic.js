@@ -5,6 +5,7 @@ export const M16_RISK_TEXT =
 
 export const M16_SWITCH_LABELS = {
   gem_recipe_enabled: "启用宝石 10 合 1 制作（gem_recipe_enabled）",
+  merchant_buy_enabled: "启用神秘商人自动购买（merchant_buy_enabled）",
   skill_preset_enabled: "启用技能预设切换（skill_preset_enabled）",
   skill_auto_preset_enabled: "按解锁等级自动切换技能（skill_auto_preset_enabled）",
   confirm_auto: "允许后台自动执行技能切换（confirm_auto）",
@@ -47,6 +48,25 @@ export function gemCraftCanSubmit({ overview, selectedOutput, times, confirmChec
   if (plan && plan.executable === false) {
     return { ok: false, reason: `当前计划不可执行：${plan.reason || "材料/金币不足"}` };
   }
+  return { ok: true, reason: "" };
+}
+
+/** 神秘商人自动购买执行可提交判定。 */
+export function merchantRunCanSubmit({ overview, confirmChecked, maxCount, maxUnitPrice, running = false }) {
+  if (running) return { ok: false, reason: "正在执行中，请稍候" };
+  if (!overview) return { ok: false, reason: "尚未读取商人报价状态" };
+  if (!overview.enabled) return { ok: false, reason: "请先开启神秘商人自动购买开关" };
+  if (overview.pending) return { ok: false, reason: "存在未闭环购买标记（pending），请先核验处理" };
+  const n = Number(maxCount);
+  if (!Number.isInteger(n) || n < 1 || n > 20) return { ok: false, reason: "购买件数须为 1–20 的整数" };
+  const p = Number(maxUnitPrice);
+  if (!Number.isInteger(p) || p < 1 || p > 10_000_000) return { ok: false, reason: "单价上限须为 1–10000000 的整数" };
+  if (!confirmChecked) return { ok: false, reason: "请先勾选风险确认" };
+  if (!Array.isArray(overview.quotes) || overview.quotes.length === 0) {
+    return { ok: false, reason: "当前没有可用报价（实时库存为空或查询失败），无法自动购买" };
+  }
+  const affordable = overview.quotes.some((q) => Number(q.price) > 0 && Number(q.price) <= p);
+  if (!affordable) return { ok: false, reason: "所有报价均超过单价上限" };
   return { ok: true, reason: "" };
 }
 

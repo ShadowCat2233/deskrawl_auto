@@ -83,6 +83,8 @@ pub struct Settings {
 pub struct M16Settings {
     /// 宝石 10 合 1 制作写功能开关（默认 `false`）。
     pub gem_recipe_enabled: bool,
+    /// 神秘商人自动购买写功能开关（默认 `false`）。
+    pub merchant_buy_enabled: bool,
     /// 手动技能预设切换写功能开关（默认 `false`）。
     pub skill_preset_enabled: bool,
     /// 后台按解锁等级自动切换开关（默认 `false`；仅在 `confirm_auto` 同时为 true 时生效）。
@@ -681,6 +683,7 @@ mod tests {
                 },
                 "m16": {
                     "gem_recipe_enabled": false,
+                    "merchant_buy_enabled": false,
                     "skill_preset_enabled": false,
                     "skill_auto_preset_enabled": false,
                     "confirm_auto": false,

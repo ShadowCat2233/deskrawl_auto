@@ -501,6 +501,641 @@ fn run() -> Result<(), BoxError> {
             }
             println!("共 {hits} 处直接调用");
         }
+        "fn-asm" => {
+            let va: u64 = u64::from_str_radix(
+                args.get(1)
+                    .ok_or("fn-asm 需要 VA")?
+                    .trim_start_matches("0x"),
+                16,
+            )?;
+            let md = model.metadata();
+            let pe = model.pe();
+            let iname = "Assembly-CSharp.dll";
+            let mut all_vas: Vec<u64> = Vec::new();
+            let mut by_va: std::collections::HashMap<u64, String> =
+                std::collections::HashMap::new();
+            let mut ptr_list: Vec<(u64, u32)> = Vec::new();
+            for img in md.images() {
+                let Ok(n) = md.string(img.name_index) else {
+                    continue;
+                };
+                if n != iname {
+                    continue;
+                }
+                let Some(s) = img.type_start else { continue };
+                let mut total = 0u64;
+                for t in s..s + img.type_count {
+                    total += md.method_range(t)?.len() as u64;
+                }
+                let module = find_codegen_module(pe, n, total)?;
+                let ptrs = pe.u64_at_va(module + 16, "Il2CppCodeGenModule")?;
+                for t in s..s + img.type_count {
+                    let full = md.type_full_name(t).unwrap_or_default();
+                    for g in md.method_range(t)? {
+                        let mdef = md.method(g)?;
+                        let tok = mdef.token;
+                        let rid = u64::from(tok & 0x00FF_FFFF);
+                        if rid == 0 {
+                            continue;
+                        }
+                        if let Ok(mva) = pe.u64_at_va(ptrs + 8 * (rid - 1), "方法指针")
+                            && (0x180000000..0x190000000).contains(&mva)
+                        {
+                            all_vas.push(mva);
+                            ptr_list.push((mva, tok));
+                        }
+                        let _ = full;
+                    }
+                }
+            }
+            // 映射 token -> 名字（只建一次）
+            let mut token_name: std::collections::HashMap<u32, String> =
+                std::collections::HashMap::new();
+            for img in md.images() {
+                let Ok(n) = md.string(img.name_index) else {
+                    continue;
+                };
+                if n != iname {
+                    continue;
+                }
+                let Some(s) = img.type_start else { continue };
+                for t in s..s + img.type_count {
+                    let full = md.type_full_name(t).unwrap_or_default();
+                    for g in md.method_range(t)? {
+                        let mdef = md.method(g)?;
+                        let mname = md.string(mdef.name_index).unwrap_or_default();
+                        token_name.entry(mdef.token).or_insert_with(|| {
+                            format!("{full}::{mname}(p{})", mdef.parameter_count)
+                        });
+                    }
+                }
+            }
+            for (mva, tok) in &ptr_list {
+                if let Some(n) = token_name.get(tok) {
+                    by_va.entry(*mva).or_insert_with(|| n.clone());
+                }
+            }
+            all_vas.sort_unstable();
+            all_vas.dedup();
+            let mut sorted = all_vas;
+            sorted.sort_unstable();
+            let pos = sorted
+                .binary_search(&va)
+                .map_err(|_| "VA 不在方法指针表中")?;
+            let end = sorted
+                .get(pos + 1)
+                .copied()
+                .unwrap_or(va + 2048)
+                .min(va + 32768);
+            let len = (end - va) as u64;
+            let bytes = pe.read_va(va, len, "函数体")?;
+            let mut dec = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+            while dec.can_decode() {
+                let ins = dec.decode();
+                if ins.ip() >= end {
+                    break;
+                }
+                let mut text = format!(
+                    "{:x}  {:<8}",
+                    ins.ip(),
+                    format!("{:?}", ins.mnemonic()).to_lowercase()
+                );
+                for i in 0..ins.op_count() {
+                    if i > 0 {
+                        text.push_str(", ");
+                    }
+                    text.push_str(&fmt_operand(&ins, i));
+                }
+                if (ins.mnemonic() == iced_x86::Mnemonic::Call
+                    || ins.mnemonic() == iced_x86::Mnemonic::Jmp)
+                    && ins.op_count() > 0
+                    && ins.op_kind(0) == OpKind::NearBranch64
+                {
+                    let target = ins.near_branch_target();
+                    if let Some(name) = by_va.get(&target) {
+                        text.push_str(&format!("  ; -> {name}"));
+                    }
+                } else if ins.op_kind(1) == OpKind::Memory
+                    && ins.memory_base() == iced_x86::Register::RIP
+                {
+                    let addr = ins.ip_rel_memory_address();
+                    if let Ok(ptr) = pe.u64_at_va(addr, "lit") {
+                        if let Some(s) = read_il2cpp_str(pe, ptr) {
+                            text.push_str(&format!("  ; LIT {s:?}"));
+                        } else if ptr & 0xe000_0000 == 0xa000_0000 {
+                            let idx = ((ptr & 0x1fff_ffff) >> 1) as u32;
+                            if let Ok(s) = md.string_literal(idx) {
+                                text.push_str(&format!("  ; LIT {s:?}"));
+                            }
+                        }
+                    }
+                }
+                println!("{text}");
+            }
+        }
+        "type-byval" => {
+            let b: u32 = args.get(1).ok_or("byval")?.parse()?;
+            for idx in 0..model.type_count() {
+                let td = model.metadata().type_definition(idx)?;
+                if td.byval_type == Some(b) {
+                    println!(
+                        "type_index={idx} full={}",
+                        model.metadata().type_full_name(idx)?
+                    );
+                }
+            }
+        }
+        "type-slot-xref" => {
+            let type_name = args.get(1).ok_or("需要类名")?;
+            let filter_disp: Option<i64> = args
+                .get(2)
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .map(i64::from);
+            let md = model.metadata();
+            let pe = model.pe();
+            let mut byvals: Vec<u32> = Vec::new();
+            for img in md.images() {
+                if md.string(img.name_index).ok() != Some("Assembly-CSharp.dll") {
+                    continue;
+                }
+                let Some(s) = img.type_start else { continue };
+                for t in s..s + img.type_count {
+                    if md.type_full_name(t).ok().as_deref() == Some(type_name)
+                        && let Some(b) = md.type_definition(t)?.byval_type
+                    {
+                        byvals.push(b);
+                    }
+                }
+            }
+            let target_vals: std::collections::BTreeSet<u64> = byvals
+                .iter()
+                .flat_map(|b| {
+                    // (1<<29) | (byval<<1) | 1
+                    let v1 = 0x2000_0000u32 | (*b << 1) | 1;
+                    [v1 as u64, 0x2000_0000u64 | (*b as u64)]
+                })
+                .collect();
+            let mut slot_vas = std::collections::BTreeSet::new();
+            for sec in pe.sections().iter().filter(|s| s.is_initialized_data()) {
+                let len = u64::from(sec.raw_size.min(sec.virtual_size));
+                let Ok(data) = pe.read_rva(sec.virtual_address, len, "data") else {
+                    continue;
+                };
+                for (i, chunk) in data.as_chunks::<8>().0.iter().enumerate() {
+                    let v = u64::from_le_bytes(*chunk);
+                    if target_vals.contains(&v) {
+                        slot_vas.insert(
+                            pe.image_base() + u64::from(sec.virtual_address) + 8 * i as u64,
+                        );
+                    }
+                }
+            }
+            // 全程序方法 VA 映射
+            let mut label_by_va: std::collections::HashMap<u64, String> = Default::default();
+            let mut all_vas = Vec::new();
+            for img in md.images() {
+                let Ok(n) = md.string(img.name_index) else {
+                    continue;
+                };
+                if n != "Assembly-CSharp.dll" {
+                    continue;
+                }
+                let Some(s) = img.type_start else { continue };
+                let mut total = 0u64;
+                for t in s..s + img.type_count {
+                    total += md.method_range(t)?.len() as u64;
+                }
+                let module = find_codegen_module(pe, n, total)?;
+                let ptrs = pe.u64_at_va(module + 16, "ptrs")?;
+                for t in s..s + img.type_count {
+                    let full = md.type_full_name(t).unwrap_or_default();
+                    for g in md.method_range(t)? {
+                        let mdef = md.method(g)?;
+                        let tok = mdef.token;
+                        let rid = u64::from(tok & 0x00FF_FFFF);
+                        if rid == 0 {
+                            continue;
+                        }
+                        if let Ok(mva) = pe.u64_at_va(ptrs + 8 * (rid - 1), "ptr")
+                            && (0x180000000..0x190000000).contains(&mva)
+                        {
+                            all_vas.push(mva);
+                            label_by_va.entry(mva).or_insert_with(|| {
+                                format!(
+                                    "{tok:#x} {full}::{}",
+                                    md.string(mdef.name_index).unwrap_or_default()
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+            all_vas.sort_unstable();
+            all_vas.dedup();
+            let mut candidate_vas: std::collections::BTreeSet<u64> = Default::default();
+            for sec in pe
+                .sections()
+                .iter()
+                .filter(|s| s.characteristics & 0x2000_0000 != 0)
+            {
+                let base = pe.image_base() + u64::from(sec.virtual_address);
+                let len = u64::from(sec.raw_size.min(sec.virtual_size));
+                let Ok(data) = pe.read_rva(sec.virtual_address, len, "text") else {
+                    continue;
+                };
+                for i in 0..data.len().saturating_sub(8) {
+                    if (data[i] != 0x48 && data[i] != 0x4c)
+                        || data[i + 1] != 0x8d
+                        || (data[i + 2] & 0xc7) != 0x05
+                    {
+                        continue;
+                    }
+                    let disp =
+                        i32::from_le_bytes([data[i + 3], data[i + 4], data[i + 5], data[i + 6]])
+                            as i64;
+                    let target = (base + i as u64 + 7).wrapping_add(disp as u64);
+                    if slot_vas.contains(&target) {
+                        let ip = base + i as u64;
+                        if let Err(k) = all_vas.binary_search(&ip)
+                            && k > 0
+                        {
+                            let owner = all_vas[k - 1];
+                            if ip - owner < 32_768 {
+                                candidate_vas.insert(owner);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut hits: std::collections::BTreeMap<u64, bool> = Default::default();
+            for owner in candidate_vas {
+                let mut keep = true;
+                if let Some(fd) = filter_disp {
+                    let pos = all_vas.binary_search(&owner).unwrap_or(0);
+                    let end = all_vas
+                        .get(pos + 1)
+                        .copied()
+                        .unwrap_or(owner + 4096)
+                        .min(owner + 32768);
+                    let bytes = pe.read_va(owner, end - owner, "code").unwrap_or_default();
+                    let mut dec = Decoder::with_ip(64, bytes, owner, DecoderOptions::NONE);
+                    let mut found = false;
+                    while dec.can_decode() {
+                        let ins = dec.decode();
+                        if ins.ip() >= end {
+                            break;
+                        }
+                        for k in 0..ins.op_count() {
+                            if ins.op_kind(k) == OpKind::Memory
+                                && ins.memory_displacement64() == (fd as u64)
+                                && ins.memory_base() != iced_x86::Register::RIP
+                            {
+                                found = true;
+                            }
+                        }
+                    }
+                    keep = found;
+                }
+                if keep {
+                    hits.insert(owner, true);
+                }
+            }
+            for va in hits.keys() {
+                if let Some(l) = label_by_va.get(va) {
+                    println!("VA={va:#x} {l}");
+                }
+            }
+        }
+        "field-users" => {
+            // 用法: field-users <outer_off_hex> <inner_off_hex> [require_call_substr]
+            let outer =
+                u32::from_str_radix(args.get(1).ok_or("outer off")?.trim_start_matches("0x"), 16)?;
+            let inner =
+                u32::from_str_radix(args.get(2).ok_or("inner off")?.trim_start_matches("0x"), 16)?;
+            let md = model.metadata();
+            let pe = model.pe();
+            let mut methods: Vec<(u64, u64, String)> = Vec::new();
+            for img in md.images() {
+                let Ok(n) = md.string(img.name_index) else {
+                    continue;
+                };
+                if n != "Assembly-CSharp.dll" {
+                    continue;
+                }
+                let Some(s) = img.type_start else { continue };
+                for t in s..s + img.type_count {
+                    let full = md.type_full_name(t).unwrap_or_default();
+                    for g in md.method_range(t)? {
+                        let mdef = md.method(g)?;
+                        let tok = mdef.token;
+                        let rid = u64::from(tok & 0x00FF_FFFF);
+                        if rid == 0 {
+                            continue;
+                        }
+                        // 存 token 与 label，稍后统一从 codegen module 取 VA
+                        methods.push((
+                            tok as u64,
+                            rid,
+                            format!("{full}::{}", md.string(mdef.name_index).unwrap_or_default()),
+                        ));
+                    }
+                }
+            }
+            // 取 VA
+            let mut start = 0u32;
+            let mut end = 0u32;
+            for img in md.images() {
+                if md.string(img.name_index).ok() == Some("Assembly-CSharp.dll") {
+                    start = img.type_start.unwrap_or(0);
+                    end = start + img.type_count;
+                }
+            }
+            let mut total = 0u64;
+            for t in start..end {
+                total += md.method_range(t)?.len() as u64;
+            }
+            let module = find_codegen_module(pe, "Assembly-CSharp.dll", total)?;
+            let ptrs = pe.u64_at_va(module + 16, "ptrs")?;
+            let mut va_items: Vec<(u64, String)> = Vec::new();
+            for (tok, rid, label) in &methods {
+                if let Ok(mva) = pe.u64_at_va(ptrs + 8 * (*rid - 1), "ptr")
+                    && (0x180000000..0x190000000).contains(&mva)
+                {
+                    va_items.push((mva, format!("{tok:#x} {label}")));
+                }
+            }
+            let mut all_vas: Vec<u64> = va_items.iter().map(|x| x.0).collect();
+            all_vas.sort_unstable();
+            all_vas.dedup();
+            let label_of: std::collections::HashMap<u64, &str> =
+                va_items.iter().map(|(v, l)| (*v, l.as_str())).collect();
+            let mut seen: std::collections::BTreeSet<u64> = Default::default();
+            for sec in pe
+                .sections()
+                .iter()
+                .filter(|s| s.characteristics & 0x2000_0000 != 0)
+            {
+                let base = pe.image_base() + u64::from(sec.virtual_address);
+                let len = u64::from(sec.raw_size.min(sec.virtual_size));
+                let Ok(data) = pe.read_rva(sec.virtual_address, len, "text") else {
+                    continue;
+                };
+                let mut i = 0usize;
+                while i + 8 <= data.len() {
+                    let ip = base + i as u64;
+                    // 只在函数起始或指令附近扫描：直接用简单字节模式匹配 disp32 的 mov/lea 读
+                    // 匹配 modrm mod=01 (disp8) 或 mod=10 (disp32)，位移等于 outer
+                    let is_mov = (data[i] >= 0x48 && data[i] <= 0x4f)
+                        && (data[i + 1] == 0x8b || data[i + 1] == 0x89);
+                    if is_mov {
+                        let modrm = data[i + 2];
+                        let mod_bits = modrm >> 6;
+                        let disp_pos = i + 3 + if (modrm & 7) == 4 { 1 } else { 0 };
+                        let mut disp_val: i64 = -1;
+                        if mod_bits == 1 && disp_pos < data.len() {
+                            disp_val = i64::from(data[disp_pos] as i8);
+                        } else if mod_bits == 2 && disp_pos + 4 <= data.len() {
+                            disp_val = i64::from(i32::from_le_bytes([
+                                data[disp_pos],
+                                data[disp_pos + 1],
+                                data[disp_pos + 2],
+                                data[disp_pos + 3],
+                            ]));
+                        }
+                        if disp_val == i64::from(outer) {
+                            let window = &data[i..(i + 256).min(data.len())];
+                            let mut found_inner = false;
+                            for k in 0..window.len().saturating_sub(7) {
+                                if window[k] >= 0x48
+                                    && window[k] <= 0x4f
+                                    && (window[k + 1] == 0x8b
+                                        || window[k + 1] == 0x89
+                                        || window[k + 1] == 0x8d)
+                                {
+                                    let mb = window[k + 2] >> 6;
+                                    if mb == 1 && (window[k + 3] as i8) as i64 == i64::from(inner) {
+                                        found_inner = true;
+                                        break;
+                                    }
+                                    if mb == 2
+                                        && i32::from_le_bytes([
+                                            window[k + 3],
+                                            window[k + 4],
+                                            window[k + 5],
+                                            window[k + 6],
+                                        ]) as i64
+                                            == i64::from(inner)
+                                    {
+                                        found_inner = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if found_inner
+                                && let Err(pos) = all_vas.binary_search(&ip)
+                                && pos > 0
+                            {
+                                let owner = all_vas[pos - 1];
+                                if ip - owner < 32_768 {
+                                    seen.insert(owner);
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            for va in seen {
+                if let Some(l) = label_of.get(&va) {
+                    println!("VA={va:#x} {l}");
+                }
+            }
+        }
+        "type-strings" => {
+            let filter = args
+                .get(1)
+                .ok_or("type-strings 需要类名")?
+                .to_ascii_lowercase();
+            let md = model.metadata();
+            let pe = model.pe();
+            // 收集目标类型的方法 (va, token, label)
+            let mut methods: Vec<(u64, u32, String)> = Vec::new();
+            for img in md.images() {
+                let Ok(n) = md.string(img.name_index) else {
+                    continue;
+                };
+                if n != "Assembly-CSharp.dll" {
+                    continue;
+                }
+                let Some(s) = img.type_start else { continue };
+                let mut total = 0u64;
+                for t in s..s + img.type_count {
+                    total += md.method_range(t)?.len() as u64;
+                }
+                let Ok(module) = find_codegen_module(pe, n, total) else {
+                    continue;
+                };
+                let Ok(ptrs) = pe.u64_at_va(module + 16, "Il2CppCodeGenModule") else {
+                    continue;
+                };
+                for t in s..s + img.type_count {
+                    let full = md.type_full_name(t).unwrap_or_default();
+                    if full.to_ascii_lowercase() != filter
+                        && !full
+                            .to_ascii_lowercase()
+                            .starts_with(&(filter.clone() + "+"))
+                    {
+                        continue;
+                    }
+                    for g in md.method_range(t)? {
+                        let mdef = md.method(g)?;
+                        let tok = mdef.token;
+                        let rid = u64::from(tok & 0x00FF_FFFF);
+                        if rid == 0 {
+                            continue;
+                        }
+                        if let Ok(mva) = pe.u64_at_va(ptrs + 8 * (rid - 1), "ptr")
+                            && (0x180000000..0x190000000).contains(&mva)
+                        {
+                            let mname = md.string(mdef.name_index).unwrap_or_default();
+                            methods.push((
+                                mva,
+                                tok,
+                                format!("{full}::{mname} ({})", mdef.parameter_count),
+                            ));
+                        }
+                    }
+                }
+            }
+            // 全 .text 一次扫描 RIP 相对 lea；切分点使用全部镜像的方法指针 VA 全集，避免跨方法串区间
+            methods.sort_by_key(|m| m.0);
+            let mut starts: Vec<u64> = Vec::new();
+            for img in md.images() {
+                let Ok(n) = md.string(img.name_index) else {
+                    continue;
+                };
+                let Some(s) = img.type_start else { continue };
+                let mut total = 0u64;
+                for t in s..s + img.type_count {
+                    total += md.method_range(t)?.len() as u64;
+                }
+                if total == 0 {
+                    continue;
+                }
+                let Ok(module) = find_codegen_module(pe, n, total) else {
+                    continue;
+                };
+                let Ok(ptrs) = pe.u64_at_va(module + 16, "ptrs") else {
+                    continue;
+                };
+                for i in 0..total {
+                    if let Ok(mva) = pe.u64_at_va(ptrs + 8 * i, "ptr")
+                        && (0x180000000..0x190000000).contains(&mva)
+                    {
+                        starts.push(mva);
+                    }
+                }
+            }
+            starts.sort_unstable();
+            starts.dedup();
+            let va_to_idx: std::collections::HashMap<u64, usize> =
+                methods.iter().enumerate().map(|(i, m)| (m.0, i)).collect();
+            let mut lits_per: std::collections::BTreeMap<
+                usize,
+                std::collections::BTreeSet<String>,
+            > = std::collections::BTreeMap::new();
+            for sec in pe
+                .sections()
+                .iter()
+                .filter(|s| s.characteristics & 0x2000_0000 != 0)
+            {
+                let base = pe.image_base() + u64::from(sec.virtual_address);
+                let len = u64::from(sec.raw_size.min(sec.virtual_size));
+                let Ok(data) = pe.read_rva(sec.virtual_address, len, "text") else {
+                    continue;
+                };
+                for i in 0..data.len().saturating_sub(8) {
+                    if (data[i] != 0x48 && data[i] != 0x4c)
+                        || data[i + 1] != 0x8d
+                        || (data[i + 2] & 0xc7) != 0x05
+                    {
+                        continue;
+                    }
+                    let disp =
+                        i32::from_le_bytes([data[i + 3], data[i + 4], data[i + 5], data[i + 6]])
+                            as i64;
+                    let target = (base + i as u64 + 7).wrapping_add(disp as u64);
+                    let Ok(ptr) = pe.u64_at_va(target, "lit") else {
+                        continue;
+                    };
+                    let text = read_il2cpp_str(pe, ptr).or_else(|| {
+                        if (ptr >> 29) == 5 && ptr & 1 == 1 {
+                            md.string_literal(((ptr & 0x1fff_ffff) >> 1) as u32).ok()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(t) = text {
+                        let ip = base + i as u64;
+                        if let Err(k) = starts.binary_search(&ip)
+                            && k > 0
+                        {
+                            let owner_va = starts[k - 1];
+                            if ip - owner_va < 65_536
+                                && let Some(&mi) = va_to_idx.get(&owner_va)
+                            {
+                                lits_per.entry(mi).or_default().insert(t);
+                            }
+                        }
+                    }
+                }
+            }
+            for (mi, set) in lits_per {
+                let (mva, tok, label) = &methods[mi];
+                println!(
+                    "{tok:#x} {label} VA={mva:#x} lits={:?}",
+                    set.iter()
+                        .map(|s| s.chars().take(90).collect::<String>())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        "method-map" => {
+            let out_path = args.get(1).ok_or("method-map 需要输出路径")?;
+            let mut out = String::new();
+            for img in model.metadata().images() {
+                let iname = model.metadata().string(img.name_index)?;
+                if iname != "Assembly-CSharp.dll" {
+                    continue;
+                }
+                let Some(start) = img.type_start else {
+                    continue;
+                };
+                let mut count = 0u64;
+                for t in start..start + img.type_count {
+                    count += model.metadata().method_range(t)?.len() as u64;
+                }
+                let module = find_codegen_module(model.pe(), iname, count)?;
+                let ptrs = model.pe().u64_at_va(module + 16, "Il2CppCodeGenModule")?;
+                for t in start..start + img.type_count {
+                    let full = model.metadata().type_full_name(t)?;
+                    for g in model.metadata().method_range(t)? {
+                        let mdef = model.metadata().method(g)?;
+                        let tok = mdef.token;
+                        let rid = u64::from(tok & 0x00FF_FFFF);
+                        if rid == 0 {
+                            continue;
+                        }
+                        let va = model.pe().u64_at_va(ptrs + 8 * (rid - 1), "方法指针")?;
+                        let mname = model.metadata().string(mdef.name_index)?;
+                        let pc = mdef.parameter_count;
+                        out.push_str(&format!("{va:#x}\t{tok:#x}\t{full}::{mname}\t{pc}\n"));
+                    }
+                }
+            }
+            std::fs::write(out_path, out)?;
+            println!("已写入方法指针映射");
+        }
         "va-of" => {
             let tsub = args
                 .get(1)

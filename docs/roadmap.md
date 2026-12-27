@@ -25,6 +25,7 @@
 
 | M15 | 对照原工具 v2.0.2 的功能对齐批次（差距清单驱动）：解锁/导出/筛选/监控/台账、合成高级选项、适配自动检查与回退、宝箱满回城与首领难度、自动整理与预设、Steam 改价重挂、观星、手动上架自动取回、词条组合规则体系（`affix-combo-spec.md`） | 词条组合规范、core/app/Node/HTTP 集成测试全绿；其余实机与 Steam 验收按需交维护者 | 进行中（词条组合及上述对齐批次代码已合入；④ 技能配置自动切换与 ⑤ 宝石 10 合 1 已由 M16 独立段实施，真机验收见 P-012） |
 | M16 | 宝石 10 合 1 原生制作（独立 `RecipeData` 制作系统 `fb::dij`）与战斗技能预设切换（`PlayerAbilityBook` / `PlayerAbilityController` `bgx`）：独立 `actions.json.m16`（7/3/14）、独立 `ArmM16` 槽与 `CommandKind` 27–30、内容签名定位配方、技能等级/已学双门禁、逐步备份与 pending 闭环核验不重发、后台可选按等级自动切换 | 7 个 `/api/v1/m16/*` 接口、`settings.m16` 默认全关；core/proto/game/executor/app/Node/HTTP 离线测试全绿 | 代码与离线门禁完成；实机验收待 P-012 |
+| M16b | 神秘商人自动购买（D-052 撤销 D-041 `plan_only` 限制）：`M16Actions` 扩至 9/4/15，原生 `hzw` 单价计算 + `iae(item,1)` 单件购买（禁十连/随机盲赌）、`qtx` 货币上下文防错扣门禁、`plan_merchant_buy_steps` 预算保留线规划、逐件备份与 `m16-merchant-pending.json` 核验不重发 | 3 个 `/api/v1/m16/merchant/*` 接口（共 10 个 M16 接口）、`merchant_buy_enabled` 默认关闭、前端神秘商人卡片与 Node 测试 | 代码与离线门禁完成；本地角色真机验收待 P-013（在线角色原生 `iae` 拒绝，不开放） |
 
 > 遵循 D-007，路线图**不包含**任何修改系统 hosts、安装本地自签证书或本机 443 代理的功能。
 

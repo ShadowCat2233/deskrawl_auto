@@ -41,7 +41,9 @@ pub use m14b::{
     M14AssetLite, M14BoxFuture, M14ListingLite, M14SellError, M14SellOutcome, M14SteamApi,
     M14WalletLite,
 };
-pub use m16::{M16_RISK_TEXT, M16CraftPendingRecord};
+pub use m16::{
+    M16_RISK_TEXT, M16CraftPendingRecord, M16MerchantPendingRecord, MerchantBuyRunParams,
+};
 mod managed;
 mod native;
 pub(crate) mod parity;

@@ -228,7 +228,7 @@ fn build_method_entry(
     view: &dyn ManagedView,
     m: &MethodDesc,
     key: M16MethodKey,
-    ability_singleton: &ManagedSingleton,
+    singletons: &[ManagedSingleton],
 ) -> Result<ExecutorEntry, ManagedEntriesError> {
     let cls_desc = view
         .types()
@@ -241,12 +241,19 @@ fn build_method_entry(
     let receiver = match key.mode() {
         ManagedMethodMode::Static | ManagedMethodMode::Dynamic => None,
         ManagedMethodMode::Singleton => {
-            if m.class != ability_singleton.class {
+            let sk = key
+                .singleton_key()
+                .ok_or(ManagedEntriesError::Class { rule: key.as_str() })?;
+            let s = singletons
+                .iter()
+                .find(|s| s.key == sk.as_str())
+                .ok_or(ManagedEntriesError::NotFound { rule: key.as_str() })?;
+            if m.class != s.class {
                 return Err(ManagedEntriesError::Class { rule: key.as_str() });
             }
             Some(ReceiverRef {
                 class: m.class.clone(),
-                static_field: ability_singleton.static_field.clone(),
+                static_field: s.static_field.clone(),
             })
         }
     };
@@ -546,7 +553,13 @@ fn build_fields(view: &dyn ManagedView) -> Result<Vec<ManagedFieldRead>, Managed
         })?,
     );
 
-    let mut out = Vec::with_capacity(14);
+    let mui_cls = find_class(view, "MerchantUI 面板类", "MerchantUI")?;
+    map.insert(
+        "mui_currency_item".to_owned(),
+        typed_field_unique(view, mui_cls, "ItemData", "mui_currency_item")?,
+    );
+
+    let mut out = Vec::with_capacity(15);
     for spec in m16_field_specs() {
         out.push(map.remove(spec.key).ok_or(ManagedEntriesError::NotFound {
             rule: "M16 字段汇总缺失",
@@ -611,13 +624,19 @@ pub(crate) fn discover_m16_with(
         });
     }
 
+    // 神秘商人购买：MerchantUI 上唯一 (ItemData)->Int32 单价计算与 (ItemData,Int32)->Void 购买执行。
+    let mui_cls = find_class(view, "MerchantUI 面板类", "MerchantUI")?;
+    let unit_price = find_method_rt(view, "merchant_unit_price", mui_cls, &["ItemData"], I, true)?;
+    let buy_execute = find_method_rt(
+        view,
+        "merchant_buy_execute",
+        mui_cls,
+        &["ItemData", I],
+        "System.Void",
+        false,
+    )?;
+
     let singletons = build_singletons(view)?;
-    let ability_singleton = singletons
-        .iter()
-        .find(|s| s.key == M16SingletonKey::AbilityBook.as_str())
-        .ok_or(ManagedEntriesError::NotFound {
-            rule: "ability_book 单例",
-        })?;
 
     let resolved = [
         (M16MethodKey::CraftCanCraft, can_craft),
@@ -627,10 +646,12 @@ pub(crate) fn discover_m16_with(
         (M16MethodKey::AbilityLevel, level),
         (M16MethodKey::AbilitySlotGet, slot_get),
         (M16MethodKey::AbilitySlotEquip, slot_equip),
+        (M16MethodKey::MerchantUnitPrice, unit_price),
+        (M16MethodKey::MerchantBuyExecute, buy_execute),
     ];
     let mut methods = Vec::with_capacity(M16MethodKey::ALL.len());
     for (key, m) in resolved {
-        methods.push(build_method_entry(view, m, key, ability_singleton)?);
+        methods.push(build_method_entry(view, m, key, &singletons)?);
     }
     let fields = build_fields(view)?;
 
@@ -715,9 +736,9 @@ mod tests {
         let install = crate::GameInstall::from_dir(&dir).expect("游戏安装目录有效");
         let model = crate::GameModel::load(&install).expect("GameModel 加载成功");
         let m16 = super::discover_m16_actions(&model).expect("M16 7/3/14 全部唯一识别");
-        assert_eq!(m16.methods.len(), 7);
-        assert_eq!(m16.singletons.len(), 3);
-        assert_eq!(m16.fields.len(), 14);
+        assert_eq!(m16.methods.len(), 9);
+        assert_eq!(m16.singletons.len(), 4);
+        assert_eq!(m16.fields.len(), 15);
         m16.validate().expect("M16 离线校验通过");
 
         for key in deskrawl_exec_proto::M16MethodKey::ALL {

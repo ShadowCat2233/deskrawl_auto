@@ -308,7 +308,7 @@ fn every_reserved_byte_must_be_zero() {
 
 #[test]
 fn unknown_kind_is_rejected() {
-    for kind in [31u32, 255, u32::MAX] {
+    for kind in [32u32, 255, u32::MAX] {
         let mut buf = requested(Command::Probe);
         put_u32(&mut buf, OFF_KIND, kind);
         assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownKind(kind)));
@@ -815,5 +815,5 @@ fn m16_commands_roundtrip_and_validate() {
         let k = deskrawl_exec_proto::CommandKind::from_code(code).unwrap();
         assert_eq!(k.code(), code);
     }
-    assert!(deskrawl_exec_proto::CommandKind::from_code(31).is_none());
+    assert!(deskrawl_exec_proto::CommandKind::from_code(32).is_none());
 }

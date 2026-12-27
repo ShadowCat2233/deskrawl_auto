@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use deskrawl_core::ContainerKind;
 use deskrawl_core::m16_plan::{
-    AbilityStateView, CraftIngredientView, CraftRecipeView, GemRecipePlanInput, plan_gem_recipe,
-    plan_skill_preset,
+    AbilityStateView, CraftIngredientView, CraftRecipeView, GemRecipePlanInput, MerchantBuyQuote,
+    MerchantBuyStep, plan_gem_recipe, plan_merchant_buy_steps, plan_skill_preset,
 };
 use deskrawl_exec_proto::{
     Command as ExecCommand, M16ArmPayload, M16IngredientSpec, M16QueryKind,
@@ -1152,5 +1152,514 @@ impl App {
                 .await;
             }
         });
+    }
+}
+
+/// `m16-merchant-pending.json` 在途购买标记（schema = 1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M16MerchantPendingRecord {
+    /// 结构版本，固定 1。
+    pub schema: u32,
+    /// 本次唯一标识。
+    pub intent_id: String,
+    /// 目标商品资源名 `asset`。
+    pub base_item_id: String,
+    /// 材料货币资源名（`None` 为金币上下文）。
+    pub currency_asset: Option<String>,
+    /// 规划时报价（同时作为组件单价上限）。
+    pub quoted_price: i64,
+    /// 购买前货币总量（金币数或背包内材料总数）。
+    pub currency_before: i64,
+    /// 购买前目标商品在背包的总数量。
+    pub item_before: i64,
+    /// 发起时间（Unix 毫秒）。
+    pub started_at_ms: u64,
+}
+
+/// `m16_merchant_run` 的参数包（避免超参数个数）。
+#[derive(Debug, Clone)]
+pub struct MerchantBuyRunParams {
+    /// 材料货币资源名（`None` 为金币上下文）。
+    pub currency_asset: Option<String>,
+    /// 保留货币数量。
+    pub reserve_amount: i64,
+    /// 最多购买件数（1–20）。
+    pub max_count: u32,
+    /// 单价上限。
+    pub max_unit_price: i64,
+    /// 可选显式报价覆盖（测试或指定目标）。
+    pub explicit_quotes: Option<Vec<MerchantBuyQuote>>,
+    /// 风险确认。
+    pub confirm_risk: bool,
+    /// 可选 settings 乐观锁。
+    pub expected_revision: Option<String>,
+}
+
+impl M16MerchantPendingRecord {
+    fn is_well_formed(&self) -> bool {
+        self.schema == M16_PENDING_SCHEMA
+            && !self.intent_id.is_empty()
+            && self.intent_id.len() <= 64
+            && !self.base_item_id.is_empty()
+            && self.base_item_id.len() <= 96
+            && self.quoted_price > 0
+            && self.currency_before >= 0
+            && self.item_before >= 0
+    }
+}
+
+impl App {
+    fn merchant_pending_path(&self) -> PathBuf {
+        self.store()
+            .data_dir()
+            .runtime_dir()
+            .join("m16-merchant-pending.json")
+    }
+
+    /// 读取在途购买标记；损坏或结构非法返回 `Conflict` 冻结购买。
+    pub fn m16_load_merchant_pending(&self) -> Result<Option<M16MerchantPendingRecord>, AppError> {
+        let path = self.merchant_pending_path();
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(AppError::Conflict(format!(
+                    "读取 m16-merchant-pending.json 失败，已冻结神秘商人购买：{e}"
+                )));
+            }
+        };
+        let rec: M16MerchantPendingRecord = serde_json::from_slice(&bytes).map_err(|e| {
+            AppError::Conflict(format!(
+                "m16-merchant-pending.json 已损坏，已冻结神秘商人购买：{e}"
+            ))
+        })?;
+        if !rec.is_well_formed() {
+            return Err(AppError::Conflict(
+                "m16-merchant-pending.json 结构校验失败，已冻结神秘商人购买".to_owned(),
+            ));
+        }
+        Ok(Some(rec))
+    }
+
+    fn write_merchant_pending(&self, rec: &M16MerchantPendingRecord) -> Result<(), AppError> {
+        let path = self.merchant_pending_path();
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| {
+                AppError::Internal(format!("创建 runtime 目录失败，未投递购买：{e}"))
+            })?;
+        }
+        deskrawl_store::write_json_atomic(&path, rec).map_err(|e| {
+            AppError::Internal(format!(
+                "原子写入 m16-merchant-pending.json 失败，未投递购买：{e}"
+            ))
+        })
+    }
+
+    fn remove_merchant_pending(&self) -> Result<(), AppError> {
+        let path = self.merchant_pending_path();
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(AppError::Internal(format!(
+                "删除 m16-merchant-pending.json 失败：{e}"
+            ))),
+        }
+    }
+
+    fn merchant_currency_total(&self, currency_asset: Option<&str>) -> Result<i64, AppError> {
+        match currency_asset {
+            None => self
+                .backend
+                .character_equipment()
+                .ok()
+                .and_then(|c| c.gold)
+                .ok_or_else(|| AppError::Conflict("无法只读确认当前金币余额，拒绝购买".to_owned())),
+            Some(asset) => Ok(self
+                .inventory_counts_map()?
+                .get(asset)
+                .copied()
+                .unwrap_or(0)),
+        }
+    }
+
+    fn parse_merchant_quotes_value(
+        &self,
+        arr: &[Value],
+    ) -> Result<Vec<MerchantBuyQuote>, AppError> {
+        let mut out = Vec::new();
+        for it in arr {
+            let base = it
+                .get("base_item_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let slot = it
+                .get("slot")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let price = it.get("price").and_then(Value::as_i64).unwrap_or(0);
+            if base.is_empty() {
+                continue;
+            }
+            out.push(MerchantBuyQuote {
+                base_item_id: base,
+                slot,
+                price,
+            });
+        }
+        Ok(out)
+    }
+
+    fn live_merchant_quotes(&self) -> Result<Vec<MerchantBuyQuote>, AppError> {
+        let (_, v) = self.m14_query_value(deskrawl_exec_proto::M14QueryKind::MerchantState, 0)?;
+        let mut raw = Vec::new();
+        if let Some(slots) = v.get("slots").and_then(Value::as_array) {
+            for slot in slots {
+                let slot_label = slot.get("slot").and_then(Value::as_str).unwrap_or("");
+                if let Some(items) = slot.get("items").and_then(Value::as_array) {
+                    for it in items {
+                        let mut m = it.clone();
+                        if let Some(obj) = m.as_object_mut()
+                            && obj
+                                .get("slot")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                        {
+                            obj.insert("slot".to_owned(), json!(slot_label));
+                        }
+                        raw.push(m);
+                    }
+                }
+            }
+        }
+        self.parse_merchant_quotes_value(&raw)
+    }
+
+    /// `GET /api/v1/m16/merchant/overview`：只读报价与当前货币上下文。
+    pub fn m16_merchant_overview(&self, currency_asset: Option<&str>) -> Result<Value, AppError> {
+        let quotes = self.live_merchant_quotes()?;
+        let budget = self.merchant_currency_total(currency_asset)?;
+        Ok(json!({
+            "quotes": quotes,
+            "quote_count": quotes.len(),
+            "currency_asset": currency_asset,
+            "budget": budget,
+            "enabled": self.inner().settings.m16.merchant_buy_enabled,
+            "pending": self.m16_load_merchant_pending()?,
+            "risk_text": M16_RISK_TEXT,
+        }))
+    }
+
+    /// `POST /api/v1/m16/merchant/run`：单件自动购买（逐步预算、独立备份与外部数量核验，不重发）。
+    pub fn m16_merchant_run(&self, p: MerchantBuyRunParams) -> Result<Value, AppError> {
+        let MerchantBuyRunParams {
+            currency_asset,
+            reserve_amount,
+            max_count,
+            max_unit_price,
+            explicit_quotes,
+            confirm_risk,
+            expected_revision,
+        } = p;
+        let expected_revision = expected_revision.as_deref();
+        if !confirm_risk {
+            return Err(AppError::InvalidRequest(format!(
+                "执行神秘商人自动购买必须 confirm_risk: true：{M16_RISK_TEXT}"
+            )));
+        }
+        if !self.inner().settings.m16.merchant_buy_enabled {
+            return Err(AppError::InvalidRequest(
+                "神秘商人自动购买开关（m16.merchant_buy_enabled）未开启".to_owned(),
+            ));
+        }
+        if reserve_amount < 0 {
+            return Err(AppError::InvalidRequest(
+                "reserve_amount 不能为负".to_owned(),
+            ));
+        }
+        if !(1..=20).contains(&max_count) {
+            return Err(AppError::InvalidRequest(
+                "max_count 必须在 1–20 之间".to_owned(),
+            ));
+        }
+        if !(1..=10_000_000).contains(&max_unit_price) {
+            return Err(AppError::InvalidRequest(
+                "max_unit_price 必须在 1–10000000 之间".to_owned(),
+            ));
+        }
+        if let Some(cur) = &currency_asset
+            && (cur.trim().is_empty() || cur.len() > 96)
+        {
+            return Err(AppError::InvalidRequest("currency_asset 非法".to_owned()));
+        }
+        if let Some(expected) = expected_revision {
+            check_revision(self.store(), DocumentKind::Settings, expected)?;
+        }
+        if self.m16_load_merchant_pending()?.is_some() {
+            return Err(AppError::Conflict(
+                "存在未闭环的神秘商人购买标记（m16-merchant-pending.json），拒绝叠加；请先核验/清除残留 pending"
+                    .to_owned(),
+            ));
+        }
+        self.m16_runtime_gates().map_err(AppError::InvalidRequest)?;
+        // 首次完整备份先于装钩子/开会话（备份失败时 0 会话、0 购买命令、无 pending）。
+        let pre_backup = self.m14_backup("m16_merchant_precheck")?;
+        let quotes = match explicit_quotes {
+            Some(q) => q,
+            None => self.live_merchant_quotes()?,
+        };
+
+        let op = self.begin("executor")?;
+        let mut guard = M16OpGuard {
+            app: self,
+            id: op.id.clone(),
+            finished: false,
+        };
+        let result = self.run_merchant_inner(
+            currency_asset.as_deref(),
+            reserve_amount,
+            max_count,
+            max_unit_price,
+            &quotes,
+            Some(pre_backup),
+        );
+        guard.finished = true;
+        match &result {
+            Ok(v) => self.finish(&guard.id, Ok(format!("M16 商人购买：{}", v["status"]))),
+            Err(e) => self.finish(&guard.id, Err(e.to_string())),
+        }
+        result
+    }
+
+    fn verify_merchant_delta(&self, rec: &M16MerchantPendingRecord) -> (bool, bool, Value) {
+        let counts = self.inventory_counts_map().ok();
+        let cur_now = self
+            .merchant_currency_total(rec.currency_asset.as_deref())
+            .ok();
+        let item_now = counts
+            .as_ref()
+            .and_then(|m| m.get(&rec.base_item_id).copied());
+        let (Some(cur_now), Some(item_now)) = (cur_now, item_now) else {
+            return (false, false, json!({"snapshot_error": "只读快照不可用"}));
+        };
+        let spent = rec.currency_before - cur_now;
+        let gained = item_now - rec.item_before;
+        let applied = spent >= 1 && gained >= 1;
+        let not_applied = spent <= 0 && gained <= 0;
+        (
+            applied,
+            not_applied,
+            json!({
+                "applied": applied,
+                "currency_asset": rec.currency_asset,
+                "currency_before": rec.currency_before,
+                "currency_after": cur_now,
+                "currency_spent": spent,
+                "item_before": rec.item_before,
+                "item_after": item_now,
+                "item_gained": gained,
+            }),
+        )
+    }
+
+    fn run_merchant_inner(
+        &self,
+        currency_asset: Option<&str>,
+        reserve_amount: i64,
+        max_count: u32,
+        max_unit_price: i64,
+        quotes: &[MerchantBuyQuote],
+        mut pre_backup: Option<Value>,
+    ) -> Result<Value, AppError> {
+        let mut steps = Vec::new();
+        let mut overall = "completed".to_owned();
+        for round in 0..max_count {
+            self.m16_runtime_gates().map_err(AppError::InvalidRequest)?;
+            if self.m16_load_merchant_pending()?.is_some() {
+                overall = "pending_unresolved".to_owned();
+                break;
+            }
+            let budget = self.merchant_currency_total(currency_asset)?;
+            let remaining_cap = max_count - round;
+            let plan: Vec<MerchantBuyStep> = plan_merchant_buy_steps(
+                quotes,
+                budget,
+                reserve_amount,
+                remaining_cap,
+                max_unit_price,
+            );
+            let Some(step) = plan.into_iter().next() else {
+                overall = "completed_budget_or_list_exhausted".to_owned();
+                break;
+            };
+            let item_before = self
+                .inventory_counts_map()?
+                .get(&step.base_item_id)
+                .copied()
+                .unwrap_or(0);
+            let backup = match pre_backup.take() {
+                Some(b) => b,
+                None => self.m14_backup("m16_merchant_buy")?,
+            };
+            let rec = M16MerchantPendingRecord {
+                schema: M16_PENDING_SCHEMA,
+                intent_id: format!("m16m-{}-{}", now_ms(), round),
+                base_item_id: step.base_item_id.clone(),
+                currency_asset: currency_asset.map(str::to_owned),
+                quoted_price: step.quoted_price,
+                currency_before: budget,
+                item_before,
+                started_at_ms: now_ms(),
+            };
+            self.write_merchant_pending(&rec)?;
+
+            let send = self.m16_with_session(|session, adapter_id| {
+                let now = self.executor.monotonic_ms();
+                Ok(send_cmd(
+                    session,
+                    adapter_id,
+                    now,
+                    ExecCommand::M16MerchantBuy {
+                        base_item_id: rec.base_item_id.clone(),
+                        currency_asset: rec.currency_asset.clone(),
+                        max_unit_price: i32::try_from(rec.quoted_price).unwrap_or(i32::MAX),
+                    },
+                ))
+            });
+
+            match send {
+                Ok(Ok(SendOutcome::Responded(ref r))) if r.outcome == ProtoOutcome::Ok => {
+                    let mut verified = false;
+                    let mut last_detail = Value::Null;
+                    for _ in 0..8 {
+                        let (applied, _, detail) = self.verify_merchant_delta(&rec);
+                        last_detail = detail;
+                        if applied {
+                            verified = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                    if verified {
+                        self.remove_merchant_pending()?;
+                        steps.push(json!({
+                            "round": round + 1,
+                            "base_item_id": step.base_item_id,
+                            "unit_price": r.returned_a,
+                            "status": "ok",
+                            "intent_id": rec.intent_id,
+                            "verification": last_detail,
+                            "backup": backup,
+                        }));
+                    } else {
+                        steps.push(json!({
+                            "round": round + 1,
+                            "base_item_id": step.base_item_id,
+                            "status": "pending_kept",
+                            "intent_id": rec.intent_id,
+                            "verification": last_detail,
+                            "backup": backup,
+                        }));
+                        overall = "pending_unresolved".to_owned();
+                        break;
+                    }
+                }
+                other => {
+                    let send_label = match &other {
+                        Ok(Ok(SendOutcome::Responded(r))) => outcome_tag(r.outcome),
+                        Ok(Ok(SendOutcome::TimedOut)) => "timed_out".to_owned(),
+                        Ok(Ok(SendOutcome::NotClaimed)) => "not_claimed".to_owned(),
+                        Ok(Err(e)) => format!("transport_error:{e}"),
+                        Err(e) => format!("session_error:{e}"),
+                    };
+                    let mut outcome_state = 0; // 1 applied, 2 not_applied
+                    let mut last_detail = Value::Null;
+                    for _ in 0..4 {
+                        let (applied, not_applied, detail) = self.verify_merchant_delta(&rec);
+                        last_detail = detail;
+                        if applied {
+                            outcome_state = 1;
+                            break;
+                        }
+                        if not_applied {
+                            outcome_state = 2;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                    if outcome_state == 1 || outcome_state == 2 {
+                        self.remove_merchant_pending()?;
+                        steps.push(json!({
+                            "round": round + 1,
+                            "base_item_id": step.base_item_id,
+                            "status": if outcome_state == 1 { "applied_after_nonok" } else { "not_executed" },
+                            "send_outcome": send_label,
+                            "intent_id": rec.intent_id,
+                            "verification": last_detail,
+                            "backup": backup,
+                        }));
+                        overall = if outcome_state == 1 {
+                            "stopped_applied_after_nonok".to_owned()
+                        } else {
+                            "stopped_refused_or_rejected".to_owned()
+                        };
+                    } else {
+                        steps.push(json!({
+                            "round": round + 1,
+                            "base_item_id": step.base_item_id,
+                            "status": "uncertain_pending_kept",
+                            "send_outcome": send_label,
+                            "intent_id": rec.intent_id,
+                            "verification": last_detail,
+                            "backup": backup,
+                        }));
+                        overall = "pending_unresolved".to_owned();
+                    }
+                    break;
+                }
+            }
+            if round + 1 < max_count {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        Ok(json!({
+            "status": overall,
+            "steps": steps,
+            "pending_after": self.m16_load_merchant_pending()?,
+        }))
+    }
+
+    /// `POST /api/v1/m16/merchant/pending/clear`：人工核对后清除残留购买 pending。
+    pub fn m16_clear_merchant_pending(
+        &self,
+        confirm_risk: bool,
+        intent_id: &str,
+    ) -> Result<Value, AppError> {
+        if !confirm_risk {
+            return Err(AppError::InvalidRequest(
+                "人工清除 pending 必须 confirm_risk: true".to_owned(),
+            ));
+        }
+        let rec = self.m16_load_merchant_pending()?.ok_or_else(|| {
+            AppError::NotFound("当前没有残留的 m16-merchant-pending.json".to_owned())
+        })?;
+        if rec.intent_id != intent_id {
+            return Err(AppError::Conflict(
+                "intent_id 与当前 pending 记录不一致".to_owned(),
+            ));
+        }
+        let (_, _, detail) = self.verify_merchant_delta(&rec);
+        self.remove_merchant_pending()?;
+        self.log(
+            "m16",
+            "merchant_pending_cleared",
+            "人工确认后清除 M16 神秘商人购买 pending".to_owned(),
+            json!({ "intent_id": intent_id, "verification_at_clear": detail }),
+        );
+        Ok(json!({ "cleared": true, "intent_id": intent_id, "verification_at_clear": detail }))
     }
 }

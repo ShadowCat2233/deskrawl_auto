@@ -108,6 +108,18 @@ pub struct M16EquipSkillParams {
     pub player_level: i32,
 }
 
+/// `M16MerchantBuy` 的 JSON 参数载荷（单件确定商品购买）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M16MerchantBuyParams {
+    /// 目标商品 `asset`（`baseItemId`）。
+    pub base_item_id: String,
+    /// 材料/灵魂碎片货币资源名；`None` 表示纯金币货币上下文（`qtx` 必须为 null）。
+    pub currency_asset: Option<String>,
+    /// 购买前原生单价 `hzw` 上限（1..=10_000_000）。
+    pub max_unit_price: i32,
+}
+
 /// `CubeTransmute` 的 JSON 参数载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,6 +307,8 @@ pub enum CommandKind {
     M16CraftRecipe = 29,
     /// 30：单技能槽装配（JSON 参数）。
     M16EquipSkill = 30,
+    /// 31：神秘商人确定性商品单件购买（JSON 参数）。
+    M16MerchantBuy = 31,
 }
 
 impl CommandKind {
@@ -336,6 +350,7 @@ impl CommandKind {
             28 => Some(Self::M16Query),
             29 => Some(Self::M16CraftRecipe),
             30 => Some(Self::M16EquipSkill),
+            31 => Some(Self::M16MerchantBuy),
             _ => None,
         }
     }
@@ -355,6 +370,7 @@ impl CommandKind {
                 | Self::LifeSkillLearn
                 | Self::M16CraftRecipe
                 | Self::M16EquipSkill
+                | Self::M16MerchantBuy
         )
     }
 }
@@ -553,6 +569,15 @@ pub enum Command {
         /// 角色等级（1..=200）。
         player_level: i32,
     },
+    /// 神秘商人单件购买（JSON 参数）。
+    M16MerchantBuy {
+        /// 目标商品 `asset`。
+        base_item_id: String,
+        /// 材料货币资源名（`None` 为金币上下文）。
+        currency_asset: Option<String>,
+        /// 原生单价上限。
+        max_unit_price: i32,
+    },
 }
 
 impl Command {
@@ -589,6 +614,7 @@ impl Command {
             Self::M16Query { .. } => CommandKind::M16Query,
             Self::M16CraftRecipe { .. } => CommandKind::M16CraftRecipe,
             Self::M16EquipSkill { .. } => CommandKind::M16EquipSkill,
+            Self::M16MerchantBuy { .. } => CommandKind::M16MerchantBuy,
         }
     }
 
@@ -835,6 +861,25 @@ impl Command {
                     return Err(bad_p0("player_level", (*player_level).max(0) as u32));
                 }
             }
+            Self::M16MerchantBuy {
+                base_item_id,
+                currency_asset,
+                max_unit_price,
+            } => {
+                validate_key_field(kind, "base_item_id", base_item_id)?;
+                if base_item_id.len() > 96 {
+                    return Err(bad_p0("base_item_id", base_item_id.len() as u32));
+                }
+                if let Some(cur) = currency_asset {
+                    validate_key_field(kind, "currency_asset", cur)?;
+                    if cur.len() > 96 {
+                        return Err(bad_p0("currency_asset", cur.len() as u32));
+                    }
+                }
+                if !(1..=10_000_000).contains(max_unit_price) {
+                    return Err(bad_p0("max_unit_price", (*max_unit_price).max(0) as u32));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -895,6 +940,15 @@ impl Command {
                 slot: *slot,
                 ability_key: ability_key.clone(),
                 player_level: *player_level,
+            }),
+            Self::M16MerchantBuy {
+                base_item_id,
+                currency_asset,
+                max_unit_price,
+            } => encode(&M16MerchantBuyParams {
+                base_item_id: base_item_id.clone(),
+                currency_asset: currency_asset.clone(),
+                max_unit_price: *max_unit_price,
             }),
             _ => Ok(None),
         }

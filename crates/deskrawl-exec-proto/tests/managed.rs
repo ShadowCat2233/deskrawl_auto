@@ -107,7 +107,11 @@ fn command_kind_codes_8_to_18_are_contiguous_and_unique() {
         assert_eq!(kind.code(), code);
         assert_eq!(CommandKind::from_code(code), Some(kind));
     }
-    assert_eq!(CommandKind::from_code(31), None);
+    assert_eq!(
+        CommandKind::from_code(31),
+        Some(CommandKind::M16MerchantBuy)
+    );
+    assert_eq!(CommandKind::from_code(32), None);
     assert_eq!(CommandKind::from_code(0), None);
 }
 

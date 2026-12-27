@@ -15,8 +15,8 @@ use crate::layout::{
 use crate::{
     ArmPayload, AuctionLocalRemoveParams, AuctionUploadParams, Command, CommandKind,
     CubeTransmuteParams, LifeSkillLearnParams, M14ArmPayload, M14QueryKind, M16ArmPayload,
-    M16CraftParams, M16EquipSkillParams, M16QueryKind, ManagedArmPayload, MoveDirection,
-    ProtoError, Rarity, Response, TalentAddPointParams,
+    M16CraftParams, M16EquipSkillParams, M16MerchantBuyParams, M16QueryKind, ManagedArmPayload,
+    MoveDirection, ProtoError, Rarity, Response, TalentAddPointParams,
 };
 
 /// 共享内存中的状态。
@@ -326,6 +326,14 @@ impl Request {
                     slot: v.slot,
                     ability_key: v.ability_key,
                     player_level: v.player_level,
+                }
+            }
+            CommandKind::M16MerchantBuy => {
+                let v: M16MerchantBuyParams = decode_json_payload(buf)?;
+                Command::M16MerchantBuy {
+                    base_item_id: v.base_item_id,
+                    currency_asset: v.currency_asset,
+                    max_unit_price: v.max_unit_price,
                 }
             }
         };

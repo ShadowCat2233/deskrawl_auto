@@ -695,6 +695,103 @@ fn run_m16_inner(
                 out(Outcome::Unknown)
             }
         }
+        Command::M16MerchantBuy {
+            base_item_id,
+            currency_asset,
+            max_unit_price,
+        } => {
+            if let Err(p) = r.check_write_gates() {
+                return p;
+            }
+            let Some(mui) = r.singleton_opt(M16SingletonKey::MerchantUi) else {
+                return refused(RefusedReason::ReceiverMissing);
+            };
+            let Some(ss) = r.singleton_opt(M16SingletonKey::SaveSystem) else {
+                return refused(RefusedReason::ReceiverMissing);
+            };
+            let Some(dict) = r.rref(ss, "save_item_dict") else {
+                return refused(RefusedReason::ReceiverMissing);
+            };
+            if dict.0 == 0 {
+                return refused(RefusedReason::ReceiverMissing);
+            }
+            // 1. 按字典键精确解析目标 ItemData*，并建立物品指针→asset 反查表用于货币核对。
+            let mut target_item = ObjectHandle(0);
+            let mut ptr_to_asset: HashMap<usize, String> = HashMap::new();
+            if let Some(entries) = r.rt.dict_ref_entries(dict) {
+                for (k, v) in entries.into_iter().take(MAX_DICT_ITEMS * 8) {
+                    if v.0 == 0 {
+                        continue;
+                    }
+                    let Some(name) = r.rt.read_string(k).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if name.as_str() == base_item_id.as_str() {
+                        target_item = v;
+                    }
+                    ptr_to_asset.entry(v.0).or_insert(name);
+                }
+            }
+            if target_item.0 == 0 || !r.rt.object_alive(target_item) {
+                set_json(
+                    response,
+                    serde_json::json!({"error": "base_item_not_in_catalog"}),
+                );
+                return refused(RefusedReason::ItemNotFound);
+            }
+            // 2. 严格货币上下文核对：绝不在货币模式不符时退而错扣金币。
+            let qtx = r.rref(mui, "mui_currency_item").unwrap_or(ObjectHandle(0));
+            let currency_ok = match currency_asset {
+                None => qtx.0 == 0,
+                Some(want) => qtx.0 != 0 && ptr_to_asset.get(&qtx.0).is_some_and(|got| got == want),
+            };
+            if !currency_ok {
+                set_json(
+                    response,
+                    serde_json::json!({
+                        "error": "currency_context_mismatch",
+                        "currency_asset": currency_asset,
+                        "mui_currency_is_null": qtx.0 == 0,
+                    }),
+                );
+                return refused(RefusedReason::WrongGameStateOrArea);
+            }
+            // 3. 原生单价计算与预算上限门禁。
+            let price = match r.call_i32(
+                M16MethodKey::MerchantUnitPrice,
+                &[Arg::Ref(target_item)],
+                response,
+            ) {
+                Ok(p) => p,
+                Err(p_err) => return p_err,
+            };
+            if price <= 0 || price > *max_unit_price {
+                set_json(
+                    response,
+                    serde_json::json!({
+                        "error": "unit_price_out_of_bounds",
+                        "price": price,
+                        "max_unit_price": max_unit_price,
+                    }),
+                );
+                return (
+                    Outcome::Refused(RefusedReason::EntryRequirementsFailed),
+                    price,
+                    0,
+                );
+            }
+            // 4. 单次调用原生购买入口（固定 count=1，绝不重试，不调用 hzy/iak 随机赌博分支）。
+            match r.invoke(
+                M16MethodKey::MerchantBuyExecute,
+                None,
+                &[Arg::Ref(target_item), Arg::Int32(1)],
+                ReturnKind::Void,
+                response,
+            ) {
+                Ok(_) => (Outcome::Ok, price, 1),
+                Err(p) => p,
+            }
+        }
         _ => refused(RefusedReason::UnknownCommand),
     }
 }
@@ -740,6 +837,10 @@ mod tests {
     const MH_LEVEL: usize = 5;
     const MH_SLOT_GET: usize = 6;
     const MH_SLOT_EQUIP: usize = 7;
+    const MH_MUPRICE: usize = 8;
+    const MH_MBUY: usize = 9;
+    const FH_MUI_CUR: usize = 25;
+    const MUI: usize = 105;
 
     struct FakeRt {
         refs: HashMap<(usize, usize), usize>,
@@ -763,6 +864,8 @@ mod tests {
         equip_tag_ok: bool,
         equip_calls: usize,
         busy: bool,
+        unit_price_ret: i32,
+        buy_calls: usize,
     }
 
     impl FakeRt {
@@ -795,6 +898,8 @@ mod tests {
                 equip_tag_ok: true,
                 equip_calls: 0,
                 busy: false,
+                unit_price_ret: 500,
+                buy_calls: 0,
             };
             r.refs.insert((SS, 950), 0);
             let _ = FH_BUSY;
@@ -891,6 +996,7 @@ mod tests {
                 "book_static" => BOOK,
                 "area_static" => AREA,
                 "ss_static" => SS,
+                "mui_static" => MUI,
                 _ => return None,
             };
             Some(StaticFieldRead {
@@ -1012,6 +1118,11 @@ mod tests {
                     self.slots[*slot as usize] = ab.0;
                     InvokeResult::Ok(Value::Bool(true))
                 }
+                MH_MUPRICE => InvokeResult::Ok(Value::Int32(self.unit_price_ret)),
+                MH_MBUY => {
+                    self.buy_calls += 1;
+                    InvokeResult::Ok(Value::Void)
+                }
                 _ => InvokeResult::Ok(Value::Void),
             }
         }
@@ -1123,6 +1234,20 @@ mod tests {
                 vec!["System.Int32", "AbilityData"],
                 "System.Boolean",
             ),
+            (
+                M16MethodKey::MerchantUnitPrice,
+                MH_MUPRICE,
+                false,
+                vec!["ItemData"],
+                "System.Int32",
+            ),
+            (
+                M16MethodKey::MerchantBuyExecute,
+                MH_MBUY,
+                false,
+                vec!["ItemData", "System.Int32"],
+                "System.Void",
+            ),
         ];
         let resolved_methods = specs
             .into_iter()
@@ -1141,9 +1266,13 @@ mod tests {
                         code_address: 0x1000,
                     },
                     receiver: if mode == ManagedMethodMode::Singleton {
+                        let field = match key.singleton_key() {
+                            Some(M16SingletonKey::MerchantUi) => "mui_static",
+                            _ => "book_static",
+                        };
                         Some(crate::state::ResolvedReceiver {
                             class: ClassHandle(10),
-                            field: "book_static".to_owned(),
+                            field: field.to_owned(),
                         })
                     } else {
                         None
@@ -1166,6 +1295,7 @@ mod tests {
             ("save_item_dict", FH_SAVE_DICT),
             ("area_game_area", FH_AREA),
             ("save_character_mode", FH_MODE),
+            ("mui_currency_item", FH_MUI_CUR),
         ];
         M16ArmedSet {
             adapter_digest: [7u8; 32],
@@ -1207,6 +1337,11 @@ mod tests {
                     key: M16SingletonKey::AreaManager,
                     class: ClassHandle(12),
                     static_field: "area_static".to_owned(),
+                },
+                crate::state::ResolvedM16Singleton {
+                    key: M16SingletonKey::MerchantUi,
+                    class: ClassHandle(13),
+                    static_field: "mui_static".to_owned(),
                 },
             ],
             fields: fields_map
@@ -1405,5 +1540,104 @@ mod tests {
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["key"], serde_json::json!("Valiant Strike"));
         assert_eq!(arr[0]["equipped_slot"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn merchant_buy_currency_context_and_price_gates() {
+        let set = m16_set();
+        // 1. 纯金币上下文（qtx=null，currency_asset=None）：正常购买一次，返回报价 price=500
+        let mut rt = FakeRt::new();
+        rt.finalize_dicts();
+        rt.refs.insert((MUI, FH_MUI_CUR), 0);
+        let r1 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "GemRuby2".to_owned(),
+                currency_asset: None,
+                max_unit_price: 1000,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(r1.outcome, Outcome::Ok);
+        assert_eq!(r1.returned_a, 500);
+        assert_eq!(rt.buy_calls, 1);
+
+        // 2. 请求金币但 qtx 非空 → 拒绝错扣且 buy_calls 不增
+        rt.refs.insert((MUI, FH_MUI_CUR), 200); // 指向物品字典里的 GemRuby1
+        let r2 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "GemRuby2".to_owned(),
+                currency_asset: None,
+                max_unit_price: 1000,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(
+            r2.outcome,
+            Outcome::Refused(RefusedReason::WrongGameStateOrArea)
+        );
+        assert_eq!(rt.buy_calls, 1);
+
+        // 3. 请求材料货币 GemRuby1 且 qtx 匹配 GemRuby1 → 允许购买
+        let r3 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "GemRuby2".to_owned(),
+                currency_asset: Some("GemRuby1".to_owned()),
+                max_unit_price: 1000,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(r3.outcome, Outcome::Ok);
+        assert_eq!(rt.buy_calls, 2);
+
+        // 4. 请求材料货币但 qtx 指向别的物品 → 拒绝
+        rt.refs.insert((MUI, FH_MUI_CUR), 201); // 字典中不存在 ptr=201，反查 asset 失败
+        let r4 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "GemRuby2".to_owned(),
+                currency_asset: Some("GemRuby1".to_owned()),
+                max_unit_price: 1000,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(
+            r4.outcome,
+            Outcome::Refused(RefusedReason::WrongGameStateOrArea)
+        );
+        assert_eq!(rt.buy_calls, 2);
+
+        // 5. 单价超过上限 → 拒绝，不调用购买
+        rt.refs.insert((MUI, FH_MUI_CUR), 0);
+        rt.unit_price_ret = 2000;
+        let r5 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "GemRuby2".to_owned(),
+                currency_asset: None,
+                max_unit_price: 1000,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(
+            r5.outcome,
+            Outcome::Refused(RefusedReason::EntryRequirementsFailed)
+        );
+        assert_eq!(rt.buy_calls, 2);
+
+        // 6. base_item_id 不在物品字典 → 拒绝
+        let r6 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "NonExistentItem".to_owned(),
+                currency_asset: None,
+                max_unit_price: 1000,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(r6.outcome, Outcome::Refused(RefusedReason::ItemNotFound));
+        assert_eq!(rt.buy_calls, 2);
     }
 }

@@ -359,7 +359,8 @@ fn execute(
             }
             Command::M16Query { .. }
             | Command::M16CraftRecipe { .. }
-            | Command::M16EquipSkill { .. } => match state.m16.clone() {
+            | Command::M16EquipSkill { .. }
+            | Command::M16MerchantBuy { .. } => match state.m16.clone() {
                 Some(set) => run_m16(
                     &request.command,
                     request.adapter_digest,

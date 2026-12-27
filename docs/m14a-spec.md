@@ -197,7 +197,7 @@
   - 优先路径：按 `priority_targets` 顺序深度优先展开 `Prerequisite` 链，先补前置直到前置满级（或达到目标等级要求），再升当前节点；优先目标都满级后，如配置了「点满剩余」标志再按原生列表顺序补齐其余非 demo 节点；否则只完成优先路径。
   - 输出有序的单步计划队列（每步 `{ key, expected_level_after, max_cost }`），宿主逐步执行，每步前备份并重新读取只读节点状态（执行前若 `ggp` 为 false 或价格超出 `gold - reserve_gold` 则跳过该步并记录原因）。
 
-## 5. 神秘商人策略（M14a 交付边界）
+## 5. 神秘商人策略（M14a 交付边界；其“仅 plan_only 不购买”限制已于 M16b 由 D-052 撤销，本地离线角色原生购买见 `m16-spec.md` 第 8 节）
 
 - `M14Query` kind 4 `MerchantState` 只读返回 `SaveSystem.oyh`（`GambleSlotStock[]`，最多 64 槽、每槽最多 64 件商品有界序列化）的槽位/等级/难度与商品（`baseItemId`、`slot`、`rarity`、`price`、`itemLevel`），宿主结合外部快照的灵魂碎片数量、`PlayerLifeSkillBook` 圣匣等级（由生活技能只读列表匹配「灵魂圣匣」节点 key 名称或固定 LifeSkillFeature 等级增量——容量计算函数 `soul_shard_capacity(base=2000, relic_tier: u32) = min(3000, 2000 + [0,100,200,300,400][tier.clamp(0,4)])`）与区域解锁状态计算。
 - `deskrawl-core::merchant_plan` 纯函数：

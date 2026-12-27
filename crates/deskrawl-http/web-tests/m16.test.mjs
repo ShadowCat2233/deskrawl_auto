@@ -4,6 +4,7 @@ import {
   M16_SWITCH_LABELS,
   gemCraftCanSubmit,
   gemRecipeOptions,
+  merchantRunCanSubmit,
   presetDraftFromConfig,
   presetSelectOptions,
   removePreset,
@@ -65,7 +66,7 @@ test("presetDraft 与校验/upsert/remove 边界", () => {
 });
 
 test("skillApplyCanSubmit 与预设选项/标签", () => {
-  assert.equal(Object.keys(M16_SWITCH_LABELS).length, 4);
+  assert.equal(Object.keys(M16_SWITCH_LABELS).length, 5);
   assert.equal(presetSelectOptions([{ name: "A", min_player_level: 5 }]).length, 2);
 
   const overview = {
@@ -78,4 +79,19 @@ test("skillApplyCanSubmit 与预设选项/标签", () => {
   assert.equal(skillApplyCanSubmit({ overview, selectedPresetName: "不存在", confirmChecked: true }).ok, false);
   assert.equal(skillApplyCanSubmit({ overview: { ...overview, book_ready: false }, confirmChecked: true }).ok, false);
   assert.equal(skillApplyCanSubmit({ overview: { ...overview, plan: { status: "no_executable_preset" } }, confirmChecked: true }).ok, false);
+});
+
+test("merchantRunCanSubmit 开关、pending、预算参数与报价门控", () => {
+  const base = {
+    enabled: true,
+    pending: null,
+    quotes: [{ base_item_id: "ItemA", slot: "Head", price: 300 }],
+  };
+  assert.equal(merchantRunCanSubmit({ overview: base, confirmChecked: true, maxCount: 3, maxUnitPrice: 1000 }).ok, true);
+  assert.equal(merchantRunCanSubmit({ overview: { ...base, enabled: false }, confirmChecked: true, maxCount: 1, maxUnitPrice: 1000 }).ok, false);
+  assert.equal(merchantRunCanSubmit({ overview: { ...base, pending: { intent_id: "p" } }, confirmChecked: true, maxCount: 1, maxUnitPrice: 1000 }).ok, false);
+  assert.equal(merchantRunCanSubmit({ overview: base, confirmChecked: true, maxCount: 0, maxUnitPrice: 1000 }).ok, false);
+  assert.equal(merchantRunCanSubmit({ overview: base, confirmChecked: true, maxCount: 21, maxUnitPrice: 1000 }).ok, false);
+  assert.equal(merchantRunCanSubmit({ overview: base, confirmChecked: true, maxCount: 1, maxUnitPrice: 200 }).ok, false);
+  assert.equal(merchantRunCanSubmit({ overview: { ...base, quotes: [] }, confirmChecked: true, maxCount: 1, maxUnitPrice: 1000 }).ok, false);
 });

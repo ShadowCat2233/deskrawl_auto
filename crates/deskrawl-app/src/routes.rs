@@ -168,6 +168,12 @@ pub fn router(app: Arc<App>) -> Router {
             get(m16_skills_presets_get).post(m16_skills_presets_post),
         )
         .route("/m16/skills/apply", post(m16_skills_apply))
+        .route("/m16/merchant/overview", get(m16_merchant_overview))
+        .route("/m16/merchant/run", post(m16_merchant_run))
+        .route(
+            "/m16/merchant/pending/clear",
+            post(m16_merchant_pending_clear),
+        )
         .with_state(app)
 }
 
@@ -289,6 +295,88 @@ async fn m16_skills_apply(State(app): AppState, body: Bytes) -> ApiResult {
             .await
             .map_err(|e| AppError::Internal(format!("M16 技能切换任务异常：{e}")))??;
     ok(&v)
+}
+
+async fn m16_merchant_overview(State(app): AppState, uri: Uri) -> ApiResult {
+    let currency_asset = optional_query_str(&uri, "currency_asset")?;
+    let v =
+        tokio::task::spawn_blocking(move || app.m16_merchant_overview(currency_asset.as_deref()))
+            .await
+            .map_err(|e| AppError::Internal(format!("M16 商人报价查询任务异常：{e}")))??;
+    ok(&v)
+}
+
+async fn m16_merchant_run(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let currency_asset = optional_string(&map, "currency_asset")?.map(str::to_owned);
+    let reserve_amount = map
+        .get("reserve_amount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let max_count = optional_u32(&map, "max_count")?.unwrap_or(1);
+    let max_unit_price = map
+        .get("max_unit_price")
+        .and_then(Value::as_i64)
+        .unwrap_or(1_000_000);
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let expected_revision = optional_string(&map, "expected_revision")?.map(str::to_owned);
+    let explicit_quotes = match map.get("quotes") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::new();
+            for q in arr {
+                let base_item_id = q
+                    .get("base_item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if base_item_id.is_empty() || base_item_id.len() > 96 {
+                    return Err(AppError::InvalidRequest(
+                        "quotes[].base_item_id 非法".to_owned(),
+                    ));
+                }
+                let price = q.get("price").and_then(Value::as_i64).unwrap_or(0);
+                out.push(deskrawl_core::m16_plan::MerchantBuyQuote {
+                    base_item_id,
+                    slot: q
+                        .get("slot")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    price,
+                });
+            }
+            Some(out)
+        }
+        Some(_) => return Err(AppError::InvalidRequest("quotes 应为数组".to_owned())),
+    };
+    let v = tokio::task::spawn_blocking(move || {
+        app.m16_merchant_run(crate::MerchantBuyRunParams {
+            currency_asset,
+            reserve_amount,
+            max_count,
+            max_unit_price,
+            explicit_quotes,
+            confirm_risk,
+            expected_revision,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("M16 商人购买任务异常：{e}")))??;
+    ok(&v)
+}
+
+async fn m16_merchant_pending_clear(State(app): AppState, body: Bytes) -> ApiResult {
+    let map = object(&body)?;
+    let confirm_risk = map
+        .get("confirm_risk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let intent_id = string(&map, "intent_id")?.to_owned();
+    ok(&app.m16_clear_merchant_pending(confirm_risk, &intent_id)?)
 }
 
 fn ok(value: &Value) -> ApiResult {

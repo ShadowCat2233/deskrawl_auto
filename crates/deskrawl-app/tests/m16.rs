@@ -39,6 +39,10 @@ struct SimState {
     apply_even_on_nonok: bool,
     equip_calls: usize,
     equip_script: VecDeque<EquipScript>,
+    buy_calls: usize,
+    buy_script: VecDeque<Result<SendOutcome, ExecError>>,
+    apply_buy_on_send: bool,
+    buy_unit_price: i64,
     ability_states: Vec<Value>,
     slots: [String; 4],
 }
@@ -53,6 +57,10 @@ impl Default for SimState {
             apply_even_on_nonok: false,
             equip_calls: 0,
             equip_script: VecDeque::new(),
+            buy_calls: 0,
+            buy_script: VecDeque::new(),
+            apply_buy_on_send: true,
+            buy_unit_price: 300,
             ability_states: vec![
                 json!({"key": "Valiant Strike", "name": "VS", "level_req": 1, "learned": true, "learned_level": 1, "equipped_slot": 0}),
                 json!({"key": "Flame Strike", "name": "FS", "level_req": 5, "learned": true, "learned_level": 1, "equipped_slot": -1}),
@@ -315,6 +323,52 @@ fn send_simulated(
                 }
                 EquipScript::OkNoChange => Ok(resp_ok(1)),
             }
+        }
+        Command::M16MerchantBuy {
+            base_item_id,
+            currency_asset,
+            max_unit_price,
+        } => {
+            let (script, apply_flag, unit_price) = {
+                let mut sim = exec.sim.lock().unwrap();
+                sim.buy_calls += 1;
+                let s = sim.buy_script.pop_front().unwrap_or_else(|| {
+                    let mut r = Response::with_outcome(ProtoOutcome::Ok);
+                    r.returned_a = 300;
+                    r.returned_b = 1;
+                    Ok(SendOutcome::Responded(r))
+                });
+                (
+                    s,
+                    sim.apply_buy_on_send,
+                    sim.buy_unit_price.min(i64::from(max_unit_price)),
+                )
+            };
+            let should_apply = match &script {
+                Ok(SendOutcome::Responded(r)) => r.outcome == ProtoOutcome::Ok && apply_flag,
+                Ok(SendOutcome::TimedOut) => apply_flag,
+                _ => false,
+            };
+            if should_apply {
+                if let Some(cur) = &currency_asset {
+                    let mut guard = backend.inventory_slots.lock().unwrap();
+                    if let Some(slots) = guard.as_mut() {
+                        for s in slots.iter_mut() {
+                            if s.item.as_ref().and_then(|i| i.asset.as_deref())
+                                == Some(cur.as_str())
+                            {
+                                s.count = (s.count - unit_price as i32).max(0);
+                            }
+                        }
+                    }
+                } else if let Some(c) = backend.character.lock().unwrap().as_mut()
+                    && let Some(g) = c.gold.as_mut()
+                {
+                    *g = (*g - unit_price).max(0);
+                }
+                apply_craft_effect(backend, &base_item_id, 1, &[]);
+            }
+            script
         }
         _ => Ok(resp_ok(0)),
     }
@@ -906,4 +960,150 @@ fn skill_apply_stepwise_and_stops_on_first_failure() {
     assert_eq!(mismatch.status, 200, "{}", mismatch.text());
     assert_eq!(mismatch.json()["status"], "unknown_stopped_readback");
     assert_eq!(w.exec.equip_count(), 4, "回读不一致不得继续后续槽位");
+}
+
+#[test]
+fn merchant_buy_gates_budget_and_pending_freeze() {
+    let w = setup("m16-merchant-gates");
+    // 未开开关 400
+    let off = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({"confirm_risk": true, "max_count": 1}),
+    );
+    assert_eq!(off.status, 400);
+    patch_m16(&w.h, json!({"merchant_buy_enabled": true}));
+    // 未 confirm_risk 400
+    let nc =
+        w.h.post("/api/v1/m16/merchant/run", &json!({"max_count": 1}));
+    assert_eq!(nc.status, 400);
+
+    // 备份失败：不开会话、0 购买、无 pending
+    *w.h.backend.save_dirs.lock().unwrap() = vec![w.h.dir.path().join("nonexistent-save-dir")];
+    let bf = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({"confirm_risk": true, "max_count": 1}),
+    );
+    assert_eq!(bf.status, 409, "{}", bf.text());
+    assert_eq!(w.exec.open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 0);
+    assert!(
+        !w.h.app
+            .store()
+            .data_dir()
+            .runtime_dir()
+            .join("m16-merchant-pending.json")
+            .exists()
+    );
+
+    let save_dir = w.h.dir.path().join("merchant-saves");
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("save.json"), b"{}").unwrap();
+    *w.h.backend.save_dirs.lock().unwrap() = vec![save_dir];
+
+    // 在线角色拒绝
+    w.h.backend.online.store(true, Ordering::SeqCst);
+    let onl = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({"confirm_risk": true, "max_count": 1}),
+    );
+    assert_eq!(onl.status, 400);
+    w.h.backend.online.store(false, Ordering::SeqCst);
+
+    // 预算保留线截断：金币 10000，reserve 9500，报价 300 和 400 → 只买得起一次 300
+    let run = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({
+            "confirm_risk": true,
+            "reserve_amount": 9500,
+            "max_count": 5,
+            "quotes": [
+                {"base_item_id": "GemRuby2", "slot": "Gem", "price": 300},
+                {"base_item_id": "GemRuby3", "slot": "Gem", "price": 400}
+            ]
+        }),
+    );
+    assert_eq!(run.status, 200, "{}", run.text());
+    assert_eq!(run.json()["status"], "completed_budget_or_list_exhausted");
+    assert_eq!(run.json()["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 1);
+    assert_eq!(
+        w.h.backend.character.lock().unwrap().as_ref().unwrap().gold,
+        Some(9_700)
+    );
+
+    // 手工写入残留 pending → 拒绝叠加 409；人工清除后恢复
+    let mpp =
+        w.h.app
+            .store()
+            .data_dir()
+            .runtime_dir()
+            .join("m16-merchant-pending.json");
+    fs::write(
+        &mpp,
+        serde_json::to_vec(&json!({
+            "schema": 1, "intent_id": "m-intent-1", "base_item_id": "GemRuby2",
+            "currency_asset": null, "quoted_price": 300, "currency_before": 9700,
+            "item_before": 0, "started_at_ms": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let frozen = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({"confirm_risk": true, "max_count": 1, "quotes": [{"base_item_id": "GemRuby2", "slot": "Gem", "price": 300}]}),
+    );
+    assert_eq!(frozen.status, 409, "{}", frozen.text());
+    assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 1);
+
+    let clr = w.h.post(
+        "/api/v1/m16/merchant/pending/clear",
+        &json!({"confirm_risk": true, "intent_id": "m-intent-1"}),
+    );
+    assert_eq!(clr.status, 200, "{}", clr.text());
+    assert!(!mpp.exists());
+}
+
+#[test]
+fn merchant_buy_timeout_no_retry_and_uncertain_keeps_pending() {
+    let w = setup("m16-merchant-timeout");
+    patch_m16(&w.h, json!({"merchant_buy_enabled": true}));
+
+    // 1. 超时且未生效 → 核验无扣款，清理 pending 停止，绝不重发
+    {
+        let mut sim = w.exec.sim.lock().unwrap();
+        sim.apply_buy_on_send = false;
+        sim.buy_script.push_back(Ok(SendOutcome::TimedOut));
+    }
+    let r1 = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({
+            "confirm_risk": true, "max_count": 5,
+            "quotes": [{"base_item_id": "GemRuby2", "slot": "Gem", "price": 300}]
+        }),
+    );
+    assert_eq!(r1.status, 200, "{}", r1.text());
+    assert_eq!(r1.json()["status"], "stopped_refused_or_rejected");
+    assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 1, "超时不允许重发");
+
+    // 2. 返回 Ok 但未扣款未发货 → 外部核验不一致，保留 pending 并冻结后续
+    {
+        let mut sim = w.exec.sim.lock().unwrap();
+        sim.apply_buy_on_send = false;
+    }
+    let r2 = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({
+            "confirm_risk": true, "max_count": 3,
+            "quotes": [{"base_item_id": "GemRuby2", "slot": "Gem", "price": 300}]
+        }),
+    );
+    assert_eq!(r2.status, 200, "{}", r2.text());
+    assert_eq!(r2.json()["status"], "pending_unresolved");
+    assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 2);
+    let again = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({"confirm_risk": true, "max_count": 1, "quotes": [{"base_item_id": "GemRuby2", "slot": "Gem", "price": 300}]}),
+    );
+    assert_eq!(again.status, 409);
+    assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 2);
 }
