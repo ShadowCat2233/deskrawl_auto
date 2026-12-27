@@ -1,5 +1,7 @@
 //! M13 深度托管领域纯数据类型与运行时状态（全部可序列化、无地址/无 uid 明文持久化）。
 
+use std::collections::BTreeMap;
+
 use deskrawl_core::Affix;
 use serde::{Deserialize, Serialize};
 
@@ -629,6 +631,18 @@ pub struct DeepRuntime {
     /// 本次 `ReturningTown` 首次开始尝试的时间（宽限超时计时）。
     #[serde(skip)]
     pub return_town_started_ms: Option<u64>,
+    /// 观星：入图时的高价值物品基线（键为 uid 摘要或资源名；不持久化）。
+    #[serde(skip)]
+    pub observe_baseline: Option<BTreeMap<String, u32>>,
+    /// 观星：本局结算前的地面拾取轮数（不持久化）。
+    #[serde(skip)]
+    pub observe_pickup_rounds: u32,
+    /// 观星：累计跳过（未命中高价值奖励）的局数。
+    #[serde(default)]
+    pub observe_missed_runs: u64,
+    /// 观星：未命中切图时，回城整理后要改刷的地图 ID（不持久化）。
+    #[serde(skip)]
+    pub observe_next_map: Option<String>,
 }
 
 impl Default for DeepRuntime {
@@ -710,6 +724,10 @@ impl Default for DeepRuntime {
             legacy_awaiting: false,
             overflow_detected: false,
             return_town_started_ms: None,
+            observe_baseline: None,
+            observe_pickup_rounds: 0,
+            observe_missed_runs: 0,
+            observe_next_map: None,
         }
     }
 }

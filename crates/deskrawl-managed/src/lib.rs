@@ -46,9 +46,11 @@ pub use deep::disposition::{
     DEEP_BUCKET_MAX_LOCKS, make_disposition_plan, unlocked_outside_affected,
 };
 pub use deep::equip::{plan_equip_upgrades, relocate_candidate_index};
+pub use deep::observe::{OBSERVE_CATEGORY_KEYS, observe_gain, observe_snapshot};
 pub use deep::settings::{
     DeathPolicy, DeepSettings, DispositionAction, DispositionSettings, EquipUpgradeSettings,
-    FarmPriority, FarmStrategy, GameEnumTables, OverflowPolicy, SlotEquipMode, SlotEquipPref,
+    FarmPriority, FarmStrategy, GameEnumTables, ObserveMissAction, OverflowPolicy, SlotEquipMode,
+    SlotEquipPref,
 };
 pub use deep::target::{
     DIFFICULTY_RETRY_COOLDOWN_MS, PRIORITY_RETRY_COOLDOWN_MS, choose_next_target,

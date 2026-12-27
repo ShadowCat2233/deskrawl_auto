@@ -727,3 +727,30 @@ fn return_on_full_chests_and_world_boss_difficulty_validate() {
     };
     assert!(good_pref.validate_with_catalog(&tables(), false).is_ok());
 }
+
+#[test]
+fn observe_settings_validate_categories_and_switch_map() {
+    let ok = DeepSettings {
+        observe_stars: true,
+        observe_categories: vec!["divine".to_owned(), "gem".to_owned()],
+        observe_miss_action: deskrawl_managed::ObserveMissAction::SwitchMap,
+        observe_switch_map_id: "Map_B".to_owned(),
+        ..Default::default()
+    };
+    assert!(ok.validate().is_ok());
+    let bad_cat = DeepSettings {
+        observe_categories: vec!["legendary".to_owned()],
+        ..Default::default()
+    };
+    assert!(bad_cat.validate().is_err());
+    let dup = DeepSettings {
+        observe_categories: vec!["gem".to_owned(), "gem".to_owned()],
+        ..Default::default()
+    };
+    assert!(dup.validate().is_err());
+    let bad_map = DeepSettings {
+        observe_switch_map_id: "bad id!".to_owned(),
+        ..Default::default()
+    };
+    assert!(bad_map.validate().is_err());
+}

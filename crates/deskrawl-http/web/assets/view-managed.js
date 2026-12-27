@@ -503,6 +503,19 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
   const fieldThreshold = num(d.field_pickup_threshold ?? 10, 1, 500);
   const fieldMaxRounds = num(d.field_pickup_max_rounds ?? 4, 1, 16);
   const carriageCollect = checkbox(d.carriage_collect ?? true);
+  const observeStars = checkbox(d.observe_stars === true);
+  const observeCategories = text(
+    Array.isArray(d.observe_categories) ? d.observe_categories.join(", ") : "",
+    "逗号分隔类别键；留空=全部（divine, black_mist, four_affix_legendary, rule_legendary, rune, gem, chest, legendary_rein, gold_bar）",
+  );
+  const observeMissAction = sel(
+    [
+      { value: "reenter_same", label: "回城后重进同一张图（默认）" },
+      { value: "switch_map", label: "回城后改刷指定图" },
+    ],
+    d.observe_miss_action ?? "reenter_same",
+  );
+  const observeSwitchMap = text(d.observe_switch_map_id ?? "", "留空使用副地图 ID");
 
   const returnOnChests = num(d.return_on_full_chests ?? 0, 0, 200);
   const autoChests = checkbox(d.auto_open_chests);
@@ -622,6 +635,15 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       field("单局场中拾取轮数上限", fieldMaxRounds),
     ),
     field("马车收取", carriageCollect, "只收取真实载货列表并用原生剪枝清理空引用，绝不清空或丢弃马车货物"),
+    el("h4", { class: "deep-subtitle", text: "观星（高价值奖励判定）" }),
+    field("启用观星", observeStars, "默认关闭。结算时与本局入图基线比较，若未新增高价值奖励则跳过本局（不计轮次）并回城重进/改刷；结算前会先拾取地面掉落"),
+    field("高价值奖励类别（逗号分隔，留空=全部）", observeCategories),
+    el(
+      "div",
+      { class: "deep-grid" },
+      field("未命中处理", observeMissAction),
+      field("改刷目标地图 ID", observeSwitchMap),
+    ),
     el("h4", { class: "deep-subtitle", text: "自动开箱" }),
     field("背包宝箱满 N 回城开箱", returnOnChests, "0 关闭（默认）；1–200。需同时开启自动单步开箱，回城开箱后继续同一地图"),
     field("自动单步开箱", autoChests, "默认关闭。组件双层跳过锁定箱，宿主按冷却间隔逐步驱动，不绕过游戏冷却"),
@@ -732,6 +754,13 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       field_pickup_threshold: fieldThreshold.value,
       field_pickup_max_rounds: fieldMaxRounds.value,
       carriage_collect: carriageCollect.checked,
+      observe_stars: observeStars.checked,
+      observe_categories: observeCategories.value
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean),
+      observe_miss_action: observeMissAction.value,
+      observe_switch_map_id: observeSwitchMap.value.trim(),
       return_on_full_chests: returnOnChests.value,
       auto_open_chests: autoChests.checked,
       max_chests_per_trip: maxChests.value,

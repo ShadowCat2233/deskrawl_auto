@@ -46,6 +46,17 @@ pub enum FarmPriority {
     MythicFirst,
 }
 
+/// 观星未命中时的处理方式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObserveMissAction {
+    /// 回城整理后重进当前同一张图（默认）。
+    #[default]
+    ReenterSame,
+    /// 回城整理后改刷指定图（`observe_switch_map_id`，为空时用 `secondary_map_id`）。
+    SwitchMap,
+}
+
 /// 死亡恢复策略。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -253,6 +264,14 @@ pub struct DeepSettings {
     pub field_pickup_threshold: u32,
     /// 一次进图内最多场中拾取轮数。
     pub field_pickup_max_rounds: u32,
+    /// 观星：结算时按本局新增高价值奖励判定，未命中则跳过本局（不计轮次）并重进/切图（默认关闭）。
+    pub observe_stars: bool,
+    /// 观星高价值类别键列表（`divine`/`black_mist`/`four_affix_legendary`/`rule_legendary`/`rune`/`gem`/`chest`/`legendary_rein`/`gold_bar`；空表示全部）。
+    pub observe_categories: Vec<String>,
+    /// 观星未命中处理：`reenter_same`（默认）或 `switch_map`。
+    pub observe_miss_action: ObserveMissAction,
+    /// 观星切图目标地图 ID（`switch_map` 且为空时使用 `secondary_map_id`）。
+    pub observe_switch_map_id: String,
     /// 回城整理阶段是否马车收取。
     pub carriage_collect: bool,
     /// 背包宝箱达到该数量即回城开箱后继续同一地图（0 关闭；1–200；需同时开启 `auto_open_chests` 才会实际开箱）。
@@ -307,6 +326,10 @@ impl Default for DeepSettings {
             stabilize_samples: 2,
             pickup_ground: true,
             return_on_full_chests: 0,
+            observe_stars: false,
+            observe_categories: Vec::new(),
+            observe_miss_action: ObserveMissAction::ReenterSame,
+            observe_switch_map_id: String::new(),
             pickup_in_field: false,
             field_pickup_threshold: 10,
             field_pickup_max_rounds: 4,
@@ -405,6 +428,23 @@ impl DeepSettings {
         }
         if self.return_on_full_chests > 200 {
             errors.push("deep.return_on_full_chests 应为 0–200（0 关闭）".to_owned());
+        }
+        if !self.observe_switch_map_id.is_empty() && !valid_map_id(&self.observe_switch_map_id) {
+            errors.push(
+                "deep.observe_switch_map_id 不是合法地图 ID（需 1–64 位字母/数字/下划线/连字符）"
+                    .to_owned(),
+            );
+        }
+        let mut seen_cats = BTreeSet::new();
+        for cat in &self.observe_categories {
+            if !crate::deep::observe::valid_observe_category(cat) {
+                errors.push(format!(
+                    "deep.observe_categories 含未知类别 {cat}（允许：divine/black_mist/four_affix_legendary/rule_legendary/rune/gem/chest/legendary_rein/gold_bar）"
+                ));
+            }
+            if !seen_cats.insert(cat.as_str()) {
+                errors.push(format!("deep.observe_categories 重复类别 {cat}"));
+            }
         }
         if !(1..=20).contains(&self.max_deaths_per_map) {
             errors.push("deep.max_deaths_per_map 应为 1–20".to_owned());

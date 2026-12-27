@@ -19,7 +19,8 @@ use crate::round::RoundOutcome;
 
 use super::bucket::{BucketStep, step_disposition};
 use super::equip::{plan_equip_upgrades, relocate_candidate_index};
-use super::settings::{DeathPolicy, FarmPriority, FarmStrategy, OverflowPolicy};
+use super::observe::{observe_gain, observe_snapshot};
+use super::settings::{DeathPolicy, FarmPriority, FarmStrategy, ObserveMissAction, OverflowPolicy};
 use super::target::{DIFFICULTY_RETRY_COOLDOWN_MS, PRIORITY_RETRY_COOLDOWN_MS, choose_next_target};
 use super::types::{
     DeepRuntime, NativeAction, NativeRequest, NativeResult, PendingNative, PendingTarget,
@@ -1150,6 +1151,13 @@ fn step_stabilizing(
                     .stabilize_map_id
                     .clone()
                     .or_else(|| obs.status.active_map_key.clone());
+                if m.settings.deep.observe_stars {
+                    m.state.deep.observe_baseline =
+                        Some(observe_snapshot(obs, &m.settings.deep.observe_categories));
+                    m.state.deep.observe_pickup_rounds = 0;
+                } else {
+                    m.state.deep.observe_baseline = None;
+                }
                 set_status(m, Status::InCombat, now, report);
             }
         }
@@ -1634,6 +1642,29 @@ fn step_in_combat(
         return;
     }
 
+    // 观星：结算前若仍有地面掉落，先分批拾取，确保奖励进入背包后再判定。
+    if m.settings.deep.observe_stars
+        && !is_mythic
+        && obs.status.ground_drops.is_some_and(|g| g > 0)
+        && m.state.deep.observe_pickup_rounds < 8
+    {
+        if let Some(_res) = dispatch_once(
+            m,
+            backend,
+            obs,
+            NativeAction::PickupGround {
+                max_pickups: FIELD_PICKUP_BATCH,
+            },
+            None,
+            now,
+            report,
+        ) {
+            m.state.deep.observe_pickup_rounds =
+                m.state.deep.observe_pickup_rounds.saturating_add(1);
+        }
+        return;
+    }
+
     let panel_done = obs.status.map_completion_shown == Some(true)
         || (obs.status.map_completion_shown.is_none() && obs.status.completion_shown == Some(true));
 
@@ -1666,6 +1697,54 @@ fn step_in_combat(
 
     // 普通图完成面板显示。
     if !is_mythic && panel_done {
+        // 观星：与入图基线比较，未出现新增高价值奖励则跳过本局（不计轮次、不切换双图游标）。
+        if m.settings.deep.observe_stars {
+            let current = observe_snapshot(obs, &m.settings.deep.observe_categories);
+            let hit = m
+                .state
+                .deep
+                .observe_baseline
+                .as_ref()
+                .is_none_or(|base| observe_gain(base, &current));
+            if !hit {
+                m.state.deep.observe_next_map = None;
+                if m.settings.deep.observe_miss_action == ObserveMissAction::SwitchMap {
+                    let want = if m.settings.deep.observe_switch_map_id.is_empty() {
+                        m.settings.deep.secondary_map_id.clone()
+                    } else {
+                        m.settings.deep.observe_switch_map_id.clone()
+                    };
+                    let cur_id = m.state.deep.current_map_id.clone();
+                    if !want.is_empty()
+                        && cur_id.as_deref() != Some(want.as_str())
+                        && obs.maps.iter().any(|mp| {
+                            mp.map_id == want
+                                && mp.map_type == "Normal"
+                                && !mp.is_unavailable
+                                && !mp.is_locked_in_demo
+                        })
+                    {
+                        m.state.deep.observe_next_map = Some(want);
+                    }
+                }
+                m.state.deep.observe_missed_runs =
+                    m.state.deep.observe_missed_runs.saturating_add(1);
+                report.note(
+                    "observe_miss",
+                    format!(
+                        "观星未命中高价值奖励：本局跳过不计轮次（累计跳过 {} 次）{}",
+                        m.state.deep.observe_missed_runs,
+                        m.state
+                            .deep
+                            .observe_next_map
+                            .as_ref()
+                            .map_or_else(String::new, |id| format!("，下局改刷 {id}"))
+                    ),
+                );
+                start_returning_town(m, TownAfterIntent::ContinueSameMap, now, report);
+                return;
+            }
+        }
         m.state.cycles = m.state.cycles.saturating_add(1);
         if m.settings.deep.strategy == FarmStrategy::CrossDifficulty {
             m.state.deep.diff_stage_runs = m.state.deep.diff_stage_runs.saturating_add(1);
@@ -2413,6 +2492,22 @@ fn step_finish_town(
             m.set(Status::EnteringMap, now, report);
         }
         Some(TownAfterIntent::ContinueSameMap) => {
+            // 观星未命中切图：改刷指定地图（仅普通图；未知地图回退重进当前图）。
+            if let Some(id) = m.state.deep.observe_next_map.take() {
+                let tier = obs
+                    .maps
+                    .iter()
+                    .find(|mp| mp.map_id == id && mp.map_type == "Mythic")
+                    .map(|_| m.state.deep.mythic_target_tier.max(ds.mythic_start_tier))
+                    .unwrap_or(0);
+                m.state.deep.settle_intent_after_town = Some(TownAfterIntent::EnterTarget);
+                m.state.deep.pending_enter_map_id = Some(id);
+                m.state.deep.pending_enter_tier = tier;
+                m.state.deep.enter_map_issued = false;
+                m.state.deep.entering_from_priority = false;
+                m.set(Status::EnteringMap, now, report);
+                return;
+            }
             if let Some(cur_id) = m.state.deep.current_map_id.clone() {
                 let tier = obs
                     .maps
@@ -2434,6 +2529,7 @@ fn step_finish_town(
 }
 
 fn choose_and_queue(m: &mut Machine, obs: &Observation, now: &Now, report: &mut Report) {
+    m.state.deep.observe_next_map = None;
     match choose_next_target(&m.settings.deep, obs, &m.state.deep, now.ms) {
         TargetDecision::DifficultyStep { difficulty, label } => {
             let cur_v = obs

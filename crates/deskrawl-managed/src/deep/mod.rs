@@ -2,6 +2,7 @@
 
 pub mod disposition;
 pub mod equip;
+pub mod observe;
 pub mod settings;
 pub mod target;
 pub mod types;

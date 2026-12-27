@@ -9,7 +9,7 @@ use deskrawl_managed::sim::{SimGame, SimSlot};
 use deskrawl_managed::{
     BulkAction, BulkOutcome, Command, DeepSettings, DispositionAction, FarmPriority, FarmStrategy,
     Machine, MachineState, ManagedSettings, MapCandidateLite, NativeAction, NativeResult,
-    OverflowPolicy, Status, StopOutcome, TownAfterIntent, restore_state,
+    ObserveMissAction, OverflowPolicy, Status, StopOutcome, TownAfterIntent, restore_state,
 };
 use std::collections::VecDeque;
 
@@ -1524,4 +1524,81 @@ fn return_on_full_chests_zero_keeps_old_flow() {
             "关闭阈值时不应因背包宝箱回城"
         );
     }
+}
+
+#[test]
+fn observe_miss_skips_round_and_reenters_same_map() {
+    let mut g = deep_game();
+    let mut s = deep_settings();
+    s.deep.observe_stars = true;
+    s.deep.pickup_ground = false;
+    s.deep.carriage_collect = false;
+    let mut m = Machine::new(s, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    g.map_completion_shown = true;
+    tick_dt(&mut m, &mut g, 600);
+    assert_eq!(m.state.cycles, 0, "观星未命中跳过局不计轮次");
+    assert_eq!(m.state.deep.observe_missed_runs, 1);
+    assert_eq!(m.state.status, Status::ReturningTown);
+    assert_eq!(
+        m.state.deep.settle_intent_after_town,
+        Some(TownAfterIntent::ContinueSameMap)
+    );
+    drive_until(&mut m, &mut g, 400, 600, "回城后重进 MapA", |m, g| {
+        m.state.status == Status::InCombat
+            && count_native(
+                g,
+                |a| matches!(a, NativeAction::EnterMap { map_id, .. } if map_id == "MapA"),
+            ) >= 2
+    });
+    assert_eq!(m.state.cycles, 0, "重进后仍未计轮次");
+}
+
+#[test]
+fn observe_hit_counts_cycle_when_divine_gained() {
+    let mut g = deep_game();
+    let mut s = deep_settings();
+    s.deep.observe_stars = true;
+    s.deep.pickup_ground = false;
+    s.deep.carriage_collect = false;
+    let mut m = Machine::new(s, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    // 模拟本局获得一件神圣（Divine=4）装备。
+    g.inventory
+        .insert(70, SimSlot::gear("loot-divine", 4, Some(5.0), false));
+    g.map_completion_shown = true;
+    tick_dt(&mut m, &mut g, 600);
+    assert_eq!(m.state.cycles, 1, "命中高价值奖励应正常计轮次");
+    assert_eq!(m.state.deep.observe_missed_runs, 0);
+    assert_eq!(m.state.status, Status::ReturningTown);
+    assert_eq!(
+        m.state.deep.settle_intent_after_town,
+        Some(TownAfterIntent::EnterTarget)
+    );
+}
+
+#[test]
+fn observe_miss_switch_map_reenters_other_map() {
+    let mut g = deep_game();
+    let mut s = deep_settings();
+    s.deep.strategy = FarmStrategy::DualMap;
+    s.deep.primary_map_id = "MapA".to_owned();
+    s.deep.secondary_map_id = "MapB".to_owned();
+    s.deep.observe_stars = true;
+    s.deep.observe_miss_action = ObserveMissAction::SwitchMap;
+    s.deep.pickup_ground = false;
+    s.deep.carriage_collect = false;
+    let mut m = Machine::new(s, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    g.map_completion_shown = true;
+    tick_dt(&mut m, &mut g, 600);
+    assert_eq!(m.state.cycles, 0);
+    assert_eq!(m.state.deep.observe_next_map.as_deref(), Some("MapB"));
+    drive_until(&mut m, &mut g, 400, 600, "改刷 MapB", |m, g| {
+        m.state.status == Status::InCombat
+            && count_native(
+                g,
+                |a| matches!(a, NativeAction::EnterMap { map_id, .. } if map_id == "MapB"),
+            ) >= 1
+    });
 }
