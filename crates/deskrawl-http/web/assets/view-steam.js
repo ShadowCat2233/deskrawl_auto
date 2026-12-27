@@ -24,6 +24,10 @@ export function createSteam(ctx, root) {
   const { store, api } = ctx;
   let inventory = null;
   let listings = null;
+  let relistPriceText = "";
+  let relisting = false;
+  let autoRefreshListings = false;
+  let autoRefreshTimer = null;
   let quotes = new Map();
   let market = null;
   // assetid → 输入的买家价文本
@@ -206,6 +210,85 @@ export function createSteam(ctx, root) {
     } catch (err) {
       steamError(err, "撤销失败：");
     } finally {
+      node.disabled = false;
+    }
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  // 改价重挂：撤单 → 轮询库存确认物品回到库存（保留同一 assetid）→ 按新价重新预览并上架。
+  async function relist(node, listing) {
+    if (relisting) return;
+    const { body, errors } = saleBody([{ assetid: listing.assetid, price: relistPriceText }]);
+    if (!body) {
+      toast(errors.join(" "), "error");
+      return;
+    }
+    const ok = await confirmDialog({
+      title: `改价重挂挂单 ${listing.listing_id}`,
+      body: [
+        el("p", { text: listingText(listing) }),
+        "步骤：1) 撤销原挂单并等待物品回到 Steam 库存（最长轮询 60 秒）；2) 以新价格重新预览；3) 确认后按新价上架（可能需手机令牌确认）。",
+        "任一步失败都会停止后续步骤，结果以回执与 Steam 页面为准。",
+      ],
+      confirmText: "撤单并继续改价",
+      danger: true,
+    });
+    if (!ok) return;
+    relisting = true;
+    node.disabled = true;
+    try {
+      await api.post("/auction/cancel", { listing_ids: [listing.listing_id], confirm: true });
+      cancelSelected.delete(listing.listing_id);
+      toast("已提交撤单，正在等待物品回到库存……", "info");
+      let item = null;
+      for (let i = 0; i < 30; i++) {
+        await sleep(2000);
+        try {
+          const inv = await api.get("/steam/inventory?refresh=1");
+          item = (inv?.items ?? []).find((it) => it.assetid === listing.assetid) ?? null;
+        } catch {
+          item = null;
+        }
+        if (item) break;
+      }
+      if (!item) {
+        toast("60 秒内未在 Steam 库存看到该物品回到库存，已停止重挂；请稍后刷新库存确认后再手动上架。", "error");
+        await fetchListings(null);
+        return;
+      }
+      inventory = { items: (inventory?.items ?? []).filter((it) => it.assetid !== item.assetid).concat(item) };
+      const preview = await api.post("/auction/preview", body);
+      const ok2 = await confirmDialog({
+        title: "按新价重新上架",
+        body: [
+          ...previewWarnings(preview).map((text) => el("p", { class: "banner banner-warn small", text })),
+          el("ul", { class: "preview-list" }, ...preview.items.map((line) => el("li", { text: previewLine(line) }))),
+          `合计：买家支付 ${formatMinor(preview.total_buyer)}，你实得 ${formatMinor(preview.total_seller)}（货币代码 ${preview.currency}）。`,
+        ],
+        confirmText: "确认按新价上架",
+        danger: true,
+      });
+      if (!ok2) {
+        toast("已撤单并取回库存，未重新上架。", "info");
+        renderInventory();
+        return;
+      }
+      await api.post("/auction/start", {
+        ...body,
+        confirm: true,
+        expected_total: preview.total_seller,
+        expected_currency: preview.currency,
+      });
+      relistPriceText = "";
+      toast("已按新价提交上架，结果见回执页。", "ok");
+      renderInventory();
+    } catch (err) {
+      steamError(err, "改价重挂失败：");
+    } finally {
+      relisting = false;
       node.disabled = false;
     }
   }
@@ -427,6 +510,34 @@ export function createSteam(ctx, root) {
       });
       list.append(el("li", {}, el("label", { class: "steam-item" }, check, el("span", { text: listingText(listing) }))));
     }
+    const selectedOne =
+      cancelSelected.size === 1
+        ? rows.find((l) => cancelSelected.has(l.listing_id)) ?? null
+        : null;
+    const relistInput = el("input", {
+      type: "text",
+      placeholder: "新买家价，如 1.15",
+      value: relistPriceText,
+    });
+    relistInput.addEventListener("input", () => {
+      relistPriceText = relistInput.value;
+    });
+    const autoCb = el("input", { type: "checkbox", checked: autoRefreshListings });
+    autoCb.addEventListener("change", () => {
+      autoRefreshListings = autoCb.checked;
+      if (autoRefreshTimer) {
+        clearInterval(autoRefreshTimer);
+        autoRefreshTimer = null;
+      }
+      if (autoRefreshListings) {
+        autoRefreshTimer = setInterval(() => {
+          if (!root.hidden && steamActions(state()).canFetch && !relisting) {
+            fetchListings(null);
+          }
+        }, 5000);
+      }
+      renderListings();
+    });
     replace(
       listingsCard,
       el("h2", { text: "我的挂单" }),
@@ -439,6 +550,27 @@ export function createSteam(ctx, root) {
           disabled: !cancelSelected.size || !actions.canFetch,
         }),
       ),
+      el(
+        "div",
+        { class: "form-row" },
+        el("label", { class: "check" }, autoCb, el("span", { text: "自动刷新挂单（每 5 秒，仅在当前页可见时）" })),
+      ),
+      el("p", {
+        class: "muted small",
+        text: "追踪节奏参考：挂单约 5 秒、成交/确认约 15 秒、Steam 库存约 30 秒、底价约 1 分钟；成功价缓存 10 分钟（/market/quotes 命中缓存时 cached=true）。",
+      }),
+      selectedOne && selectedOne.assetid
+        ? el(
+            "div",
+            { class: "form-row" },
+            relistInput,
+            button("改价重挂所选", (e) => relist(e.currentTarget, selectedOne), {
+              kind: "primary",
+              disabled: !actions.canFetch || relisting,
+            }),
+            el("span", { class: "muted small", text: "先撤单，待物品回到 Steam 库存后再按新价重新上架" }),
+          )
+        : el("p", { class: "muted small", text: "勾选 1 个挂单后可填写新买家价并“改价重挂”。" }),
       listings === null
         ? el("p", { class: "muted", text: "尚未读取挂单。" })
         : rows.length
