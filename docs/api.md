@@ -598,7 +598,7 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 
 ## 21. M16 宝石 10 合 1 制作与技能预设（规范见 `m16-spec.md` 第 7 节，D-051）
 
-组件协议新增 `ArmM16`（27）、`M16Query`（28）、`M16CraftRecipe`（29）、`M16EquipSkill`（30），使用 `actions.json` 独立 `m16` 段（7 方法 / 3 单例 / 14 字段），与 M13/M14 白名单互不影响。宿主默认仅允许本地（离线）角色写入（宿主查 `save_state.online` + 组件查 `save_character_mode` 双重门禁），手动写操作必须 `confirm_risk: true`。日志 category 为 `m16`。
+组件协议新增 `ArmM16`（27）、`M16Query`（28）、`M16CraftRecipe`（29）、`M16EquipSkill`（30），使用 `actions.json` 独立 `m16` 段（当前 **11 方法 / 5 单例 / 18 字段**，含 M16b 扩展），与 M13/M14 白名单互不影响。宿主默认仅允许本地（离线）角色写入（宿主查 `save_state.online` + 组件查 `save_character_mode` 双重门禁），手动写操作必须 `confirm_risk: true`。日志 category 为 `m16`。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -609,14 +609,14 @@ M6 起 `deskrawl_auto` 按 `app-spec.md` 第 1.3 节判定单实例：以数据�
 | GET / POST | `/api/v1/m16/skills/presets` | 读/保存 `settings.m16`。POST 请求 `{settings?: <部分字段补丁>, expected_revision?, confirm_risk?}`（也可把补丁字段放顶层），返回 `{settings, revision}`。开启 `skill_auto_preset_enabled` 必须同时 `confirm_auto: true` 且 `skill_preset_enabled: true`。 |
 | POST | `/api/v1/m16/skills/apply` | `{preset_name?, confirm_risk: true}` → 手动应用指定预设（须当前完全可执行）或按等级自动选最高可执行预设；逐步独立备份与回读核验，任一槽失败即停，绝不发送空技能卸下。 |
 
-### 21.1 神秘商人自动购买（M16b，D-052，撤销 D-041 的只读限制）
+### 21.1 神秘商人自动购买（M16b，D-052 撤销 D-041 只读限制；D-053 实机定稿修正）
 
-`M16Actions` 扩展为 **9 方法 / 4 单例 / 15 字段**，新增 `CommandKind::M16MerchantBuy = 31` 与 `settings.m16.merchant_buy_enabled`（默认 `false`）。仅本地离线角色可购买，且只买 `SaveSystem` 物品字典可按 `asset` 解析的**确定性商品**（不把 `hzy` 十连或 `iak` 随机赌博加入白名单）。组件在购买前强制核对 `MerchantUI.qtx` 货币上下文：请求 `currency_asset` 为 `null` 时要求 `qtx` 为空（纯金币模式），为某材料资源名时要求 `qtx` 反查资源名与之完全相等，否则返回拒绝，**绝不退而错扣金币**；同时用静态单价函数 `hzw(item)` 检查 `0 < price <= max_unit_price` 后单次调用原生购买核心 `iae(item, 1)`。原生 `iae` 在线拒绝在线角色，故在线自动购买不开放。
+`M16Actions` 扩展为 **11 方法 / 5 单例 / 18 字段**（D-053 实机定稿：`merchant_unit_price` 为 `Static` `hzw`，`merchant_buy_execute` 为 `Singleton` `iae`，`merchant_show` 为 `MerchantUI.Show`、`merchant_balance` 为 `hzz`；单例新增 `merchant_ui` 与 `inventory`；字段新增 `mui_currency_item`、`inv_material_dict`、`di_merchant_stock`、`di_merchant_currency`），新增 `CommandKind::M16MerchantBuy = 31` 与 `settings.m16.merchant_buy_enabled`（默认 `false`）。仅本地离线角色可购买。离线神秘商人真实商品在 NPC `DialogueInteractable.MerchantStock`（10 个 `RandomEquipment` 部位盲盒），货币为 `MerchantCurrencyOverride`（`SoulShard`）；云端 `SaveSystem.oyh`（`MerchantState`）仅作回退。组件购买前核对 `MerchantUI.qtx`（`mui_currency_item`）：不符时先从匹配货币的 `DialogueInteractable` 调原生 `MerchantUI.Show` 同步货币上下文并复核，仍不符则拒绝，**绝不退而错扣金币**；随后用 `hzw(item)` 校验单价上限、`hzz()` 校验余额充足，再单次调用原生购买核心 `iae(item, 1)`（盲盒内部原生分派离线 `LootManager` 摇装，不走十连 `hzy` 或云端 `gambleDraw` 队列 `iak`）。原生 `iae` 在线拒绝，在线购买不开放。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/v1/m16/merchant/overview` | query：`currency_asset?`；拉取 `MerchantState` 报价列表 `quotes`、当前对应货币预算量 `budget`、`enabled` 与 `pending`。只读。 |
-| POST | `/api/v1/m16/merchant/run` | `{currency_asset?: String|null, reserve_amount?: i64>=0（默认 0）, max_count?: 1..=20（默认 1）, max_unit_price?: i64（默认 1000000）, quotes?: 可选显式报价覆盖, confirm_risk: true, expected_revision?}`。纯函数 `plan_merchant_buy_steps` 按预算扣除保留线后截断件数；首次备份先于装钩子/开会话；每次单件独立备份并写 `runtime/m16-merchant-pending.json`（记录货币前值与目标商品背包数量前值），投递一次后外部快照核验货币减少与商品到货才闭环删 pending 继续；非 Ok/超时只核验不重发，不确定保留 pending 冻结（重复请求 409）。 |
+| GET | `/api/v1/m16/merchant/overview` | query：`currency_asset?`（`SoulShard` 等或省略走金币）；优先用 M16 `M16QueryKind::MerchantShops`（code 3）分页拉取场景 NPC 商店报价并按 `(base_item_id, price)` 去重（空或失败时回退 `MerchantState`）；`budget` 对材料货币通过外部只读 `Inventory` 材料计数字典（`pmt`，`Dictionary<ItemData, Int32>`）读取，金币读 `PlayerData.Gold`。只读。 |
+| POST | `/api/v1/m16/merchant/run` | `{currency_asset?: String|null, reserve_amount?: i64>=0（默认 0）, max_count?: 1..=20（默认 1）, max_unit_price?: i64（默认 1000000）, quotes?: 可选显式报价覆盖, confirm_risk: true, expected_revision?}`。纯函数 `plan_merchant_buy_steps` 按预算扣除保留线后截断件数；首次备份先于装钩子/开会话；每次单件独立备份并写 `runtime/m16-merchant-pending.json`（记录货币前值、目标商品数量与背包占格前值），投递一次后外部快照核验货币减少且（目标商品增加或背包占格增加）才闭环删 pending 继续（盲盒模板不在背包时按占格增量判定）；非 Ok/超时只核验不重发，不确定保留 pending 冻结（重复请求 409）。 |
 | POST | `/api/v1/m16/merchant/pending/clear` | `{confirm_risk: true, intent_id}` → 人工核对后清除匹配购买 pending。 |
 
 前端在“合成与拍卖”页底部展示“宝石 10 合 1 制作”、“战斗技能预设”和“神秘商人自动购买”三个卡片（`view-m16.js` / `m16-logic.js`）。真机验收步骤见 `docs/pending-user.md` P-012、P-013。

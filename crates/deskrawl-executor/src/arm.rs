@@ -1118,6 +1118,25 @@ pub fn check_m16_payload(
     let save_busy =
         check_reads(&payload.m16.reads, rt).map_err(|e| m16_err("save_busy", e.reason_text()))?;
 
+    let di_field_cls = &payload
+        .m16
+        .field("di_merchant_stock")
+        .ok_or_else(|| m16_err("di_merchant_stock", "缺少 NPC 商品数组字段"))?
+        .class;
+    if di_field_cls.name != "DialogueInteractable" {
+        return Err(m16_err(
+            "di_merchant_stock",
+            "NPC 商品数组字段声明类名不是 DialogueInteractable",
+        ));
+    }
+    let dialogue_class = rt
+        .resolve_class(
+            &di_field_cls.image,
+            &di_field_cls.namespace,
+            &di_field_cls.name,
+        )
+        .ok_or_else(|| m16_err("di_merchant_stock", "DialogueInteractable 类解析失败"))?;
+
     Ok(M16ArmedSet {
         adapter_digest,
         payload: payload.clone(),
@@ -1127,5 +1146,6 @@ pub fn check_m16_payload(
         constants: payload.m16.constants.clone(),
         save_busy,
         recipe_class,
+        dialogue_class,
     })
 }

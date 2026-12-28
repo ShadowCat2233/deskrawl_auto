@@ -40,11 +40,15 @@ pub enum M16MethodKey {
     MerchantUnitPrice,
     /// 商人单件购买执行 `iae`（`Singleton` merchant_ui，固定 `count=1` 调用）。
     MerchantBuyExecute,
+    /// 原生开店入口 `Show`（`Singleton` `merchant_ui`，`(String, ItemData[], ItemData)->Void`），用于同步 `qtx` 货币上下文。
+    MerchantShow,
+    /// 当前货币余额查询 `hzz`（`Singleton` `merchant_ui`，`()->Int32`，按 `qtx` 自动取材料或金币）。
+    MerchantBalance,
 }
 
 impl M16MethodKey {
-    /// 全部 7 个逻辑键。
-    pub const ALL: [M16MethodKey; 9] = [
+    /// 全部逻辑键（11 项）。
+    pub const ALL: [M16MethodKey; 11] = [
         Self::CraftCanCraft,
         Self::CraftExecute,
         Self::AbilityByKey,
@@ -54,6 +58,8 @@ impl M16MethodKey {
         Self::AbilitySlotEquip,
         Self::MerchantUnitPrice,
         Self::MerchantBuyExecute,
+        Self::MerchantShow,
+        Self::MerchantBalance,
     ];
 
     /// JSON 中的 snake_case 键名。
@@ -68,6 +74,8 @@ impl M16MethodKey {
             Self::AbilitySlotEquip => "ability_slot_equip",
             Self::MerchantUnitPrice => "merchant_unit_price",
             Self::MerchantBuyExecute => "merchant_buy_execute",
+            Self::MerchantShow => "merchant_show",
+            Self::MerchantBalance => "merchant_balance",
         }
     }
 
@@ -104,7 +112,9 @@ impl M16MethodKey {
             Self::AbilityByKey | Self::AbilityIsLearned | Self::AbilityLevel => {
                 Some(M16SingletonKey::AbilityBook)
             }
-            Self::MerchantBuyExecute => Some(M16SingletonKey::MerchantUi),
+            Self::MerchantBuyExecute | Self::MerchantShow | Self::MerchantBalance => {
+                Some(M16SingletonKey::MerchantUi)
+            }
             _ => None,
         }
     }
@@ -120,6 +130,8 @@ impl M16MethodKey {
             Self::AbilitySlotEquip => &[I, "AbilityData"],
             Self::MerchantUnitPrice => &["ItemData"],
             Self::MerchantBuyExecute => &["ItemData", I],
+            Self::MerchantShow => &[S, "ItemData[]", "ItemData"],
+            Self::MerchantBalance => &[],
         }
     }
 
@@ -130,7 +142,8 @@ impl M16MethodKey {
             Self::CraftExecute => B,
             Self::AbilityByKey | Self::AbilitySlotGet => "AbilityData",
             Self::AbilityLevel | Self::MerchantUnitPrice => I,
-            Self::MerchantBuyExecute => TYPE_VOID,
+            Self::MerchantBuyExecute | Self::MerchantShow => TYPE_VOID,
+            Self::MerchantBalance => I,
         }
     }
 }
@@ -146,15 +159,18 @@ pub enum M16SingletonKey {
     AreaManager,
     /// `merchant_ui`（`MerchantUI`）。
     MerchantUi,
+    /// `inventory`（`Inventory`，背包与材料计数单例）。
+    Inventory,
 }
 
 impl M16SingletonKey {
-    /// 全部 4 个单例键。
-    pub const ALL: [M16SingletonKey; 4] = [
+    /// 全部 5 个单例键。
+    pub const ALL: [M16SingletonKey; 5] = [
         Self::AbilityBook,
         Self::SaveSystem,
         Self::AreaManager,
         Self::MerchantUi,
+        Self::Inventory,
     ];
 
     /// JSON 键名。
@@ -164,6 +180,7 @@ impl M16SingletonKey {
             Self::SaveSystem => "save_system",
             Self::AreaManager => "area_manager",
             Self::MerchantUi => "merchant_ui",
+            Self::Inventory => "inventory",
         }
     }
 
@@ -179,6 +196,7 @@ impl M16SingletonKey {
             Self::SaveSystem => "SaveSystem",
             Self::AreaManager => "GameAreaManager",
             Self::MerchantUi => "MerchantUI",
+            Self::Inventory => "Inventory",
         }
     }
 }
@@ -194,7 +212,7 @@ pub struct M16FieldSpec {
     pub value_type: Option<&'static str>,
 }
 
-const M16_FIELD_SPECS: [M16FieldSpec; 15] = [
+const M16_FIELD_SPECS: [M16FieldSpec; 18] = [
     M16FieldSpec {
         key: "recipe_ingredients",
         class_name: "RecipeData",
@@ -268,6 +286,21 @@ const M16_FIELD_SPECS: [M16FieldSpec; 15] = [
     M16FieldSpec {
         key: "mui_currency_item",
         class_name: "MerchantUI",
+        value_type: Some("ItemData"),
+    },
+    M16FieldSpec {
+        key: "inv_material_dict",
+        class_name: "Inventory",
+        value_type: None,
+    },
+    M16FieldSpec {
+        key: "di_merchant_stock",
+        class_name: "DialogueInteractable",
+        value_type: Some("ItemData[]"),
+    },
+    M16FieldSpec {
+        key: "di_merchant_currency",
+        class_name: "DialogueInteractable",
         value_type: Some("ItemData"),
     },
 ];
@@ -809,9 +842,9 @@ mod tests {
     #[test]
     fn m16_counts_and_validation() {
         let m = valid_m16();
-        assert_eq!(m.methods.len(), 9);
-        assert_eq!(m.singletons.len(), 4);
-        assert_eq!(m.fields.len(), 15);
+        assert_eq!(m.methods.len(), 11);
+        assert_eq!(m.singletons.len(), 5);
+        assert_eq!(m.fields.len(), 18);
         m.validate().unwrap();
 
         // Dynamic 条目不允许带 receiver

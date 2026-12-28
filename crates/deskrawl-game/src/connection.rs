@@ -90,6 +90,7 @@ pub fn verify_module_image(
 #[derive(Debug)]
 struct Auxiliary {
     save: Result<AuxiliaryRuntime, String>,
+    inventory_materials: Result<AuxiliaryRuntime, String>,
     localization: Result<AuxiliaryRuntime, String>,
     inputs: Result<CatalogInputs, String>,
     write: Result<WriteRuntime, String>,
@@ -154,6 +155,7 @@ fn locate(
         expected.insert(key, ExpectedClass::from_model(&model, key, index)?);
     }
     let save = identify_save_system(&model, &logical);
+    let inventory_materials = crate::auxiliary::identify_inventory_materials(&model);
     let localization = identify_localization_manager(&model);
     let manager = identify_game_manager(&model);
     let state = StateTypes::identify(&model);
@@ -164,6 +166,7 @@ fn locate(
     let world_boss_types = crate::map_target::WorldBossTypes::identify(&model);
     let mut indices: Vec<u32> = logical.iter().map(|(_, index)| index).collect();
     indices.extend(save.iter().chain(&localization).map(|t| t.index));
+    indices.extend(inventory_materials.iter().map(|t| t.index));
     indices.extend(manager.iter().map(|(t, _)| t.index));
     indices.extend(state.indices());
     indices.extend(character_types.indices());
@@ -205,6 +208,7 @@ fn locate(
     };
     let aux = Auxiliary {
         save: auxiliary(save),
+        inventory_materials: auxiliary(inventory_materials),
         localization: auxiliary(localization),
         inputs: CatalogInputs::from_model(&model, &logical, &catalog).map_err(reason),
         write: write.map_err(|r| format!("写入所需的游戏结构无法识别：{r}")),
@@ -524,6 +528,23 @@ impl GameConnection {
         self.refresh()?;
         let save = self.aux.save.as_ref().ok();
         Ok(self.aux.character.read(&self.process, &self.runtime, save))
+    }
+
+    /// 纯外部只读读取材料计数表 `Inventory` 中指定资源名物品的数量（金币等材料若走独立表则各自对应）；
+    /// 字典中不存在该项返回 `Ok(Some(0))`，结构不可用时返回错误。
+    pub fn inventory_material_count(&mut self, asset: &str) -> Result<Option<i64>, GameError> {
+        self.refresh()?;
+        let save = self.aux.save.as_ref().map_err(|e| {
+            crate::auxiliary::aux("inventory_materials", format!("物品字典不可用：{e}"))
+        })?;
+        let mats = self.aux.inventory_materials.as_ref().map_err(|e| {
+            crate::auxiliary::aux("inventory_materials", format!("材料计数结构不可用：{e}"))
+        })?;
+        let Some(item_obj) = save.item_object_by_asset(&self.process, &self.runtime, asset)? else {
+            return Ok(Some(0));
+        };
+        let n = mats.material_count_of_item(&self.process, &self.runtime, item_obj)?;
+        Ok(Some(n.unwrap_or(0)))
     }
 
     /// 读取在线关卡波次掉落计划预览（`docs/m12a-spec.md`，纯只读，不留本地历史）。

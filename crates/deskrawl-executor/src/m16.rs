@@ -207,7 +207,7 @@ impl<'a> Runner<'a> {
         }
         if let Some(entries) = self.rt.dict_ref_entries(dict) {
             for (k, v) in entries.into_iter().take(MAX_DICT_ITEMS * 8) {
-                if v.0 == 0 {
+                if v.0 == 0 || !self.rt.safe_ref_handle(k) {
                     continue;
                 }
                 if let Some(name) = self.rt.read_string(k).filter(|s| !s.is_empty()) {
@@ -544,6 +544,109 @@ fn run_m16_inner(
             );
             out(Outcome::Ok)
         }
+        Command::M16Query {
+            kind: M16QueryKind::MerchantShops,
+            offset,
+            limit,
+        } => {
+            if r.rt.save_system_busy(&r.set.save_busy).is_none() {
+                return refused(RefusedReason::SaveBusy);
+            }
+            let ptr_to_asset = r.item_asset_map();
+            let mut seen_di = std::collections::BTreeSet::new();
+            let mut rows: Vec<serde_json::Value> = Vec::new();
+            for di in r.rt.instances_of_class(r.set.dialogue_class, 512) {
+                if di.0 == 0
+                    || !seen_di.insert(di.0)
+                    || rows.len() >= 2048
+                    || !r.rt.safe_ref_handle(di)
+                {
+                    continue;
+                }
+                let stock = r.rref(di, "di_merchant_stock").unwrap_or(ObjectHandle(0));
+                if stock.0 == 0 || !r.rt.safe_ref_handle(stock) {
+                    continue;
+                }
+                let slen = r.rt.array_len(stock).unwrap_or(0).min(64);
+                if slen == 0 {
+                    continue;
+                }
+                let cur_obj = r
+                    .rref(di, "di_merchant_currency")
+                    .unwrap_or(ObjectHandle(0));
+                if cur_obj.0 != 0 && !r.rt.safe_ref_handle(cur_obj) {
+                    continue;
+                }
+                let cur_asset = if cur_obj.0 != 0 {
+                    match ptr_to_asset.get(&cur_obj.0).cloned() {
+                        Some(a) => Some(a),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+                for j in 0..slen {
+                    if rows.len() >= 2048 {
+                        break;
+                    }
+                    let Some(it) = r.rt.array_ref_at(stock, j) else {
+                        continue;
+                    };
+                    if it.0 == 0 || !r.rt.safe_ref_handle(it) {
+                        continue;
+                    }
+                    let Some(asset) = ptr_to_asset.get(&it.0).cloned() else {
+                        continue;
+                    };
+                    let price = match r.call_i32(
+                        M16MethodKey::MerchantUnitPrice,
+                        &[Arg::Ref(it)],
+                        response,
+                    ) {
+                        Ok(p) => p,
+                        Err(p_err) => return p_err,
+                    };
+                    let slot_label = asset
+                        .strip_prefix("Random")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| asset.clone());
+                    rows.push(serde_json::json!({
+                        "currency_asset": cur_asset,
+                        "base_item_id": asset,
+                        "slot": slot_label,
+                        "price": price,
+                    }));
+                }
+            }
+            let mut mui_currency_asset: Option<String> = None;
+            if let Some(mui) = r.singleton_opt(M16SingletonKey::MerchantUi) {
+                let qtx = r.rref(mui, "mui_currency_item").unwrap_or(ObjectHandle(0));
+                if qtx.0 != 0 && r.rt.safe_ref_handle(qtx) {
+                    mui_currency_asset = ptr_to_asset.get(&qtx.0).cloned();
+                }
+            }
+            let balance = match r.call_i32(M16MethodKey::MerchantBalance, &[], response) {
+                Ok(b) => b,
+                Err(p_err) => return p_err,
+            };
+            let total = rows.len();
+            let start = (*offset as usize).min(total);
+            let end = start.saturating_add(*limit as usize).min(total);
+            let page = rows[start..end].to_vec();
+            set_json(
+                response,
+                serde_json::json!({
+                    "total": total,
+                    "offset": start,
+                    "limit": limit,
+                    "items": page,
+                    "mui_currency_asset": mui_currency_asset,
+                    "mui_currency_balance": balance,
+                    "truncated": false,
+                }),
+            );
+            out(Outcome::Ok)
+        }
         Command::M16CraftRecipe {
             output_asset,
             ingredients,
@@ -720,7 +823,7 @@ fn run_m16_inner(
             let mut ptr_to_asset: HashMap<usize, String> = HashMap::new();
             if let Some(entries) = r.rt.dict_ref_entries(dict) {
                 for (k, v) in entries.into_iter().take(MAX_DICT_ITEMS * 8) {
-                    if v.0 == 0 {
+                    if v.0 == 0 || !r.rt.safe_ref_handle(k) {
                         continue;
                     }
                     let Some(name) = r.rt.read_string(k).filter(|s| !s.is_empty()) else {
@@ -739,12 +842,69 @@ fn run_m16_inner(
                 );
                 return refused(RefusedReason::ItemNotFound);
             }
-            // 2. 严格货币上下文核对：绝不在货币模式不符时退而错扣金币。
-            let qtx = r.rref(mui, "mui_currency_item").unwrap_or(ObjectHandle(0));
-            let currency_ok = match currency_asset {
+            // 2. 严格货币上下文核对：若当前 qtx 与目标货币不符，先从 NPC 商品列表找到对应商店，
+            //    调原生 `MerchantUI::Show` 同步货币上下文（与玩家点开商店完全一致），再复核 qtx；
+            //    仍不一致则直接拒绝，绝不在货币模式不符时退而错扣金币。
+            let mut qtx = r.rref(mui, "mui_currency_item").unwrap_or(ObjectHandle(0));
+            let mut currency_ok = match currency_asset {
                 None => qtx.0 == 0,
                 Some(want) => qtx.0 != 0 && ptr_to_asset.get(&qtx.0).is_some_and(|got| got == want),
             };
+            let mut sync_attempted = false;
+            if !currency_ok {
+                let mut seen_di = std::collections::BTreeSet::new();
+                let mut pair: Option<(ObjectHandle, ObjectHandle)> = None;
+                for di in r.rt.instances_of_class(r.set.dialogue_class, 512) {
+                    if di.0 == 0 || !seen_di.insert(di.0) || !r.rt.safe_ref_handle(di) {
+                        continue;
+                    }
+                    let stock = r.rref(di, "di_merchant_stock").unwrap_or(ObjectHandle(0));
+                    if stock.0 == 0
+                        || !r.rt.safe_ref_handle(stock)
+                        || r.rt.array_len(stock).unwrap_or(0) == 0
+                    {
+                        continue;
+                    }
+                    let cur_obj = r
+                        .rref(di, "di_merchant_currency")
+                        .unwrap_or(ObjectHandle(0));
+                    let match_cur = match currency_asset {
+                        Some(want) => {
+                            cur_obj.0 != 0
+                                && ptr_to_asset.get(&cur_obj.0).is_some_and(|got| got == want)
+                        }
+                        None => cur_obj.0 == 0,
+                    };
+                    if match_cur {
+                        pair = Some((stock, cur_obj));
+                        break;
+                    }
+                }
+                if let Some((stock, cur_obj)) = pair {
+                    sync_attempted = true;
+                    let title_text = currency_asset.as_deref().unwrap_or("Gold");
+                    let title = r.rt.string_new_utf8(title_text).unwrap_or(ObjectHandle(0));
+                    if title.0 != 0 {
+                        if let Err(p_err) = r.invoke(
+                            M16MethodKey::MerchantShow,
+                            None,
+                            &[Arg::Ref(title), Arg::Ref(stock), Arg::Ref(cur_obj)],
+                            ReturnKind::Void,
+                            response,
+                        ) {
+                            return p_err;
+                        }
+                        qtx = r.rref(mui, "mui_currency_item").unwrap_or(ObjectHandle(0));
+                        currency_ok = match currency_asset {
+                            None => qtx.0 == 0,
+                            Some(want) => {
+                                qtx.0 != 0
+                                    && ptr_to_asset.get(&qtx.0).is_some_and(|got| got == want)
+                            }
+                        };
+                    }
+                }
+            }
             if !currency_ok {
                 set_json(
                     response,
@@ -752,6 +912,7 @@ fn run_m16_inner(
                         "error": "currency_context_mismatch",
                         "currency_asset": currency_asset,
                         "mui_currency_is_null": qtx.0 == 0,
+                        "sync_attempted": sync_attempted,
                     }),
                 );
                 return refused(RefusedReason::WrongGameStateOrArea);
@@ -780,7 +941,27 @@ fn run_m16_inner(
                     0,
                 );
             }
-            // 4. 单次调用原生购买入口（固定 count=1，绝不重试，不调用 hzy/iak 随机赌博分支）。
+            // 3.5 原生货币余额门禁（hzz 按 qtx 自动取材料数量或金币）。
+            let balance = match r.call_i32(M16MethodKey::MerchantBalance, &[], response) {
+                Ok(b) => b,
+                Err(p_err) => return p_err,
+            };
+            if balance < price {
+                set_json(
+                    response,
+                    serde_json::json!({
+                        "error": "insufficient_currency_balance",
+                        "price": price,
+                        "balance": balance,
+                    }),
+                );
+                return (
+                    Outcome::Refused(RefusedReason::EntryRequirementsFailed),
+                    price,
+                    0,
+                );
+            }
+            // 4. 单次调用原生购买入口 iae（固定 count=1，绝不重试；对盲盒 iae 内部原生分派离线 LootManager 摇装）。
             match r.invoke(
                 M16MethodKey::MerchantBuyExecute,
                 None,
@@ -841,6 +1022,13 @@ mod tests {
     const MH_MBUY: usize = 9;
     const FH_MUI_CUR: usize = 25;
     const MUI: usize = 105;
+    const FH_INV_DICT: usize = 26;
+    const FH_DI_STOCK: usize = 27;
+    const FH_DI_CUR: usize = 28;
+    const MH_MSHOW: usize = 10;
+    const MH_MBAL: usize = 11;
+    const INV_SINGLETON: usize = 106;
+    const DLG_CLASS: usize = 98;
 
     struct FakeRt {
         refs: HashMap<(usize, usize), usize>,
@@ -866,6 +1054,9 @@ mod tests {
         busy: bool,
         unit_price_ret: i32,
         buy_calls: usize,
+        npc_objs: Vec<usize>,
+        balance_ret: i32,
+        show_calls: usize,
     }
 
     impl FakeRt {
@@ -900,6 +1091,9 @@ mod tests {
                 busy: false,
                 unit_price_ret: 500,
                 buy_calls: 0,
+                npc_objs: Vec::new(),
+                balance_ret: 999_999,
+                show_calls: 0,
             };
             r.refs.insert((SS, 950), 0);
             let _ = FH_BUSY;
@@ -997,6 +1191,7 @@ mod tests {
                 "area_static" => AREA,
                 "ss_static" => SS,
                 "mui_static" => MUI,
+                "inv_static" => INV_SINGLETON,
                 _ => return None,
             };
             Some(StaticFieldRead {
@@ -1123,6 +1318,14 @@ mod tests {
                     self.buy_calls += 1;
                     InvokeResult::Ok(Value::Void)
                 }
+                MH_MSHOW => {
+                    self.show_calls += 1;
+                    if let (Some(_), Some(Arg::Ref(cur))) = (args.first(), args.get(2)) {
+                        self.refs.insert((MUI, FH_MUI_CUR), cur.0);
+                    }
+                    InvokeResult::Ok(Value::Void)
+                }
+                MH_MBAL => InvokeResult::Ok(Value::Int32(self.balance_ret)),
                 _ => InvokeResult::Ok(Value::Void),
             }
         }
@@ -1154,7 +1357,10 @@ mod tests {
                     .collect()
             })
         }
-        fn instances_of_class(&mut self, _: ClassHandle, _: usize) -> Vec<ObjectHandle> {
+        fn instances_of_class(&mut self, class: ClassHandle, _: usize) -> Vec<ObjectHandle> {
+            if class.0 == DLG_CLASS {
+                return self.npc_objs.iter().map(|&o| ObjectHandle(o)).collect();
+            }
             self.recipes.iter().map(|&o| ObjectHandle(o)).collect()
         }
     }
@@ -1248,6 +1454,20 @@ mod tests {
                 vec!["ItemData", "System.Int32"],
                 "System.Void",
             ),
+            (
+                M16MethodKey::MerchantShow,
+                MH_MSHOW,
+                false,
+                vec!["System.String", "ItemData[]", "ItemData"],
+                "System.Void",
+            ),
+            (
+                M16MethodKey::MerchantBalance,
+                MH_MBAL,
+                false,
+                vec![],
+                "System.Int32",
+            ),
         ];
         let resolved_methods = specs
             .into_iter()
@@ -1296,6 +1516,9 @@ mod tests {
             ("area_game_area", FH_AREA),
             ("save_character_mode", FH_MODE),
             ("mui_currency_item", FH_MUI_CUR),
+            ("inv_material_dict", FH_INV_DICT),
+            ("di_merchant_stock", FH_DI_STOCK),
+            ("di_merchant_currency", FH_DI_CUR),
         ];
         M16ArmedSet {
             adapter_digest: [7u8; 32],
@@ -1343,6 +1566,11 @@ mod tests {
                     class: ClassHandle(13),
                     static_field: "mui_static".to_owned(),
                 },
+                crate::state::ResolvedM16Singleton {
+                    key: M16SingletonKey::Inventory,
+                    class: ClassHandle(14),
+                    static_field: "inv_static".to_owned(),
+                },
             ],
             fields: fields_map
                 .into_iter()
@@ -1362,6 +1590,7 @@ mod tests {
                 field: FieldHandle(FH_BUSY),
             },
             recipe_class: ClassHandle(99),
+            dialogue_class: ClassHandle(DLG_CLASS),
         }
     }
 
@@ -1639,5 +1868,105 @@ mod tests {
         );
         assert_eq!(r6.outcome, Outcome::Refused(RefusedReason::ItemNotFound));
         assert_eq!(rt.buy_calls, 2);
+    }
+
+    #[test]
+    fn merchant_shops_query_and_currency_auto_sync() {
+        let set = m16_set();
+        let mut rt = FakeRt::new();
+        // 扩展物品字典：RandomHelm(210) 与 SoulShard(220)
+        let rh_key = rt.alloc_str("RandomHelm");
+        let ss_key = rt.alloc_str("SoulShard");
+        if let Some(entries) = rt.dicts.get_mut(&600) {
+            entries.push((rh_key, 210));
+            entries.push((ss_key, 220));
+        }
+        rt.unit_price_ret = 3;
+        rt.balance_ret = 2000;
+
+        // 无商店报价时应为空列表
+        let q0 = run(
+            &Command::M16Query {
+                kind: M16QueryKind::MerchantShops,
+                offset: 0,
+                limit: 32,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(q0.outcome, Outcome::Ok);
+        let v0: serde_json::Value = serde_json::from_str(q0.result.as_deref().unwrap()).unwrap();
+        assert_eq!(v0["total"], serde_json::json!(0));
+
+        // 构造一个以 SoulShard 为货币的 NPC 商店（商品 RandomHelm）
+        let arr_h = 700;
+        rt.arrays.insert(arr_h, vec![210]);
+        rt.refs.insert((800, FH_DI_STOCK), arr_h);
+        rt.refs.insert((800, FH_DI_CUR), 220);
+        rt.npc_objs.push(800);
+
+        let q1 = run(
+            &Command::M16Query {
+                kind: M16QueryKind::MerchantShops,
+                offset: 0,
+                limit: 32,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(q1.outcome, Outcome::Ok);
+        let v1: serde_json::Value = serde_json::from_str(q1.result.as_deref().unwrap()).unwrap();
+        assert_eq!(v1["total"], serde_json::json!(1));
+        assert_eq!(
+            v1["items"][0]["currency_asset"],
+            serde_json::json!("SoulShard")
+        );
+        assert_eq!(
+            v1["items"][0]["base_item_id"],
+            serde_json::json!("RandomHelm")
+        );
+        assert_eq!(v1["items"][0]["price"], serde_json::json!(3));
+
+        // qtx 初始为空（金币上下文），请求 SoulShard 货币购买 RandomHelm：组件自动调 Show 同步后购买成功。
+        assert_eq!(rt.rref_obj_mui_qtx(), 0);
+        let b1 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "RandomHelm".to_owned(),
+                currency_asset: Some("SoulShard".to_owned()),
+                max_unit_price: 10,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(b1.outcome, Outcome::Ok, "{:?}", b1.result);
+        assert_eq!(rt.show_calls, 1);
+        assert_eq!(rt.buy_calls, 1);
+        assert_eq!(rt.refs.get(&(MUI, FH_MUI_CUR)).copied(), Some(220));
+
+        // 余额不足门禁：balance_ret 小于 price 时拒绝购买
+        rt.balance_ret = 1;
+        let b2 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "RandomHelm".to_owned(),
+                currency_asset: Some("SoulShard".to_owned()),
+                max_unit_price: 10,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(
+            b2.outcome,
+            Outcome::Refused(RefusedReason::EntryRequirementsFailed)
+        );
+        assert_eq!(rt.buy_calls, 1);
+    }
+
+    trait FakeRtExt {
+        fn rref_obj_mui_qtx(&self) -> usize;
+    }
+    impl FakeRtExt for FakeRt {
+        fn rref_obj_mui_qtx(&self) -> usize {
+            self.refs.get(&(MUI, FH_MUI_CUR)).copied().unwrap_or(0)
+        }
     }
 }

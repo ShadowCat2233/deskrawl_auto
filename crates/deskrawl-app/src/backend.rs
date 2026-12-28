@@ -55,6 +55,11 @@ pub trait GameBackend: Send + Sync {
         Err(AppError::Game("当前后端不支持角色装备读取".to_owned()))
     }
 
+    /// 纯外部只读材料计数表中的指定资源名数量（`Ok(None)` 表示结构不可用，调用方可回退背包统计）。
+    fn inventory_material_count(&self, _asset: &str) -> Result<Option<i64>, AppError> {
+        Ok(None)
+    }
+
     /// 仓库页布局与各页解锁/占用状态（M11b，只读）。
     fn storage_state(&self) -> Result<StorageState, AppError> {
         Err(AppError::Game("当前后端不支持仓库页状态读取".to_owned()))
@@ -218,6 +223,10 @@ impl GameBackend for GameReader {
 
     fn character_equipment(&self) -> Result<CharacterEquipment, AppError> {
         self.with_connection(GameConnection::character_equipment)
+    }
+
+    fn inventory_material_count(&self, asset: &str) -> Result<Option<i64>, AppError> {
+        self.with_connection(|conn| conn.inventory_material_count(asset))
     }
 
     fn storage_state(&self) -> Result<StorageState, AppError> {

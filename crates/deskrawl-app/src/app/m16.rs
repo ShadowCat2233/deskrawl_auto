@@ -1173,6 +1173,9 @@ pub struct M16MerchantPendingRecord {
     pub currency_before: i64,
     /// 购买前目标商品在背包的总数量。
     pub item_before: i64,
+    /// 购买前背包非空格子数（盲盒产出为随机装备而非模板资源名本身，需按背包占格增量核验）。
+    #[serde(default)]
+    pub occupied_before: i64,
     /// 发起时间（Unix 毫秒）。
     pub started_at_ms: u64,
 }
@@ -1206,6 +1209,7 @@ impl M16MerchantPendingRecord {
             && self.quoted_price > 0
             && self.currency_before >= 0
             && self.item_before >= 0
+            && self.occupied_before >= 0
     }
 }
 
@@ -1275,11 +1279,17 @@ impl App {
                 .ok()
                 .and_then(|c| c.gold)
                 .ok_or_else(|| AppError::Conflict("无法只读确认当前金币余额，拒绝购买".to_owned())),
-            Some(asset) => Ok(self
-                .inventory_counts_map()?
-                .get(asset)
-                .copied()
-                .unwrap_or(0)),
+            Some(asset) => {
+                // 材料货币（如 SoulShard）存在 Inventory 材料计数字典中而非装备背包槽位，优先读权威材料表。
+                if let Some(n) = self.backend.inventory_material_count(asset)? {
+                    return Ok(n.max(0));
+                }
+                Ok(self
+                    .inventory_counts_map()?
+                    .get(asset)
+                    .copied()
+                    .unwrap_or(0))
+            }
         }
     }
 
@@ -1313,7 +1323,86 @@ impl App {
         Ok(out)
     }
 
-    fn live_merchant_quotes(&self) -> Result<Vec<MerchantBuyQuote>, AppError> {
+    fn m16_merchant_shop_rows(&self) -> Result<Vec<Value>, AppError> {
+        let mut out = Vec::new();
+        let mut offset = 0u32;
+        loop {
+            let v = self.m16_query(M16QueryKind::MerchantShops, offset, 32)?;
+            let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let items = v
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if items.is_empty() {
+                break;
+            }
+            out.extend(items);
+            offset = offset.saturating_add(32);
+            if u64::from(offset) >= total || offset > 4096 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn inventory_occupied_slots(&self) -> i64 {
+        self.backend
+            .snapshot()
+            .ok()
+            .map(|snap| {
+                snap.containers
+                    .into_iter()
+                    .filter(|c| c.kind == ContainerKind::Inventory)
+                    .map(|inv| inv.slots.iter().filter(|s| s.item.is_some()).count() as i64)
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    fn live_merchant_quotes(
+        &self,
+        currency_asset: Option<&str>,
+    ) -> Result<Vec<MerchantBuyQuote>, AppError> {
+        // 1. 优先从 M16 `MerchantShops` 读取当前场景 NPC 商店商品（离线神秘商人 10 部位盲盒在
+        //    `DialogueInteractable.MerchantStock` 中，云端 `SaveSystem.oyh` 离线恒空）。
+        if let Ok(rows) = self.m16_merchant_shop_rows() {
+            let mut out = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for r in rows {
+                let row_cur = r.get("currency_asset").and_then(Value::as_str);
+                if row_cur != currency_asset {
+                    continue;
+                }
+                let base = r
+                    .get("base_item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let price = r.get("price").and_then(Value::as_i64).unwrap_or(0);
+                if base.is_empty() || price <= 0 {
+                    continue;
+                }
+                // 场景中可能存在多个同商品 NPC 实例，报价列表按 (商品, 单价) 去重。
+                if !seen.insert((base.clone(), price)) {
+                    continue;
+                }
+                out.push(MerchantBuyQuote {
+                    base_item_id: base,
+                    slot: r
+                        .get("slot")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    price,
+                });
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+
+        // 2. 回退到 M14 云端库存只读报价（在线/云端缓存库存非空时可用）。
         let (_, v) = self.m14_query_value(deskrawl_exec_proto::M14QueryKind::MerchantState, 0)?;
         let mut raw = Vec::new();
         if let Some(slots) = v.get("slots").and_then(Value::as_array) {
@@ -1341,7 +1430,7 @@ impl App {
 
     /// `GET /api/v1/m16/merchant/overview`：只读报价与当前货币上下文。
     pub fn m16_merchant_overview(&self, currency_asset: Option<&str>) -> Result<Value, AppError> {
-        let quotes = self.live_merchant_quotes()?;
+        let quotes = self.live_merchant_quotes(currency_asset)?;
         let budget = self.merchant_currency_total(currency_asset)?;
         Ok(json!({
             "quotes": quotes,
@@ -1410,7 +1499,7 @@ impl App {
         let pre_backup = self.m14_backup("m16_merchant_precheck")?;
         let quotes = match explicit_quotes {
             Some(q) => q,
-            None => self.live_merchant_quotes()?,
+            None => self.live_merchant_quotes(currency_asset.as_deref())?,
         };
 
         let op = self.begin("executor")?;
@@ -1440,16 +1529,20 @@ impl App {
         let cur_now = self
             .merchant_currency_total(rec.currency_asset.as_deref())
             .ok();
+        // 盲盒模板（如 RandomHelm）不在背包物品中时计数为 0，不能视为快照读取失败。
         let item_now = counts
             .as_ref()
-            .and_then(|m| m.get(&rec.base_item_id).copied());
+            .map(|m| m.get(&rec.base_item_id).copied().unwrap_or(0));
         let (Some(cur_now), Some(item_now)) = (cur_now, item_now) else {
             return (false, false, json!({"snapshot_error": "只读快照不可用"}));
         };
+        let occupied_now = self.inventory_occupied_slots();
+        let slot_gained = occupied_now - rec.occupied_before;
         let spent = rec.currency_before - cur_now;
         let gained = item_now - rec.item_before;
-        let applied = spent >= 1 && gained >= 1;
-        let not_applied = spent <= 0 && gained <= 0;
+        // 盲盒（RandomEquipment）产出为随机装备而非模板资源名，目标物品数量不变但背包占格增加。
+        let applied = spent >= 1 && (gained >= 1 || slot_gained >= 1);
+        let not_applied = spent <= 0 && gained <= 0 && slot_gained <= 0;
         (
             applied,
             not_applied,
@@ -1462,6 +1555,9 @@ impl App {
                 "item_before": rec.item_before,
                 "item_after": item_now,
                 "item_gained": gained,
+                "occupied_before": rec.occupied_before,
+                "occupied_after": occupied_now,
+                "occupied_gained": slot_gained,
             }),
         )
     }
@@ -1501,6 +1597,7 @@ impl App {
                 .get(&step.base_item_id)
                 .copied()
                 .unwrap_or(0);
+            let occupied_before = self.inventory_occupied_slots();
             let backup = match pre_backup.take() {
                 Some(b) => b,
                 None => self.m14_backup("m16_merchant_buy")?,
@@ -1513,6 +1610,7 @@ impl App {
                 quoted_price: step.quoted_price,
                 currency_before: budget,
                 item_before,
+                occupied_before,
                 started_at_ms: now_ms(),
             };
             self.write_merchant_pending(&rec)?;

@@ -528,6 +528,41 @@ fn build_fields(view: &dyn ManagedView) -> Result<Vec<ManagedFieldRead>, Managed
         },
     );
 
+    // Inventory 材料计数表 Dictionary<ItemData, Int32>。
+    let inv_cls = find_class(view, "Inventory 背包与材料类", "Inventory")?;
+    let inv_dict_fields: Vec<FieldDesc> = view
+        .fields(inv_cls)
+        .into_iter()
+        .filter(|f| {
+            !f.is_static
+                && f.value_type
+                    .starts_with("System.Collections.Generic.Dictionary<")
+                && f.value_type.ends_with("Int32>")
+        })
+        .collect();
+    let idf = unique_one("Inventory 材料计数字典字段", inv_dict_fields)?;
+    map.insert(
+        "inv_material_dict".to_owned(),
+        ManagedFieldRead {
+            key: "inv_material_dict".to_owned(),
+            class: class_ref_of(view, "inv_material_dict", inv_cls)?,
+            field_offset: field_offset_checked(&idf, "inv_material_dict")?,
+            value_type: idf.value_type.clone(),
+            is_static: false,
+        },
+    );
+
+    // NPC 对话交互商店的商品数组与货币覆盖字段。
+    let di_cls = find_class(view, "NPC 对话交互类", "DialogueInteractable")?;
+    map.insert(
+        "di_merchant_stock".to_owned(),
+        typed_field_unique(view, di_cls, "ItemData[]", "di_merchant_stock")?,
+    );
+    map.insert(
+        "di_merchant_currency".to_owned(),
+        typed_field_unique(view, di_cls, "ItemData", "di_merchant_currency")?,
+    );
+
     // 区域枚举与角色模式字段（与 M14 同源按字段值类型定位）。
     let ga_enum_cls = view
         .types()
@@ -636,6 +671,16 @@ pub(crate) fn discover_m16_with(
         false,
     )?;
 
+    let merchant_show = find_method_rt(
+        view,
+        "merchant_show",
+        mui_cls,
+        &[S, "ItemData[]", "ItemData"],
+        "System.Void",
+        false,
+    )?;
+    let merchant_balance = find_method_rt(view, "merchant_balance", mui_cls, &[], I, false)?;
+
     let singletons = build_singletons(view)?;
 
     let resolved = [
@@ -648,6 +693,8 @@ pub(crate) fn discover_m16_with(
         (M16MethodKey::AbilitySlotEquip, slot_equip),
         (M16MethodKey::MerchantUnitPrice, unit_price),
         (M16MethodKey::MerchantBuyExecute, buy_execute),
+        (M16MethodKey::MerchantShow, merchant_show),
+        (M16MethodKey::MerchantBalance, merchant_balance),
     ];
     let mut methods = Vec::with_capacity(M16MethodKey::ALL.len());
     for (key, m) in resolved {
@@ -736,9 +783,9 @@ mod tests {
         let install = crate::GameInstall::from_dir(&dir).expect("游戏安装目录有效");
         let model = crate::GameModel::load(&install).expect("GameModel 加载成功");
         let m16 = super::discover_m16_actions(&model).expect("M16 7/3/14 全部唯一识别");
-        assert_eq!(m16.methods.len(), 9);
-        assert_eq!(m16.singletons.len(), 4);
-        assert_eq!(m16.fields.len(), 15);
+        assert_eq!(m16.methods.len(), 11);
+        assert_eq!(m16.singletons.len(), 5);
+        assert_eq!(m16.fields.len(), 18);
         m16.validate().expect("M16 离线校验通过");
 
         for key in deskrawl_exec_proto::M16MethodKey::ALL {

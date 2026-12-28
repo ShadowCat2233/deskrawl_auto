@@ -282,6 +282,11 @@ pub trait Il2cppRuntime {
     fn instances_of_class(&mut self, _class: ClassHandle, _max: usize) -> Vec<ObjectHandle> {
         Vec::new()
     }
+    /// 纯内存（不调任何 IL2CPP 函数）校验一个引用句柄是否像合法托管对象：
+    /// 类指针可读、类含可读 `image` 与 ASCII `name` 指针。返回 `false` 时绝不应对其调用 IL2CPP 导出。
+    fn safe_ref_handle(&mut self, h: ObjectHandle) -> bool {
+        h.0 != 0
+    }
     /// 在类自身声明的非静态字段中按运行时字段类型全名找唯一字段句柄。
     fn find_instance_field_by_type(
         &mut self,

@@ -54,6 +54,8 @@ pub enum M16QueryKind {
     CraftRecipes = 1,
     /// 2：读取 `PlayerAbilityBook` 技能目录、已学状态与当前槽位。
     AbilityBook = 2,
+    /// 3：分页读取场景内 NPC 商店商品（`MerchantStock`）与货币上下文报价。
+    MerchantShops = 3,
 }
 
 impl M16QueryKind {
@@ -67,6 +69,7 @@ impl M16QueryKind {
         Some(match v {
             1 => Self::CraftRecipes,
             2 => Self::AbilityBook,
+            3 => Self::MerchantShops,
             _ => return None,
         })
     }

@@ -41,6 +41,7 @@ struct SimState {
     equip_script: VecDeque<EquipScript>,
     buy_calls: usize,
     buy_script: VecDeque<Result<SendOutcome, ExecError>>,
+    buy_random_output: Option<String>,
     apply_buy_on_send: bool,
     buy_unit_price: i64,
     ability_states: Vec<Value>,
@@ -59,6 +60,7 @@ impl Default for SimState {
             equip_script: VecDeque::new(),
             buy_calls: 0,
             buy_script: VecDeque::new(),
+            buy_random_output: None,
             apply_buy_on_send: true,
             buy_unit_price: 300,
             ability_states: vec![
@@ -366,7 +368,14 @@ fn send_simulated(
                 {
                     *g = (*g - unit_price).max(0);
                 }
-                apply_craft_effect(backend, &base_item_id, 1, &[]);
+                let out_asset = exec
+                    .sim
+                    .lock()
+                    .unwrap()
+                    .buy_random_output
+                    .clone()
+                    .unwrap_or_else(|| base_item_id.clone());
+                apply_craft_effect(backend, &out_asset, 1, &[]);
             }
             script
         }
@@ -1061,6 +1070,66 @@ fn merchant_buy_gates_budget_and_pending_freeze() {
     );
     assert_eq!(clr.status, 200, "{}", clr.text());
     assert!(!mpp.exists());
+}
+
+#[test]
+fn merchant_buy_blind_box_verifies_by_currency_and_occupied_slots() {
+    let w = setup("m16-merchant-blindbox");
+    patch_m16(&w.h, json!({"merchant_buy_enabled": true}));
+    let save_dir = w.h.dir.path().join("blindbox-saves");
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("save.json"), b"{}").unwrap();
+    *w.h.backend.save_dirs.lock().unwrap() = vec![save_dir];
+
+    // 初始背包：2000 个 SoulShard 材料 + 1 件装备；盲盒模板 RandomHelm 不在背包中。
+    apply_craft_effect(&w.h.backend, "SoulShard", 2000, &[]);
+    apply_craft_effect(&w.h.backend, "UncommonPant1", 1, &[]);
+    {
+        let mut sim = w.exec.sim.lock().unwrap();
+        sim.buy_unit_price = 6;
+        sim.buy_random_output = Some("CommonHelm1".to_owned());
+    }
+
+    let r = w.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({
+            "confirm_risk": true,
+            "currency_asset": "SoulShard",
+            "reserve_amount": 100,
+            "max_count": 1,
+            "max_unit_price": 50,
+            "quotes": [{"base_item_id": "RandomHelm", "slot": "Helm", "price": 6}]
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let body = r.json();
+    assert_eq!(body["status"], "completed", "{body}");
+    assert_eq!(body["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(body["steps"][0]["status"], "ok");
+    assert_eq!(body["steps"][0]["verification"]["currency_spent"], 6);
+    assert_eq!(body["steps"][0]["verification"]["occupied_gained"], 1);
+    assert!(
+        body["pending_after"].is_null() || body.get("pending_after").is_none(),
+        "{body}"
+    );
+
+    let inv =
+        w.h.backend
+            .inventory_slots
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+    let count_of = |name: &str| -> i32 {
+        inv.iter()
+            .filter(|s| s.item.as_ref().and_then(|i| i.asset.as_deref()) == Some(name))
+            .map(|s| s.count)
+            .sum()
+    };
+    assert_eq!(count_of("SoulShard"), 1994);
+    assert_eq!(count_of("RandomHelm"), 0);
+    assert_eq!(count_of("CommonHelm1"), 1);
+    assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 1);
 }
 
 #[test]

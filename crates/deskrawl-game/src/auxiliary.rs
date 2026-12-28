@@ -13,7 +13,7 @@ use crate::identify::{LogicalKey, LogicalTypes};
 use crate::il2cpp::{RuntimeClass, read_class};
 use crate::item_catalog::LocalizationTable;
 use crate::model::{FieldInfo, GameModel, TypeInfo};
-use crate::process::{MemoryReader, read_u64};
+use crate::process::{MemoryReader, read_u32, read_u64};
 use crate::runtime::RuntimeTypes;
 
 /// 存档系统（持有“资源名 → 物品定义”字典）。
@@ -127,6 +127,38 @@ pub(crate) fn unique_type(
 pub(crate) fn only<'a>(mut it: impl Iterator<Item = &'a FieldInfo>) -> Option<&'a FieldInfo> {
     let first = it.next()?;
     it.next().is_none().then_some(first)
+}
+
+/// 识别背包材料计数单例 `Inventory`：类名为 `Inventory` 且具有自身类型静态单例字段与
+/// `Dictionary<ItemData, Int32>` 材料计数字典实例字段。
+pub fn identify_inventory_materials(model: &GameModel) -> Result<AuxiliaryType, GameError> {
+    const WHAT: &str = "inventory_materials";
+    let singleton = |info: &TypeInfo, fields: &[FieldInfo]| {
+        only(statics(fields).filter(|f| f.type_name == info.full_name)).cloned()
+    };
+    let materials = |fields: &[FieldInfo]| {
+        only(instances(fields).filter(|f| {
+            f.type_name
+                .starts_with("System.Collections.Generic.Dictionary<")
+                && f.type_name.ends_with("Int32>")
+        }))
+        .cloned()
+    };
+    let (info, fields) = unique_type(model, WHAT, |info, fields| {
+        info.name == "Inventory" && singleton(info, fields).is_some() && materials(fields).is_some()
+    })?;
+    let static_field = singleton(&info, &fields).ok_or_else(|| aux(WHAT, "缺少单例字段"))?;
+    let instance_field = materials(&fields).ok_or_else(|| aux(WHAT, "缺少材料计数字典字段"))?;
+    Ok(AuxiliaryType {
+        what: WHAT,
+        index: info.index,
+        namespace: info.namespace,
+        name: info.name,
+        token: info.token,
+        static_field: named(WHAT, &static_field)?,
+        instance_field: Some(named(WHAT, &instance_field)?),
+        language_field: None,
+    })
 }
 
 /// 识别存档系统：唯一一个“恰有一个自身类型的静态字段（单例），并恰有一个
@@ -356,6 +388,67 @@ impl AuxiliaryRuntime {
             .ok_or_else(|| aux(self.ty.what, "该类型没有物品字典"))?;
         let object = self.singleton(mem, rt)?;
         read_u64(mem, object + items.offset)
+    }
+
+    /// 在存档系统的物品字典中按资源名反查物品定义对象指针；找不到返回 `Ok(None)`。
+    pub fn item_object_by_asset(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        rt: &RuntimeTypes,
+        asset: &str,
+    ) -> Result<Option<u64>, GameError> {
+        let dictionary = self.item_dictionary(mem, rt)?;
+        if dictionary == 0 {
+            return Ok(None);
+        }
+        for (key, value) in rt.dictionary_entries(mem, dictionary, MAX_ASSET_ENTRIES)? {
+            if rt.string(mem, key, MAX_ASSET_CHARS).ok().as_deref() == Some(asset) {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 读取材料计数字典（`Dictionary<ItemData, Int32>`）中指定物品指针的数量（纯外部只读）。
+    /// 布局常量经实机核对：`_entries` 引用在字典头后 `+0x18`，`_count` 在 `+0x20`；
+    /// 条目数组元素自 `+0x20` 起，每条 24 字节（`hash/next` 8B、`key` 指针 8B、`value` Int32 4B + 4B 对齐）。
+    pub fn material_count_of_item(
+        &self,
+        mem: &(impl MemoryReader + ?Sized),
+        rt: &RuntimeTypes,
+        item_obj: u64,
+    ) -> Result<Option<i64>, GameError> {
+        const ENTRIES_REF_OFF: u64 = 0x18;
+        const COUNT_OFF: u64 = 0x20;
+        const ARRAY_DATA_OFF: u64 = 0x20;
+        const ARRAY_LEN_OFF: u64 = 0x18;
+        const ENTRY_STRIDE: u64 = 24;
+        const ENTRY_KEY_OFF: u64 = 8;
+        const ENTRY_VAL_OFF: u64 = 16;
+        let field = self
+            .ty
+            .instance_field
+            .as_ref()
+            .ok_or_else(|| aux(self.ty.what, "该类型没有材料计数字典"))?;
+        let object = self.singleton(mem, rt)?;
+        let dict = read_u64(mem, object + field.offset)?;
+        if dict == 0 || item_obj == 0 {
+            return Ok(None);
+        }
+        let entries = read_u64(mem, dict + ENTRIES_REF_OFF)?;
+        if entries == 0 {
+            return Ok(None);
+        }
+        let count = u64::from(read_u32(mem, dict + COUNT_OFF)?);
+        let arr_len = u64::from(read_u32(mem, entries + ARRAY_LEN_OFF)?);
+        for i in 0..count.min(arr_len).min(65536) {
+            let e = entries + ARRAY_DATA_OFF + i * ENTRY_STRIDE;
+            if read_u64(mem, e + ENTRY_KEY_OFF)? == item_obj {
+                let raw = read_u32(mem, e + ENTRY_VAL_OFF)?;
+                return Ok(Some(i64::from(raw as i32)));
+            }
+        }
+        Ok(None)
     }
 
     /// 在存档系统的物品字典中查找一个物品定义对象的资源名；找不到时返回 `None`。

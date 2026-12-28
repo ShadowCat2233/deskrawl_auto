@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- **M16b 神秘商人自动购买离线实机链路与内存安全修正（D-053）**：离线报价改从场景 NPC `DialogueInteractable.MerchantStock`（10 部位盲盒）读取并经 `M16QueryKind::MerchantShops` 返回原生 `hzw` 单价，货币 `SoulShard` 预算改由外部只读 `Inventory` 材料字典（`pmt`）精确读取；`qtx` 不符时原生 `MerchantUI.Show` 自动同步货币上下文并复核；盲盒闭环核验改按“扣款减少 + 背包占格增加/物品增加”（模板资源名不在背包也能正确闭环）。修复 `dict_ref_entries` 因 `_buckets` 数组干扰和 `FieldInfo.offset` 含 16 字节对象头导致的空表/错位读取；组件扫描新增 `safe_ref_handle` 纯内存类头校验、`instances_of_class` 原生 vtable 过滤与条目 `VirtualQuery` 保护读取，彻底消除堆扫描误命中导致的 IL2CPP 崩溃。已通过本地离线角色真机验收（P-013）：`SoulShard` 盲盒连续 2 件购买闭环与金币单件购买闭环均成功、游戏无崩溃。
+
 ### Added
 
 - **神秘商人自动购买（M16b，`docs/m16-spec.md` 第 8 节，D-052 撤销 D-041 只读限制）**：扩充独立 `M16Actions` 至 9 方法 / 4 单例 / 15 字段，新增 `CommandKind::M16MerchantBuy=31`、原生单价计算 `hzw` 与原生购买核心 `iae(item,1)`（固定单件，禁 `hzy` 十连与 `iak` 随机赌博入白名单，只买物品字典可解析的确定性商品）。组件强制本地离线角色与 `qtx` 货币上下文精确匹配门禁（防退而错扣金币）及单价上限门禁；宿主新增 `merchant_buy_enabled` 开关（默认关闭）、`plan_merchant_buy_steps` 保留线预算规划、逐件备份与 `m16-merchant-pending.json` 外部数量核验闭环（不重发、不确定冻结），3 个 `/api/v1/m16/merchant/*` 接口与“合成与拍卖”页第三张卡片。在线角色因原生 `iae` 拒绝而不开放。真机验收待 P-013。

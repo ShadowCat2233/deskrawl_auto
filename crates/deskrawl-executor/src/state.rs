@@ -278,6 +278,8 @@ pub struct M16ArmedSet {
     pub save_busy: SaveBusyRule,
     /// `RecipeData` 类句柄（`recipe_ingredients` 字段声明类，Arm 时核对类名为 `RecipeData`）。
     pub recipe_class: ClassHandle,
+    /// `DialogueInteractable` 类句柄（`di_merchant_stock` 字段声明类，Arm 时核对类名，仅缓存类元数据句柄）。
+    pub dialogue_class: ClassHandle,
 }
 
 impl M16ArmedSet {
