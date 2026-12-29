@@ -334,8 +334,8 @@ pub fn record_action3(channel: u32, ok: bool, data: &Action3CallbackData) -> boo
     s.total_count = data.total_count;
     let count = data.listings.len().min(LIST_COPY_MAX);
     s.listing_count = count as u32;
-    for i in 0..LIST_COPY_MAX {
-        s.listings[i] = ListingPod::new();
+    for slot in s.listings.iter_mut().take(LIST_COPY_MAX) {
+        *slot = ListingPod::new();
     }
     for (i, item) in data.listings.iter().take(LIST_COPY_MAX).enumerate() {
         s.listings[i].instance_id.set(&item.instance_id);
