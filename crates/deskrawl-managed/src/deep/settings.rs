@@ -18,6 +18,19 @@ fn valid_name_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && !s.contains('\0')
 }
 
+/// 普通战斗中背包没有空格时的操作。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullBag {
+    /// 兼容原有配置，按正常结算流程处理。
+    #[default]
+    Ignore,
+    /// 停下等待玩家。
+    Pause,
+    /// 回城按当前配置整理。
+    ReturnTown,
+}
+
 /// 基础刷图策略。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -258,6 +271,8 @@ pub struct DeepSettings {
     pub stabilize_samples: u32,
     /// 回城整理阶段是否地面拾取。
     pub pickup_ground: bool,
+    /// 满包处理方式。
+    pub full_bag: FullBag,
     /// 场中掉落物达到阈值时是否先原地拾取。
     pub pickup_in_field: bool,
     /// 场中拾取触发阈值。
@@ -325,6 +340,7 @@ impl Default for DeepSettings {
             return_town_timeout_seconds: 30,
             stabilize_samples: 2,
             pickup_ground: true,
+            full_bag: FullBag::Ignore,
             return_on_full_chests: 0,
             observe_stars: false,
             observe_categories: Vec::new(),

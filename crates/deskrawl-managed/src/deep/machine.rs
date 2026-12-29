@@ -20,6 +20,7 @@ use crate::round::RoundOutcome;
 use super::bucket::{BucketStep, step_disposition};
 use super::equip::{plan_equip_upgrades, relocate_candidate_index};
 use super::observe::{observe_gain, observe_snapshot};
+use super::settings::FullBag;
 use super::settings::{DeathPolicy, FarmPriority, FarmStrategy, ObserveMissAction, OverflowPolicy};
 use super::target::{DIFFICULTY_RETRY_COOLDOWN_MS, PRIORITY_RETRY_COOLDOWN_MS, choose_next_target};
 use super::types::{
@@ -32,6 +33,8 @@ static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 const HOLD_GRACE_MS: u64 = 30_000;
 const STABILIZE_INTERVAL_MS: u64 = 500;
 const RETURN_TOWN_RETRY_INTERVAL_MS: u64 = 2_000;
+const RETURN_TOWN_INTERRUPTED_MS: u64 = 6_000;
+const RETURN_TOWN_MAX_RETRIES: u32 = 3;
 const FIELD_PICKUP_BATCH: u32 = 32;
 const TOWN_PICKUP_MAX_BATCHES: u32 = 8;
 const ENTRY_FAIL_BACKOFF_MS: u64 = 30_000;
@@ -491,6 +494,12 @@ fn step_pending(
     }
 
     if now.ms < p.deadline_ms {
+        if matches!(p.target, PendingTarget::ReturnTown { .. })
+            && now.ms.saturating_sub(p.sent_ms) >= RETURN_TOWN_INTERRUPTED_MS
+            && try_retry_return_town(m, obs, now, report, "回城传送疑似中断")
+        {
+            return true;
+        }
         return true; // 未超时：只读等待，绝不重发。
     }
 
@@ -523,7 +532,9 @@ fn step_pending(
             true
         }
         PendingTarget::ReturnTown { .. } => {
-            enter_stabilizing(m, TOWN_AREA, None, None, now, report);
+            if !try_retry_return_town(m, obs, now, report, "回城回读超时") {
+                enter_stabilizing(m, TOWN_AREA, None, None, now, report);
+            }
             true
         }
         PendingTarget::Difficulty { .. } => {
@@ -607,9 +618,45 @@ fn enter_stabilizing(
     set_status(m, Status::Stabilizing, now, report);
 }
 
+fn can_retry_return_town(m: &Machine, obs: &Observation) -> bool {
+    m.state.deep.return_town_retries < RETURN_TOWN_MAX_RETRIES
+        && obs.status.game_state.as_deref() == Some(PLAYING_STATE)
+        && obs.status.area.as_deref() == Some("Combat")
+        && obs.status.portal_casting == Some(false)
+        && obs.status.scene_switch_busy == Some(false)
+        && obs.status.cloud_pending == Some(false)
+}
+
+fn try_retry_return_town(
+    m: &mut Machine,
+    obs: &Observation,
+    now: &Now,
+    report: &mut Report,
+    reason: &str,
+) -> bool {
+    if !can_retry_return_town(m, obs) {
+        return false;
+    }
+    m.state.deep.return_town_retries = m.state.deep.return_town_retries.saturating_add(1);
+    m.state.deep.pending_native = None;
+    m.state.deep.return_town_issued = false;
+    m.state.deep.stabilizing_since_ms = None;
+    m.state.deep.last_attempt_ms = now.ms;
+    report.note(
+        "retry_return_town",
+        format!(
+            "{reason}（仍在战斗区且未在读条），自动重试回城（第 {}/{} 次）",
+            m.state.deep.return_town_retries, RETURN_TOWN_MAX_RETRIES
+        ),
+    );
+    set_status(m, Status::ReturningTown, now, report);
+    true
+}
+
 fn start_returning_town(m: &mut Machine, intent: TownAfterIntent, now: &Now, report: &mut Report) {
     m.state.deep.pending_native = None;
     m.state.deep.return_town_issued = false;
+    m.state.deep.return_town_retries = 0;
     m.state.deep.return_town_started_ms = None;
     m.state.deep.stabilizing_since_ms = None;
     m.state.deep.settle_intent_after_town = Some(intent);
@@ -1125,6 +1172,7 @@ fn step_stabilizing(
         if m.state.deep.stable_count >= m.settings.deep.stabilize_samples {
             m.state.deep.pending_native = None;
             m.state.deep.return_town_issued = false;
+            m.state.deep.return_town_retries = 0;
             m.state.deep.enter_map_issued = false;
             m.state.deep.stabilizing_since_ms = None;
             m.state.deep.cancel_tried = false;
@@ -1168,6 +1216,14 @@ fn step_stabilizing(
     m.state.deep.stable_count = 0;
     m.state.deep.last_stability_key = None;
 
+    if is_town_target
+        && let Some(since) = m.state.deep.stabilizing_since_ms
+        && now.ms.saturating_sub(since) >= RETURN_TOWN_INTERRUPTED_MS
+        && try_retry_return_town(m, obs, now, report, "回城传送疑似中断")
+    {
+        return;
+    }
+
     let base_timeout_ms =
         u64::from(m.settings.deep.return_town_timeout_seconds).saturating_mul(1000);
     let limit_ms = if is_town_target {
@@ -1200,6 +1256,10 @@ fn step_stabilizing(
             );
             return;
         }
+        if is_town_target && try_retry_return_town(m, obs, now, report, "切场稳定确认超时")
+        {
+            return;
+        }
         pause(
             m,
             format!("切场稳定确认超时（目标区域 {area_str}），请检查游戏场景状态"),
@@ -1217,6 +1277,15 @@ fn step_entering_map(
     report: &mut Report,
 ) {
     if m.state.deep.pending_native.is_some() {
+        return;
+    }
+
+    if m.settings.deep.full_bag != FullBag::Ignore
+        && !m.state.deep.enter_map_issued
+        && obs.status.area.as_deref() == Some(TOWN_AREA)
+        && bag_full(obs)
+    {
+        pause(m, "背包已满，请先清出空格再继续刷图", now, report);
         return;
     }
 
@@ -1553,6 +1622,10 @@ fn chest_count_in_inventory(obs: &Observation) -> usize {
         .count()
 }
 
+fn bag_full(obs: &Observation) -> bool {
+    inventory(obs).is_ok_and(|inv| inv.slot_count > 0 && inv.slots.len() >= inv.slot_count as usize)
+}
+
 fn step_in_combat(
     m: &mut Machine,
     backend: &mut dyn ManagedBackend,
@@ -1573,6 +1646,23 @@ fn step_in_combat(
         return;
     }
     let is_mythic = current_map_is_mythic(m, obs);
+
+    if m.settings.deep.full_bag != FullBag::Ignore
+        && obs.status.game_state.as_deref() == Some(PLAYING_STATE)
+        && obs.status.area.as_deref() == Some("Combat")
+        && obs.status.portal_casting != Some(true)
+        && obs.status.map_completion_shown != Some(true)
+        && obs.status.completion_shown != Some(true)
+        && bag_full(obs)
+    {
+        if m.settings.deep.full_bag == FullBag::Pause {
+            pause(m, "背包已满，请先整理背包再继续挂机", now, report);
+        } else {
+            report.note("bag_full", "背包已满，回城整理".to_owned());
+            start_returning_town(m, TownAfterIntent::ContinueSameMap, now, report);
+        }
+        return;
+    }
 
     // 宝箱达到阈值：回城开箱（需开启自动开箱）后继续同一地图。
     if m.settings.deep.return_on_full_chests > 0
@@ -1668,6 +1758,38 @@ fn step_in_combat(
     let panel_done = obs.status.map_completion_shown == Some(true)
         || (obs.status.map_completion_shown.is_none() && obs.status.completion_shown == Some(true));
 
+    // 裂隙退出战斗后可能没有结算面板。只有亲眼观察到本轮运行过才允许收尾。
+    // 无法判定胜负，回城收取战利品后停止，不计胜场，也不再支付材料。
+    if is_mythic && !panel_done && obs.status.completion_shown != Some(true) {
+        let d = &mut m.state.deep;
+        if obs.status.run_active == Some(true) {
+            d.map_progress_fingerprint = Some("rift_active".into());
+            d.map_progress_changed_ms = None;
+        } else if d.map_progress_fingerprint.as_deref() == Some("rift_active")
+            && obs.status.run_active == Some(false)
+            && obs.status.waves.is_none()
+            && obs.status.player.as_deref() == Some("Stopped")
+            && obs.status.area.as_deref() == Some("Combat")
+            && obs.status.game_state.as_deref() == Some(PLAYING_STATE)
+            && obs.status.portal_casting == Some(false)
+            && obs.status.scene_switch_busy == Some(false)
+            && obs.status.cloud_pending == Some(false)
+        {
+            let since = *d.map_progress_changed_ms.get_or_insert(now.ms);
+            if now.ms.saturating_sub(since) >= 12_000 {
+                d.map_progress_fingerprint = Some("rift_no_panel".into());
+                report.note(
+                    "rift_no_panel",
+                    "神话裂隙已停止且未显示结算，回城整理后停止，避免重复消耗材料".to_owned(),
+                );
+                start_returning_town(m, TownAfterIntent::StopAfterSort, now, report);
+                return;
+            }
+        } else {
+            d.map_progress_changed_ms = None;
+        }
+    }
+
     // 神话结算推进。
     if is_mythic && (panel_done || obs.status.completion_shown == Some(true)) {
         let cur_tier = obs
@@ -1687,6 +1809,32 @@ fn step_in_combat(
             .unwrap_or(cur_tier);
         let next_bool =
             cur_tier < m.settings.deep.mythic_max_tier && (cur_tier + 1) <= upper_unlocked;
+        // 结算面板上的推进和重刷都会开始新的挑战。先判断本轮是否已到回城点。
+        let cycles = m.state.cycles.saturating_add(1);
+        let runs = m.state.deep.mythic_runs_since_town.saturating_add(1);
+        let every = m.settings.deep.mythic_town_every_runs;
+        let stop = m.settings.deep.stop_after_return_town
+            || m.state.deep.stop_after_town_intent
+            || (m.settings.max_cycles > 0 && cycles >= u64::from(m.settings.max_cycles));
+        if stop || (every > 0 && runs >= every) {
+            m.state.cycles = cycles;
+            m.state.deep.mythic_runs_since_town = 0;
+            let intent = if stop {
+                TownAfterIntent::StopAfterSort
+            } else {
+                TownAfterIntent::ReenterMythic {
+                    map_id: m
+                        .state
+                        .deep
+                        .current_map_id
+                        .clone()
+                        .unwrap_or_else(|| m.settings.deep.primary_map_id.clone()),
+                    tier: if next_bool { cur_tier + 1 } else { cur_tier },
+                }
+            };
+            start_returning_town(m, intent, now, report);
+            return;
+        }
         m.state.deep.mythic_next_flag = next_bool;
         m.state.deep.mythic_last_tier = Some(cur_tier as i32);
         m.state.deep.mythic_target_tier = if next_bool { cur_tier + 1 } else { cur_tier };
@@ -1719,7 +1867,7 @@ fn step_in_combat(
                         && cur_id.as_deref() != Some(want.as_str())
                         && obs.maps.iter().any(|mp| {
                             mp.map_id == want
-                                && mp.map_type == "Normal"
+                                && matches!(mp.map_type.as_str(), "Normal" | "Heroic")
                                 && !mp.is_unavailable
                                 && !mp.is_locked_in_demo
                         })
@@ -1765,6 +1913,14 @@ fn step_in_combat(
     }
 
     // 场中可选拾取。
+    // 低于阈值时也要记录进展，否则清空后新掉落的同等数量会被视作卡住。
+    if let (Some(previous), Some(current)) = (
+        m.state.deep.field_pickup_last_drops,
+        obs.status.ground_drops,
+    ) && current < previous
+    {
+        m.state.deep.field_pickup_last_drops = None;
+    }
     if m.settings.deep.pickup_in_field
         && obs
             .status
@@ -1820,6 +1976,8 @@ fn step_advancing_mythic(
         // 推进已确认：累计局数并决定继续神话推进还是回城整理后重进。
         m.state.deep.mythic_advance_sent = false;
         m.state.deep.mythic_runs_since_town = m.state.deep.mythic_runs_since_town.saturating_add(1);
+        m.state.deep.field_pickup_count = 0;
+        m.state.deep.field_pickup_last_drops = None;
         m.state.cycles = m.state.cycles.saturating_add(1);
         m.state.deep.map_started_ms = Some(now.ms);
         m.state.deep.map_progress_changed_ms = Some(now.ms);
@@ -2461,7 +2619,8 @@ fn step_finish_town(
     let ds = m.settings.deep.clone();
     // 从城镇整理后即将开始新一轮入图（非原地复活继续）→ 重置本图死亡计数。
     m.state.deep.deaths_in_map = 0;
-    if m.state.deep.stop_after_town_intent
+    if (m.settings.deep.stop_after_return_town && m.state.deep.map_started_ms.is_some())
+        || m.state.deep.stop_after_town_intent
         || matches!(
             m.state.deep.settle_intent_after_town,
             Some(TownAfterIntent::StopAfterSort)

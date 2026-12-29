@@ -1,12 +1,12 @@
 use crate::ProtoError;
 use crate::layout::{
-    EXCEPTION_MAX_UNITS, FLAG_ARMED, FLAG_EXCEPTION_PRESENT, FLAG_M14_ARMED, FLAG_MAIN_THREAD_OK,
-    FLAG_MANAGED_ARMED, FLAG_RESULT_PRESENT, FLAGS_KNOWN, LEN_RESERVED_568, OFF_AFTER_SIGNATURE,
-    OFF_BEFORE_SIGNATURE, OFF_CALLBACK_TID, OFF_COMPONENT_VERSION, OFF_ELAPSED_US,
-    OFF_EXCEPTION_LEN, OFF_EXCEPTION_TEXT, OFF_FLAGS, OFF_OUTCOME, OFF_REASON, OFF_RESERVED_568,
-    OFF_RESPONSE, OFF_RESULT_LEN, OFF_RESULT_TEXT, OFF_RETURNED_A, OFF_RETURNED_B, OFF_WINDOW_TID,
-    RESPONSE_END, RESULT_MAX_JSON, ShmBuf, first_nonzero, read_i32, read_u32, read_u64, write_i32,
-    write_u32, write_u64, zero,
+    EXCEPTION_MAX_UNITS, FLAG_ARMED, FLAG_EXCEPTION_PRESENT, FLAG_M14_ARMED, FLAG_M16_ARMED,
+    FLAG_MAIN_THREAD_OK, FLAG_MANAGED_ARMED, FLAG_RESULT_PRESENT, FLAGS_KNOWN, LEN_RESERVED_568,
+    OFF_AFTER_SIGNATURE, OFF_BEFORE_SIGNATURE, OFF_CALLBACK_TID, OFF_COMPONENT_VERSION,
+    OFF_ELAPSED_US, OFF_EXCEPTION_LEN, OFF_EXCEPTION_TEXT, OFF_FLAGS, OFF_OUTCOME, OFF_REASON,
+    OFF_RESERVED_568, OFF_RESPONSE, OFF_RESULT_LEN, OFF_RESULT_TEXT, OFF_RETURNED_A,
+    OFF_RETURNED_B, OFF_WINDOW_TID, RESPONSE_END, RESULT_MAX_JSON, ShmBuf, first_nonzero, read_i32,
+    read_u32, read_u64, write_i32, write_u32, write_u64, zero,
 };
 
 /// 组件在前置检查时拒绝执行的原因（结果码 `Refused` 的原因码）。
@@ -214,6 +214,8 @@ pub struct Response {
     pub managed_armed: bool,
     /// M14 白名单槽处于已启用状态。
     pub m14_armed: bool,
+    /// M16 白名单槽处于已启用状态。
+    pub m16_armed: bool,
     /// 钩子回调线程编号。
     pub callback_thread_id: u32,
     /// 游戏窗口线程编号。
@@ -243,6 +245,7 @@ impl Response {
             armed: false,
             managed_armed: false,
             m14_armed: false,
+            m16_armed: false,
             callback_thread_id: 0,
             window_thread_id: 0,
             elapsed_us: 0,
@@ -287,6 +290,9 @@ impl Response {
         }
         if self.m14_armed {
             flags |= FLAG_M14_ARMED;
+        }
+        if self.m16_armed {
+            flags |= FLAG_M16_ARMED;
         }
         if result_bytes.is_some() {
             flags |= FLAG_RESULT_PRESENT;
@@ -350,6 +356,7 @@ impl Response {
             armed: flags & FLAG_ARMED != 0,
             managed_armed: flags & FLAG_MANAGED_ARMED != 0,
             m14_armed: flags & FLAG_M14_ARMED != 0,
+            m16_armed: flags & FLAG_M16_ARMED != 0,
             callback_thread_id: read_u32(buf, OFF_CALLBACK_TID),
             window_thread_id: read_u32(buf, OFF_WINDOW_TID),
             elapsed_us: read_u32(buf, OFF_ELAPSED_US),

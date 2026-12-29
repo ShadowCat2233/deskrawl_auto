@@ -1,7 +1,9 @@
 // 规则页：规则列表（排序、启用、有效性）、编辑器、预览、词条容量、导入导出。
 
 import { ApiError } from "./api.js";
+import { enableOnlineWrites } from "./consent.js";
 import { EQUIP_OWNERS } from "./logic.js";
+import { RULE_TEMPLATES, buildRuleFromTemplate, buildStarterRules, existingTemplateIds } from "./presets.js";
 import { button, confirmDialog, el, field, icon, replace, select, toast } from "./dom.js";
 import {
   ACTIONS,
@@ -49,7 +51,8 @@ export function createRules(ctx, root) {
   let pageErrors = null;
 
   const messages = el("div", { class: "messages", attrs: { "aria-live": "polite" } });
-  const listHost = el("div", { class: "rule-list-host" });
+  const templatesHost = el("section", { class: "card template-card", attrs: { "aria-label": "常用推荐模板" } });
+  const listHost = el("section", { class: "card rule-list-host", attrs: { "aria-label": "规则列表" } });
   const capacityHost = el("div", { class: "capacity-host" });
   const planHost = el("section", { class: "card plan-host", attrs: { "aria-label": "锁定计划" } });
   const editorHost = el("div", { class: "editor-host" });
@@ -60,27 +63,94 @@ export function createRules(ctx, root) {
     ],
     "append",
   );
+  const starterButton = button("添加推荐保护规则", (e) => applyTemplates(e.currentTarget, null), { iconName: "sparkles" });
   const importFile = el("input", { type: "file", accept: ".json,application/json" });
 
   replace(
     root,
     el(
       "div",
-      { class: "toolbar" },
-      button("新建规则", () => openEditor(null), { iconName: "plus", kind: "primary" }),
-      button("导出", exportRules, { iconName: "download" }),
-      field("导入文件", importFile),
-      field("导入方式", importMode),
-      button("导入", (e) => importRules(e.currentTarget), { iconName: "upload" }),
+      { class: "toolbar toolbar-card rules-toolbar" },
+      starterButton,
+      button("自定义规则", () => openEditor(null), { iconName: "plus" }),
+      el(
+        "details",
+        { class: "advanced-fold toolbar-fold" },
+        el("summary", { text: "导入 / 导出规则文件" }),
+        el(
+          "div",
+          { class: "toolbar" },
+          button("导出 JSON", exportRules, { iconName: "download" }),
+          field("导入文件", importFile),
+          field("导入方式", importMode),
+          button("导入", (e) => importRules(e.currentTarget), { iconName: "upload" }),
+        ),
+      ),
     ),
+    templatesHost,
     messages,
     el(
       "div",
       { class: "rules-layout" },
-      el("div", { class: "rules-side" }, planHost, listHost, capacityHost),
+      el("div", { class: "rules-side" }, planHost, listHost, el("details", { class: "advanced-fold" }, el("summary", { text: "高级词条限制" }), capacityHost)),
       editorHost,
     ),
   );
+
+  async function applyTemplates(node, singleId) {
+    const existing = existingTemplateIds(store.rules?.document);
+    const rulesToAdd = singleId
+      ? (() => {
+          if (existing.has(singleId)) return [];
+          const built = buildRuleFromTemplate(singleId, store.catalog);
+          return built ? [built] : [];
+        })()
+      : buildStarterRules(store.catalog, existing);
+    if (!rulesToAdd.length) {
+      toast(singleId ? "该模板已添加或当前物品目录不支持。" : "推荐新手规则已全部添加。", "info");
+      return;
+    }
+    const result = await mutate(node, "/rules/import", {
+      mode: "append",
+      document: { schema: 1, affix_capacity: {}, rules: rulesToAdd },
+    });
+    if (result) {
+      toast(`已添加 ${result.imported ?? rulesToAdd.length} 条保留规则，并自动更新保护预览。`, "ok");
+    }
+  }
+
+  function renderTemplates() {
+    const existing = existingTemplateIds(store.rules?.document);
+    starterButton.disabled = !buildStarterRules(store.catalog, [...existing]).length;
+    const cards = RULE_TEMPLATES.map((tpl) => {
+      const added = existing.has(tpl.id);
+      return el(
+        "div",
+        { class: ["template-item", added && "is-added"] },
+        el(
+          "div",
+          { class: "template-item-head" },
+          el("strong", { text: tpl.name }),
+          el("span", { class: added ? "badge-pill badge-pill-ok" : "badge", text: added ? "已添加" : tpl.tag }),
+        ),
+        el("p", { class: "muted small", text: tpl.summary }),
+        button(added ? "已添加" : "一键添加", (e) => applyTemplates(e.currentTarget, tpl.id), {
+          kind: added ? "ghost" : "primary",
+          disabled: added || !tpl.build(store.catalog),
+        }),
+      );
+    });
+    replace(
+      templatesHost,
+      el(
+        "div",
+        { class: "template-head" },
+        el("h2", { text: "常用保护模板（点一下直接套用）" }),
+        el("span", { class: "muted small", text: "不会删除原有规则，套用后可在下方继续微调" }),
+      ),
+      el("div", { class: "template-grid" }, ...cards),
+    );
+  }
 
   function enums(kind) {
     return store.catalog?.enums?.[kind] ?? [];
@@ -148,7 +218,7 @@ export function createRules(ctx, root) {
       heading.append(el("span", { class: "tag tag-bad", text: "文件异常" }));
     }
     if (!rules.length) {
-      replace(listHost, heading, el("p", { class: "muted", text: "还没有规则。点击“新建规则”开始。" }));
+      replace(listHost, heading, el("p", { class: "muted", text: "还没有规则。可直接在上方点“添加推荐保护规则”或“一键添加”常用模板，也可点“新建规则”自定义。" }));
       return;
     }
     const list = el("ol", { class: "rule-list" });
@@ -680,57 +750,67 @@ export function createRules(ctx, root) {
     if (!ctx.connected() || !snapshot?.preview) {
       replace(
         planHost,
-        el("h2", { text: "锁定计划" }),
-        el("p", { class: "muted small", text: "连接游戏后，按当前规则列出需要锁定的格子。" }),
+        el("h2", { text: "立即按规则锁定" }),
+        el("p", { class: "muted small", text: "连接游戏后，可直接把背包里命中规则的装备一键加锁。" }),
       );
       return;
     }
     const plan = lockPlan(snapshot.preview.slots);
     const allowed = store.state?.write_allowed === true;
+    const onlineReadOnly = !allowed && store.state?.writes?.online === true;
     const busy = store.state?.operation?.status === "running";
     const reasons = store.state?.write_blockers ?? [];
     const names = plan.slice(0, 5).map((s) => `${CONTAINER_TEXT[s.container]}第 ${s.index + 1} 格 ${slotName(s)}`);
     replace(
       planHost,
-      el("h2", { text: "锁定计划" }),
+      el("h2", { text: "立即按规则锁定" }),
       el("p", {
         text: plan.length
-          ? `当前规则需要锁定 ${plan.length} 格${plan.length > 50 ? "（每次最多执行 50 格）" : ""}。结果为“未知”的格子不会执行。`
-          : "当前规则没有需要锁定的格子。",
+          ? `当前有 ${plan.length} 件装备符合保留规则且尚未锁定${plan.length > 50 ? "（每次最多锁定 50 件）" : ""}。`
+          : "太好了，所有符合规则的装备都已经锁好了！",
       }),
       names.length ? el("ul", { class: "plan-list" }, ...names.map((text) => el("li", { text }))) : null,
-      plan.length > names.length ? el("p", { class: "muted small", text: `仅列出前 ${names.length} 格，共 ${plan.length} 格。` }) : null,
-      button(
-        "执行锁定计划",
-        (e) =>
-          ctx.run(e.currentTarget, async () => {
-            try {
-              await previewThenApply(ctx, {
-                path: "/rules/apply",
-                body: { expected_snapshot: snapshot.snapshot.captured_at },
-                title: "执行锁定计划",
-              });
-            } catch (err) {
-              if (err instanceof ApiError && err.info.code === "stale_snapshot") {
-                toast("快照已更新，已重新读取，请确认最新的计划后再执行。", "error");
-                await ctx.loadSnapshot();
-                return;
+      plan.length > names.length ? el("p", { class: "muted small", text: `还有 ${plan.length - names.length} 件…` }) : null,
+      el(
+        "div",
+        { class: "button-row" },
+        button(
+          plan.length ? `一键锁定这 ${Math.min(plan.length, 50)} 件装备` : "无需锁定",
+          (e) =>
+            ctx.run(e.currentTarget, async () => {
+              try {
+                await previewThenApply(ctx, {
+                  path: "/rules/apply",
+                  body: { expected_snapshot: snapshot.snapshot.captured_at },
+                  title: "按规则批量锁定装备",
+                });
+              } catch (err) {
+                if (err instanceof ApiError && err.info.code === "stale_snapshot") {
+                  toast("背包刚刚发生变化，已刷新，请再点一次。", "info");
+                  await ctx.loadSnapshot();
+                  return;
+                }
+                throw err;
               }
-              throw err;
-            }
-          }),
-        { iconName: "lock", kind: "primary", disabled: !allowed || busy || plan.length === 0 },
+            }),
+          { iconName: "lock", kind: "primary", disabled: !allowed || busy || plan.length === 0 },
+        ),
+        onlineReadOnly
+          ? button("一键开启在线操作", (e) => ctx.run(e.currentTarget, () => enableOnlineWrites(ctx)), { kind: "primary" })
+          : null,
       ),
-      allowed ? null : el("p", { class: "muted small", text: reasons.join("；") }),
+      !allowed && !onlineReadOnly ? el("p", { class: "muted small", text: reasons.join("；") }) : null,
     );
   }
 
   ctx.onChange((change) => {
     if (change === "rules") {
+      renderTemplates();
       renderList();
       renderCapacity();
       renderPlan();
     } else if (change === "catalog") {
+      renderTemplates();
       renderList();
       renderCapacity();
       renderEditor();
@@ -741,6 +821,7 @@ export function createRules(ctx, root) {
       renderPlan();
     }
   });
+  renderTemplates();
   renderList();
   renderCapacity();
   renderEditor();

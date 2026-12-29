@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mood="obsidian">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,55 +10,66 @@
 <script type="module" src="/assets/app.js"></script>
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <img class="brand-mark" src="/assets/favicon.svg" alt="" width="28" height="28">
-    <div>
-      <h1 class="brand-name">Deskrawl Auto <span class="badge">非官方</span></h1>
-      <p class="brand-version">版本 {{APP_VERSION}}</p>
+<div class="app-shell">
+  <header class="app-header">
+    <div class="header-top">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <img class="brand-mark" src="/assets/favicon.svg" alt="" width="24" height="24">
+        </div>
+        <div class="brand-meta">
+          <h1 class="brand-name">Deskrawl Auto <span class="badge">v{{APP_VERSION}}</span></h1>
+          <p class="brand-sub">开源非官方助手 · 每次改动自动备份本地存档</p>
+        </div>
+      </div>
+      <div class="game-bar" id="game-bar" aria-live="polite"></div>
     </div>
-  </div>
-  <div class="game-bar" id="game-bar" aria-live="polite"></div>
-</header>
-<nav class="tabs" role="tablist" aria-label="页面" id="tabs">
-  <button type="button" role="tab" id="tab-inventory" aria-controls="panel-inventory" data-tab="inventory">背包</button>
-  <button type="button" role="tab" id="tab-storage" aria-controls="panel-storage" data-tab="storage">仓库</button>
-  <button type="button" role="tab" id="tab-character" aria-controls="panel-character" data-tab="character">角色</button>
-  <button type="button" role="tab" id="tab-plan" aria-controls="panel-plan" data-tab="plan">掉落预览</button>
-  <button type="button" role="tab" id="tab-farm" aria-controls="panel-farm" data-tab="farm">刷图统计</button>
-  <button type="button" role="tab" id="tab-rules" aria-controls="panel-rules" data-tab="rules">规则</button>
-  <button type="button" role="tab" id="tab-combos" aria-controls="panel-combos" data-tab="combos">词条组合</button>
-  <button type="button" role="tab" id="tab-managed" aria-controls="panel-managed" data-tab="managed">托管</button>
-  <button type="button" role="tab" id="tab-steam" aria-controls="panel-steam" data-tab="steam">Steam</button>
-  <button type="button" role="tab" id="tab-m14" aria-controls="panel-m14" data-tab="m14">合成与拍卖</button>
-  <button type="button" role="tab" id="tab-adapt" aria-controls="panel-adapt" data-tab="adapt">适配</button>
-  <button type="button" role="tab" id="tab-receipts" aria-controls="panel-receipts" data-tab="receipts">回执</button>
-  <button type="button" role="tab" id="tab-logs" aria-controls="panel-logs" data-tab="logs">日志</button>
-  <button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" data-tab="settings">设置</button>
-</nav>
-<div class="banners" id="banners" aria-live="polite"></div>
-<main class="panels">
-  <section class="panel" role="tabpanel" id="panel-inventory" aria-labelledby="tab-inventory" tabindex="-1"></section>
-  <section class="panel" role="tabpanel" id="panel-storage" aria-labelledby="tab-storage" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-character" aria-labelledby="tab-character" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-plan" aria-labelledby="tab-plan" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-farm" aria-labelledby="tab-farm" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-rules" aria-labelledby="tab-rules" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-combos" aria-labelledby="tab-combos" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-managed" aria-labelledby="tab-managed" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-steam" aria-labelledby="tab-steam" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-m14" aria-labelledby="tab-m14" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-adapt" aria-labelledby="tab-adapt" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-receipts" aria-labelledby="tab-receipts" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" tabindex="-1" hidden></section>
-  <section class="panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" tabindex="-1" hidden></section>
-</main>
-<footer class="footer">本工具只在本机运行，与游戏开发商无关联。写操作默认仅改变物品锁定状态；自动批量动作默认关闭，须确认风险（D-022）后才会由进程内执行器调用；每次应用前自动备份游戏存档并生成回执；Steam 市场操作只在你确认后发送。</footer>
+    <nav class="top-nav" role="tablist" aria-label="主功能" id="tabs">
+      <button type="button" role="tab" id="tab-managed" aria-controls="panel-managed" data-tab="managed">
+        <span class="nav-label">托管模式</span>
+        <span class="nav-dot" id="dot-managed" hidden aria-hidden="true"></span>
+      </button>
+      <button type="button" role="tab" id="tab-rules" aria-controls="panel-rules" data-tab="rules">
+        <span class="nav-label">装备筛选规则</span>
+        <span class="nav-count" id="count-rules" hidden>0</span>
+      </button>
+      <button type="button" role="tab" id="tab-bag" aria-controls="panel-bag" data-tab="bag">
+        <span class="nav-label">背包与仓库</span>
+      </button>
+      <button type="button" role="tab" id="tab-plan" aria-controls="panel-plan" data-tab="plan">
+        <span class="nav-label">掉落与效率</span>
+      </button>
+      <button type="button" role="tab" id="tab-logs" aria-controls="panel-logs" data-tab="logs">
+        <span class="nav-label">记录与日志</span>
+      </button>
+      <button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" data-tab="settings" class="nav-right">
+        <span class="nav-label">设置与市场</span>
+      </button>
+    </nav>
+  </header>
+
+  <div class="banners" id="banners" aria-live="polite"></div>
+
+  <main class="panels">
+    <section class="panel" role="tabpanel" id="panel-managed" aria-labelledby="tab-managed" tabindex="-1"></section>
+    <section class="panel" role="tabpanel" id="panel-rules" aria-labelledby="tab-rules" tabindex="-1" hidden></section>
+    <section class="panel" role="tabpanel" id="panel-bag" aria-labelledby="tab-bag" tabindex="-1" hidden></section>
+    <section class="panel" role="tabpanel" id="panel-plan" aria-labelledby="tab-plan" tabindex="-1" hidden></section>
+    <section class="panel" role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" tabindex="-1" hidden></section>
+    <section class="panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" tabindex="-1" hidden></section>
+  </main>
+
+  <footer class="footer">
+    <span>非官方开源工具 · 本机运行，不上传任何账号或存档数据</span>
+    <span>在线存档由游戏服务器保存，本地备份仅对离线角色可回滚</span>
+  </footer>
+</div>
+
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="expired" id="expired" role="alertdialog" aria-labelledby="expired-title" hidden>
   <div class="expired-card">
     <h2 id="expired-title">会话已失效，请重新打开助手页面</h2>
-    <p>助手可能已经重新启动。请关闭本页面，从助手窗口重新打开。</p>
+    <p>助手可能已经重新启动。请关闭本页面，从桌面程序重新打开。</p>
   </div>
 </div>
 <noscript><p class="noscript">需要启用 JavaScript 才能使用本页面。</p></noscript>

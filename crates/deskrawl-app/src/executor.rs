@@ -86,6 +86,11 @@ pub trait ExecSession: Send {
         done_timeout: Duration,
     ) -> Result<SendOutcome, ExecError>;
 
+    /// 会话是否仍健康（共享内存未卡在 Requested/Executing 且钩子仍在）。
+    fn is_healthy(&self) -> bool {
+        true
+    }
+
     /// 发送 `Unload` 并移除钩子，确认组件模块是否卸载。
     fn close(self: Box<Self>) -> CloseReport;
 }
@@ -181,6 +186,7 @@ impl Executor for Win32Executor {
             hook: Some(hook),
             local,
             first_seq: Some(first_seq),
+            poisoned: false,
         }))
     }
 }
@@ -195,6 +201,8 @@ struct Win32Session {
     local: ShmBuf,
     /// 本会话首条请求使用的起始序号；首条发出后置 `None`，后续由 `host_begin` 递增。
     first_seq: Option<u64>,
+    /// 传输/超时/协议异常后置 `true`，提示上层关闭并重建长驻会话。
+    poisoned: bool,
 }
 
 impl Win32Session {
@@ -266,17 +274,32 @@ impl ExecSession for Win32Session {
         };
         let seq = match self.first_seq {
             Some(first) => {
-                let s = host_begin_at(&mut self.local, request, first)
-                    .map_err(|e| ExecError::Protocol(format!("构造请求失败：{e}")))?;
+                let s = host_begin_at(&mut self.local, request, first).map_err(|e| {
+                    self.poisoned = true;
+                    ExecError::Protocol(format!("构造请求失败：{e}"))
+                })?;
                 self.first_seq = None;
                 s
             }
-            None => host_begin(&mut self.local, request)
-                .map_err(|e| ExecError::Protocol(format!("构造请求失败：{e}")))?,
+            None => host_begin(&mut self.local, request).map_err(|e| {
+                self.poisoned = true;
+                ExecError::Protocol(format!("构造请求失败：{e}"))
+            })?,
         };
         self.shm.publish(&self.local);
-        hook.post(self.host_pid).map_err(ExecError::Hook)?;
-        self.wait_for(seq, claim_timeout, done_timeout)
+        if let Err(err) = hook.post(self.host_pid) {
+            self.poisoned = true;
+            return Err(ExecError::Hook(err));
+        }
+        let outcome = self.wait_for(seq, claim_timeout, done_timeout);
+        if !matches!(outcome, Ok(SendOutcome::Responded(_))) {
+            self.poisoned = true;
+        }
+        outcome
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.hook.is_some() && !self.poisoned
     }
 
     fn close(mut self: Box<Self>) -> CloseReport {
@@ -724,6 +747,7 @@ mod tests {
             armed: false,
             managed_armed: false,
             m14_armed: false,
+            m16_armed: false,
             result: None,
             callback_thread_id: 1,
             window_thread_id: 1,

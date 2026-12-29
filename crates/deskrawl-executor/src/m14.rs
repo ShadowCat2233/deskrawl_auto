@@ -635,12 +635,14 @@ fn run_m14_inner(
                             .filter(|h| h.0 != 0)
                             .and_then(|h| addr_key.get(&h.0).cloned())
                             .map(|s| shorten(&s, 96));
+                        let max_level = r.ri32(node, "ls_max_level").unwrap_or(0);
+                        let effective_can_learn = can_learn && level < max_level && next_cost > 0;
                         nodes_json.push(serde_json::json!({
                             "key": shorten(&key, 96),
                             "level": level,
-                            "max_level": r.ri32(node, "ls_max_level").unwrap_or(0),
+                            "max_level": max_level,
                             "next_cost": next_cost,
-                            "can_learn": can_learn,
+                            "can_learn": effective_can_learn,
                             "prereq": prereq,
                         }));
                     }

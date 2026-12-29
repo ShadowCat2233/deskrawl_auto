@@ -54,36 +54,48 @@ export function createLogs(ctx, root) {
       el("p", { class: "muted small", text: "连接后以首次清单为基线，记录之后观测到的新增、移除、数量变化与锁定状态变化；保存在本机，重启后仍可查看。" }),
       el("div", { class: "toolbar" }, field("类别", ledgerKind), ledgerRefresh),
       el(
-        "table",
-        { class: "table logs ledger" },
-        el("thead", {}, el("tr", {}, el("th", { text: "时间" }), el("th", { text: "类型" }), el("th", { text: "物品" }), el("th", { text: "数量" }), el("th", { text: "位置" }), el("th", { text: "结果" }))),
-        ledgerBody,
+        "div",
+        { class: "table-wrap" },
+        el(
+          "table",
+          { class: "table logs ledger" },
+          el("thead", {}, el("tr", {}, el("th", { text: "时间" }), el("th", { text: "类型" }), el("th", { text: "物品" }), el("th", { text: "数量" }), el("th", { text: "位置" }), el("th", { text: "结果" }))),
+          ledgerBody,
+        ),
       ),
       ledgerStatus,
     ),
-    el("h2", { text: "运行日志" }),
     el(
-      "form",
-      {
-        class: "toolbar",
-        on: {
-          submit: (e) => {
-            e.preventDefault();
-            reload();
+      "section",
+      { class: "card" },
+      el("h2", { text: "运行日志" }),
+      el(
+        "form",
+        {
+          class: "toolbar",
+          on: {
+            submit: (e) => {
+              e.preventDefault();
+              reload();
+            },
           },
         },
-      },
-      field("分类", category),
-      field("搜索", search),
-      el("button", { type: "submit", class: "btn btn-primary", text: "查询" }),
+        field("分类", category),
+        field("搜索", search),
+        el("button", { type: "submit", class: "btn btn-primary", text: "查询" }),
+      ),
+      el(
+        "div",
+        { class: "table-wrap" },
+        el(
+          "table",
+          { class: "table logs" },
+          el("thead", {}, el("tr", {}, el("th", { text: "时间" }), el("th", { text: "级别" }), el("th", { text: "分类" }), el("th", { text: "说明" }))),
+          table,
+        ),
+      ),
+      el("div", { class: "pager" }, newest, older, status),
     ),
-    el(
-      "table",
-      { class: "table logs" },
-      el("thead", {}, el("tr", {}, el("th", { text: "时间" }), el("th", { text: "级别" }), el("th", { text: "分类" }), el("th", { text: "说明" }))),
-      table,
-    ),
-    el("div", { class: "pager" }, newest, older, status),
   );
 
   async function loadLedger() {

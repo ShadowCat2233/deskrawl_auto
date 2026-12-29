@@ -424,6 +424,7 @@ fn execute(
     response.armed = state.armed.is_some() && !matches!(request.command, Command::Unload);
     response.managed_armed = state.managed.is_some() && !matches!(request.command, Command::Unload);
     response.m14_armed = state.m14.is_some() && !matches!(request.command, Command::Unload);
+    response.m16_armed = state.m16.is_some() && !matches!(request.command, Command::Unload);
     let elapsed = platform.monotonic_us().saturating_sub(started);
     response.elapsed_us = u32::try_from(elapsed).unwrap_or(u32::MAX);
     response

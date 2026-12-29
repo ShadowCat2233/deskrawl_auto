@@ -28,6 +28,7 @@ fn full_response() -> Response {
         armed: true,
         managed_armed: true,
         m14_armed: true,
+        m16_armed: true,
         result: Some("{\"fixture\":true}".to_owned()),
         callback_thread_id: 0x1111,
         window_thread_id: 0x2222,
@@ -194,7 +195,7 @@ fn full_response_round_trips() {
     let buf = done_with(&response);
     assert_eq!(Response::decode(&buf).unwrap(), response);
     assert_eq!(read(&buf, OFF_COMPONENT_VERSION), (1 << 16) | (2 << 8) | 3);
-    assert_eq!(read(&buf, OFF_FLAGS), 0b111111);
+    assert_eq!(read(&buf, OFF_FLAGS), 0b111_1111);
 }
 
 #[test]
@@ -507,8 +508,8 @@ fn unknown_outcome_and_bad_reasons_are_rejected() {
 #[test]
 fn unknown_flag_bits_are_rejected() {
     let mut buf = done_with(&Response::with_outcome(Outcome::Ok));
-    put_u32(&mut buf, OFF_FLAGS, 1 << 6);
-    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownFlags(64)));
+    put_u32(&mut buf, OFF_FLAGS, 1 << 7);
+    assert_eq!(Block::decode(&buf), Err(ProtoError::UnknownFlags(128)));
 }
 
 #[test]

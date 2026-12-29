@@ -1,4 +1,4 @@
-//! M16 白名单命令原语（`docs/m16-spec.md` 第 3 节）：宝石 10 合 1 制作与单技能槽装配。
+//! M16 / M16b 白名单命令原语（`docs/m16-spec.md` 第 3、8、9 节）：宝石 10 合 1 制作、单技能槽装配与神秘商人单件购买。
 //!
 //! 全部逻辑只通过 `ArmM16` 核对过的方法、单例与字段句柄工作，只经 [`Il2cppRuntime`] trait
 //! 接触运行时。协议载荷只含资源名/技能 key/整数，从不接收裸对象指针；
@@ -20,6 +20,7 @@ type PrimOut = (Outcome, i32, i32);
 
 const MAX_CRAFT_CANDIDATES: usize = 1024;
 const MAX_DICT_ITEMS: usize = 256;
+const MAX_ITEM_DICT_ENTRIES: usize = 16_384;
 const MAX_ARRAY_ITEMS: u32 = 64;
 
 fn out(outcome: Outcome) -> PrimOut {
@@ -206,7 +207,10 @@ impl<'a> Runner<'a> {
             return out;
         }
         if let Some(entries) = self.rt.dict_ref_entries(dict) {
-            for (k, v) in entries.into_iter().take(MAX_DICT_ITEMS * 8) {
+            if entries.len() >= MAX_ITEM_DICT_ENTRIES {
+                return out;
+            }
+            for (k, v) in entries {
                 if v.0 == 0 || !self.rt.safe_ref_handle(k) {
                     continue;
                 }
@@ -352,7 +356,7 @@ fn normalize_ingredients(list: &[(String, i32)]) -> Vec<(String, i32)> {
     agg.into_iter().collect()
 }
 
-/// M16 命令统一入口（`ArmM16` 之外的 28..=30）。
+/// M16 命令统一入口（`ArmM16` 之外的 28..=31）。
 pub(crate) fn run_m16(
     command: &Command,
     req_adapter_digest: [u8; 32],
@@ -554,6 +558,8 @@ fn run_m16_inner(
             }
             let ptr_to_asset = r.item_asset_map();
             let mut seen_di = std::collections::BTreeSet::new();
+            let mut seen_rows: std::collections::BTreeSet<(Option<String>, String, i32)> =
+                std::collections::BTreeSet::new();
             let mut rows: Vec<serde_json::Value> = Vec::new();
             for di in r.rt.instances_of_class(r.set.dialogue_class, 512) {
                 if di.0 == 0
@@ -606,6 +612,10 @@ fn run_m16_inner(
                         Ok(p) => p,
                         Err(p_err) => return p_err,
                     };
+                    // 组件内即按 (货币, 商品, 单价) 去重，避免多 NPC 重复条目撑爆首屏分页。
+                    if !seen_rows.insert((cur_asset.clone(), asset.clone(), price)) {
+                        continue;
+                    }
                     let slot_label = asset
                         .strip_prefix("Random")
                         .map(str::to_owned)
@@ -821,19 +831,31 @@ fn run_m16_inner(
             // 1. 按字典键精确解析目标 ItemData*，并建立物品指针→asset 反查表用于货币核对。
             let mut target_item = ObjectHandle(0);
             let mut ptr_to_asset: HashMap<usize, String> = HashMap::new();
-            if let Some(entries) = r.rt.dict_ref_entries(dict) {
-                for (k, v) in entries.into_iter().take(MAX_DICT_ITEMS * 8) {
-                    if v.0 == 0 || !r.rt.safe_ref_handle(k) {
-                        continue;
-                    }
-                    let Some(name) = r.rt.read_string(k).filter(|s| !s.is_empty()) else {
-                        continue;
-                    };
-                    if name.as_str() == base_item_id.as_str() {
-                        target_item = v;
-                    }
-                    ptr_to_asset.entry(v.0).or_insert(name);
+            let Some(entries) = r.rt.dict_ref_entries(dict) else {
+                set_json(
+                    response,
+                    serde_json::json!({"error": "item_dict_unavailable_or_truncated"}),
+                );
+                return refused(RefusedReason::ReceiverMissing);
+            };
+            if entries.len() >= MAX_ITEM_DICT_ENTRIES {
+                set_json(
+                    response,
+                    serde_json::json!({"error": "item_dict_truncated"}),
+                );
+                return refused(RefusedReason::ReceiverMissing);
+            }
+            for (k, v) in entries {
+                if v.0 == 0 || !r.rt.safe_ref_handle(k) {
+                    continue;
                 }
+                let Some(name) = r.rt.read_string(k).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if name.as_str() == base_item_id.as_str() {
+                    target_item = v;
+                }
+                ptr_to_asset.entry(v.0).or_insert(name);
             }
             if target_item.0 == 0 || !r.rt.object_alive(target_item) {
                 set_json(
@@ -842,9 +864,9 @@ fn run_m16_inner(
                 );
                 return refused(RefusedReason::ItemNotFound);
             }
-            // 2. 严格货币上下文核对：若当前 qtx 与目标货币不符，先从 NPC 商品列表找到对应商店，
-            //    调原生 `MerchantUI::Show` 同步货币上下文（与玩家点开商店完全一致），再复核 qtx；
-            //    仍不一致则直接拒绝，绝不在货币模式不符时退而错扣金币。
+            // 2. 严格货币上下文核对：若当前 qtx 与目标货币不符，先做无副作用单价预检（不改写 UI），
+            //    再从 NPC 商品列表找到同时匹配货币且实际包含 target_item 的商店，调原生 `MerchantUI::Show`
+            //    同步货币上下文后复核 qtx；仍不一致则直接拒绝，绝不在货币模式不符时退而错扣金币。
             let mut qtx = r.rref(mui, "mui_currency_item").unwrap_or(ObjectHandle(0));
             let mut currency_ok = match currency_asset {
                 None => qtx.0 == 0,
@@ -852,6 +874,30 @@ fn run_m16_inner(
             };
             let mut sync_attempted = false;
             if !currency_ok {
+                let pre_price = match r.call_i32(
+                    M16MethodKey::MerchantUnitPrice,
+                    &[Arg::Ref(target_item)],
+                    response,
+                ) {
+                    Ok(p) => p,
+                    Err(p_err) => return p_err,
+                };
+                if pre_price <= 0 || pre_price > *max_unit_price {
+                    set_json(
+                        response,
+                        serde_json::json!({
+                            "error": "unit_price_out_of_bounds",
+                            "price": pre_price,
+                            "max_unit_price": max_unit_price,
+                            "sync_attempted": false,
+                        }),
+                    );
+                    return (
+                        Outcome::Refused(RefusedReason::EntryRequirementsFailed),
+                        pre_price,
+                        0,
+                    );
+                }
                 let mut seen_di = std::collections::BTreeSet::new();
                 let mut pair: Option<(ObjectHandle, ObjectHandle)> = None;
                 for di in r.rt.instances_of_class(r.set.dialogue_class, 512) {
@@ -859,10 +905,11 @@ fn run_m16_inner(
                         continue;
                     }
                     let stock = r.rref(di, "di_merchant_stock").unwrap_or(ObjectHandle(0));
-                    if stock.0 == 0
-                        || !r.rt.safe_ref_handle(stock)
-                        || r.rt.array_len(stock).unwrap_or(0) == 0
-                    {
+                    if stock.0 == 0 || !r.rt.safe_ref_handle(stock) {
+                        continue;
+                    }
+                    let slen = r.rt.array_len(stock).unwrap_or(0).min(64);
+                    if slen == 0 {
                         continue;
                     }
                     let cur_obj = r
@@ -875,7 +922,12 @@ fn run_m16_inner(
                         }
                         None => cur_obj.0 == 0,
                     };
-                    if match_cur {
+                    if !match_cur {
+                        continue;
+                    }
+                    let has_target =
+                        (0..slen).any(|j| r.rt.array_ref_at(stock, j) == Some(target_item));
+                    if has_target {
                         pair = Some((stock, cur_obj));
                         break;
                     }
@@ -1968,5 +2020,102 @@ mod tests {
         fn rref_obj_mui_qtx(&self) -> usize {
             self.refs.get(&(MUI, FH_MUI_CUR)).copied().unwrap_or(0)
         }
+    }
+
+    #[test]
+    fn merchant_sync_checks_stock_membership_and_price_before_show() {
+        let set = m16_set();
+        let mut rt = FakeRt::new();
+        let rh_key = rt.alloc_str("RandomHelm");
+        let rc_key = rt.alloc_str("RandomChest");
+        let ss_key = rt.alloc_str("SoulShard");
+        if let Some(entries) = rt.dicts.get_mut(&600) {
+            entries.push((rh_key, 210));
+            entries.push((rc_key, 211));
+            entries.push((ss_key, 220));
+        }
+        // NPC 仅售卖 RandomChest（不含 RandomHelm），货币为 SoulShard
+        rt.arrays.insert(700, vec![211]);
+        rt.refs.insert((800, FH_DI_STOCK), 700);
+        rt.refs.insert((800, FH_DI_CUR), 220);
+        // 另一个同商品重复 NPC（验证 MerchantShops 组件内去重）
+        rt.refs.insert((801, FH_DI_STOCK), 700);
+        rt.refs.insert((801, FH_DI_CUR), 220);
+        rt.npc_objs = vec![800, 801];
+        rt.unit_price_ret = 5;
+        rt.balance_ret = 100;
+
+        let q = run(
+            &Command::M16Query {
+                kind: M16QueryKind::MerchantShops,
+                offset: 0,
+                limit: 32,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(q.outcome, Outcome::Ok);
+        let v: serde_json::Value = serde_json::from_str(q.result.as_deref().unwrap()).unwrap();
+        assert_eq!(v["total"], serde_json::json!(1), "重复 NPC 商品应去重");
+
+        // 1. 请求不在该货币商店 stock 中的 RandomHelm → 不调用 MerchantShow
+        let b1 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "RandomHelm".to_owned(),
+                currency_asset: Some("SoulShard".to_owned()),
+                max_unit_price: 10,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(
+            b1.outcome,
+            Outcome::Refused(RefusedReason::WrongGameStateOrArea)
+        );
+        assert_eq!(rt.show_calls, 0);
+        assert_eq!(rt.buy_calls, 0);
+
+        // 2. 请求在商店内的 RandomChest 但单价超上限 → 预检拦截，不调用 MerchantShow
+        rt.unit_price_ret = 50;
+        let b2 = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "RandomChest".to_owned(),
+                currency_asset: Some("SoulShard".to_owned()),
+                max_unit_price: 10,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(
+            b2.outcome,
+            Outcome::Refused(RefusedReason::EntryRequirementsFailed)
+        );
+        assert_eq!(rt.show_calls, 0);
+        assert_eq!(rt.buy_calls, 0);
+    }
+
+    #[test]
+    fn merchant_buy_rejects_truncated_item_dict() {
+        let set = m16_set();
+        let mut rt = FakeRt::new();
+        let entries = rt.dicts.get_mut(&600).unwrap();
+        let k = rt.next_str;
+        entries.clear();
+        for i in 0..MAX_ITEM_DICT_ENTRIES {
+            entries.push((k, 1000 + i));
+        }
+        let r = run(
+            &Command::M16MerchantBuy {
+                base_item_id: "GemRuby2".to_owned(),
+                currency_asset: None,
+                max_unit_price: 1000,
+            },
+            &mut rt,
+            &set,
+        );
+        assert_eq!(r.outcome, Outcome::Refused(RefusedReason::ReceiverMissing));
+        let v: serde_json::Value = serde_json::from_str(r.result.as_deref().unwrap()).unwrap();
+        assert_eq!(v["error"], serde_json::json!("item_dict_truncated"));
+        assert_eq!(rt.buy_calls, 0);
     }
 }

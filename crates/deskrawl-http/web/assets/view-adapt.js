@@ -89,7 +89,7 @@ export function createAdapt(ctx, root) {
           )
         : null,
       el("h3", { text: adapt.checked_source ? `最近一次校验：${adapt.checked_source}` : "校验步骤" }),
-      adapt.steps?.length ? steps : el("p", { class: "muted", text: "还没有校验过适配包。" }),
+      adapt.steps?.length ? el("div", { class: "table-wrap" }, steps) : el("p", { class: "muted", text: "还没有校验过适配包。" }),
     );
   }
 
@@ -261,7 +261,7 @@ export function createAdapt(ctx, root) {
     replace(
       trustHost,
       el("h2", { text: "信任库" }),
-      keys.length ? table : el("p", { class: "muted", text: "信任库为空。" }),
+      keys.length ? el("div", { class: "table-wrap" }, table) : el("p", { class: "muted", text: "信任库为空。" }),
       el("h3", { text: "添加公钥" }),
       el("div", { class: "form-row" }, field("ID", id), field("说明", label), field("公钥", publicKey), add),
     );

@@ -754,3 +754,18 @@ fn observe_settings_validate_categories_and_switch_map() {
     };
     assert!(bad_map.validate().is_err());
 }
+
+#[test]
+fn quick_farm_uses_safe_defaults() {
+    for mode in ["pause", "return_town", "ignore"] {
+        let s = ManagedSettings::from_value(&serde_json::json!({
+            "action": "deposit", "auto_execute": true, "time_budget_minutes": 30,
+            "deep": {"enabled": true, "strategy": "single_map", "primary_map_id": "Forest_1",
+                "full_bag": mode, "pickup_ground": true, "carriage_collect": true}
+        }))
+        .unwrap();
+        assert!(!s.deep.disposition.enabled && !s.deep.auto_open_chests);
+        assert!(!s.deep.equip_upgrade.enabled && !s.deep.auto_reconnect);
+        assert_eq!(serde_json::to_value(s.deep.full_bag).unwrap(), mode);
+    }
+}

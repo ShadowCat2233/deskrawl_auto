@@ -4,6 +4,14 @@
 
 ## 中文
 
+### 玩家快速开始
+
+完整解压玩家包，双击唯一的程序 `deskrawl_auto.exe`。在游戏中进入角色，再到首页点「连接游戏」。只查看背包无需修改任何设置。
+
+想挂机时先回城，打开「自动挂机 → 快速挂机」，选择地图、满包处理方式和要保留的物品。默认运行 30 分钟，满包暂停。确认后会保存勾选的保护规则并替换已有托管方案。只想自己打怪，可以在地图列表选「只提醒我存仓，不自动进图」。
+
+快速挂机只列出当前难度下可进入的普通地图。高级策略在「自动挂机 → 高级托管」中。操作记录、故障日志与版本适配已移到「设置」。详见[玩家快速上手](docs/玩家快速上手.txt)。
+
 ### 这是什么
 
 `deskrawl_auto` 是一个面向 Windows x64 的开源桌面助手，帮助 Deskrawl 玩家查看背包与仓库、按自己的规则筛选装备，并在用户明确指令下执行锁定、搬移等操作。
@@ -12,12 +20,12 @@
 
 ### 状态
 
-当前版本 **v0.2.0**（开发主线已完成 M0–M13 全部里程碑，M14 代码与离线门禁完成，并在持续推进对标 v2.0.2 原工具的对齐补齐）。已完成：只读查看（M1–M6）、锁定与解锁（M7）、托管模式与进程内批量执行器（M8）、自动更新与 Steam 会话（M9）、运行时物品图标与硬保护、钱包费率核验与游戏启停（M10），以及角色已穿戴与换装战力估算、仆从规则、仓库分区与批量搬运（M11）。M12 只读分析（在线掉落预览、累计掉落统计与刷图推荐）与 M13 深度托管自动化（原生动作、自动推图/轮刷/世界首领、按品质分流、断线重连）均已实现并通过本地角色实机验收；M14 合成与拍卖行联动代码与离线门禁已完成（实机验收见 `docs/pending-user.md` P-011）。对标原工具 v2.0.2 的对齐批次也已合入：词条组合规则体系（按装备分组的主/副/随机词条池与命名组合、导入导出、批量删除、同部位复制追加/替换、只读预演）、一键全部解锁、物品导出与筛选排序、新增装备自动锁定监控、物品流转台账、后台自动整理、观星高价值奖励判定、宝箱满回城、合成高级选项（3 同名与重 roll 配方、跳过符文、锁定消耗交接、规则参与、最高品质过滤）、适配自动检查与回退、Steam 改价重挂与手动上架自动取回仓库物品；M16 宝石 10 合 1 原生制作与战斗技能预设切换（含组件 `bgx` 前等级/已学双门禁、逐件备份与 pending 核验不重发）代码与离线门禁已完成，实机验收待 P-012；另已开放本地离线角色的神秘商人自动购买（原生单件 `iae(item,1)` 购买、货币上下文自动同步与防错扣金币门禁、逐件备份核验，默认关闭，在线角色不开放；已在本地离线角色完成灵魂碎片盲盒与金币商品两种模式实机验收 P-013，使用前需重新生成含最新 `m16` 段 11/5/18 项的 `actions.json`）。每次写入或搬运都先预演、经你确认后才执行，执行前自动备份游戏存档并生成回执；默认只允许对本地（离线）角色写入，自动执行默认关闭，远程更新源默认留空、Steam 需手动登录。
+当前版本 **v0.2.1**（开发主线已完成 M0–M13 全部里程碑，M14 代码与离线门禁完成，并在持续推进对标 v2.0.2 原工具的对齐补齐）。已完成：只读查看（M1–M6）、锁定与解锁（M7）、托管模式与进程内批量执行器（M8）、自动更新与 Steam 会话（M9）、运行时物品图标与硬保护、钱包费率核验与游戏启停（M10），以及角色已穿戴与换装战力估算、仆从规则、仓库分区与批量搬运（M11）。M12 只读分析（在线掉落预览、累计掉落统计与刷图推荐）与 M13 深度托管自动化（原生动作、自动推图/轮刷/世界首领、按品质分流、断线重连）均已实现并通过本地角色实机验收；M14 合成与拍卖行联动代码与离线门禁已完成（实机验收见 `docs/pending-user.md` P-011）。对标原工具 v2.0.2 的对齐批次也已合入：词条组合规则体系（按装备分组的主/副/随机词条池与命名组合、导入导出、批量删除、同部位复制追加/替换、只读预演）、一键全部解锁、物品导出与筛选排序、新增装备自动锁定监控、物品流转台账、后台自动整理、观星高价值奖励判定、宝箱满回城、合成高级选项（3 同名与重 roll 配方、跳过符文、锁定消耗交接、规则参与、最高品质过滤）、适配自动检查与回退、Steam 改价重挂与手动上架自动取回仓库物品；M16 宝石 10 合 1 原生制作与战斗技能预设切换（含组件 `bgx` 前等级/已学双门禁、逐件备份与 pending 核验不重发）代码与离线门禁已完成，实机验收待 P-012；另已开放本地离线角色的神秘商人自动购买（原生单件 `iae(item,1)` 购买、货币上下文自动同步与防错扣金币门禁、逐件备份核验，默认关闭，在线角色不开放；已在本地离线角色完成灵魂碎片盲盒与金币商品两种模式实机验收 P-013，使用前需重新生成含最新 `m16` 段 11/5/18 项的 `actions.json`）。每次写入或搬运都先预演、经你确认后才执行，执行前自动备份游戏存档并生成回执；默认只允许对本地（离线）角色写入，自动执行默认关闭，远程更新源默认留空、Steam 需手动登录。
 
 ### 使用
 
 1. 启动游戏并进入角色。
-2. 运行 `deskrawl_auto.exe`，在窗口右上角点击“连接游戏”。
+2. 运行 `deskrawl_auto.exe`，在「开始」页点「连接游戏」。连接后点「查看背包」，无需先配置规则。
 3. **背包**页显示背包与仓库的每个格子（图标、名称、品质、等级、锁定、规则判定）；点击格子查看词条与逐条规则的判定解释，可按判定结果、品质、品类或名称筛选。
 4. **规则**页新建或编辑规则：按容器、品质、类型、部位、职业、等级筛选，设置词条条件与命中数量。保存时会校验规则能否达成；“预览”显示当前快照中会命中的格子。规则可导入、导出为 JSON。
 5. 锁定与解锁：在背包页的格子详情中点击“锁定”或“解锁”，或在规则页点击“执行锁定计划”按规则批量锁定（每批最多 50 格，第一次只允许一格）。助手先预演并列出将写入的格子，确认后备份存档再写入；不能写入时页面顶部会说明原因。**回执**页列出每一批的逐项结果。对在线角色写入需在设置中另行允许：在线存档由服务器保存，本地备份无法回滚。
@@ -102,7 +110,7 @@ node --test "crates/deskrawl-http/web-tests/*.test.mjs"
 
 ### Status
 
-Currently at **v0.2.0** (milestones M0–M13 complete; M14 code-complete with offline gates; ongoing v2.0.2 parity batches on `main`): read-only views (M1–M6), lock and unlock (M7), managed mode with the in-process bulk executor (M8), updater and the Steam session (M9), runtime item icons/categories/hard protection/hot-reload/Steam wallet & fee verification/game launch & close/tray summary/cache clearing (M10), character equipment panel, power estimates, companion rules, storage zones and two-way batch transfers (M11). M12 read-only analysis and M13 deep managed automation are implemented and accepted on a local character; M14 synthesis/auction integration awaits maintainer live acceptance (P-011). v2.0.2 parity batches also landed: affix-combination rule sets per equipment group (main/sub/random pools with named combos, import/export, batch delete, same-slot copy append/replace, read-only preview), unlock-all, item export & richer filters/sorting, new-item auto-lock watcher, item ledger, background auto-organize, observe-stars reward gate, chest-full town return, advanced cube options, adapt auto-check & rollback, Steam relist-with-new-price, and manual auction auto-withdraw from storage. M16 gem 10-in-1 crafting and combat skill presets (native crafting service, level/learned gates before `bgx`, per-step save backups and pending verification without re-sending) are code-complete with offline gates, awaiting maintainer live acceptance (P-012), and local offline-character merchant auto-buy (native `iae(item,1)` single purchase, currency-context auto-sync and guard against wrong gold deduction, per-item backup/verification, off by default) is also implemented and verified live on a local character for both SoulShard blind-box and gold item modes (P-013; regenerate `actions.json` with the latest 11/5/18 `m16` section first). Every write or transfer is previewed first and runs only after you confirm; the game save is backed up and a receipt is written for each batch. By default writes are only allowed for local (offline) characters, automatic execution is off by default, update sources are empty by default, and Steam requires manual login. The interface is in Simplified Chinese; item names can be shown in any language the game ships.
+Currently at **v0.2.1** (milestones M0–M13 complete; M14 code-complete with offline gates; ongoing v2.0.2 parity batches on `main`): read-only views (M1–M6), lock and unlock (M7), managed mode with the in-process bulk executor (M8), updater and the Steam session (M9), runtime item icons/categories/hard protection/hot-reload/Steam wallet & fee verification/game launch & close/tray summary/cache clearing (M10), character equipment panel, power estimates, companion rules, storage zones and two-way batch transfers (M11). M12 read-only analysis and M13 deep managed automation are implemented and accepted on a local character; M14 synthesis/auction integration awaits maintainer live acceptance (P-011). v2.0.2 parity batches also landed: affix-combination rule sets per equipment group (main/sub/random pools with named combos, import/export, batch delete, same-slot copy append/replace, read-only preview), unlock-all, item export & richer filters/sorting, new-item auto-lock watcher, item ledger, background auto-organize, observe-stars reward gate, chest-full town return, advanced cube options, adapt auto-check & rollback, Steam relist-with-new-price, and manual auction auto-withdraw from storage. M16 gem 10-in-1 crafting and combat skill presets (native crafting service, level/learned gates before `bgx`, per-step save backups and pending verification without re-sending) are code-complete with offline gates, awaiting maintainer live acceptance (P-012), and local offline-character merchant auto-buy (native `iae(item,1)` single purchase, currency-context auto-sync and guard against wrong gold deduction, per-item backup/verification, off by default) is also implemented and verified live on a local character for both SoulShard blind-box and gold item modes (P-013; regenerate `actions.json` with the latest 11/5/18 `m16` section first). Every write or transfer is previewed first and runs only after you confirm; the game save is backed up and a receipt is written for each batch. By default writes are only allowed for local (offline) characters, automatic execution is off by default, update sources are empty by default, and Steam requires manual login. The interface is in Simplified Chinese; item names can be shown in any language the game ships.
 
 ### Usage
 

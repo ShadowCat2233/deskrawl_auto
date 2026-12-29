@@ -266,11 +266,11 @@ pub struct M16ArmedSet {
     pub adapter_digest: [u8; 32],
     /// 原始 `ArmM16` 载荷（供 `Probe` 完整重核对）。
     pub payload: M16ArmPayload,
-    /// 核对通过的 7 个方法。
+    /// 核对通过的 11 个方法。
     pub resolved_methods: Vec<ResolvedM16Method>,
-    /// 核对通过的 3 个单例位置。
+    /// 核对通过的 5 个单例位置。
     pub singletons: Vec<ResolvedM16Singleton>,
-    /// 核对通过的 14 个字段句柄。
+    /// 核对通过的 18 个字段句柄。
     pub fields: Vec<ResolvedM16Field>,
     /// 3 个枚举常量。
     pub constants: M16Constants,

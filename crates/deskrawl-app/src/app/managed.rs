@@ -36,7 +36,11 @@ use crate::revision::DocStatus;
 
 /// 状态改变后下一次推进的间隔（连续完成多个转换）。
 const TICK_AFTER_CHANGE: Duration = Duration::from_millis(100);
-/// 等待中（观察、等待用户）的轮询间隔。
+/// 城镇整理/逐格加解锁阶段的推进间隔（避免每锁/解 1 格干等 2 秒）。
+const TICK_TOWN_FAST: Duration = Duration::from_millis(120);
+/// 切场稳定确认阶段的采样间隔（对齐 `STABILIZE_INTERVAL_MS = 500ms`）。
+const TICK_STABILIZING: Duration = Duration::from_millis(500);
+/// 等待中（观察、等待用户、战斗中）的轮询间隔。
 const TICK_POLL: Duration = Duration::from_secs(2);
 /// 未运行时的等待（命令会唤醒）。
 const IDLE_WAIT: Duration = Duration::from_secs(3600);
@@ -274,20 +278,19 @@ impl App {
                 }
                 let worker = Arc::clone(&app);
                 wait = match blocking(move || Ok(worker.managed_tick())).await {
-                    Ok(Some(true)) => TICK_AFTER_CHANGE,
-                    Ok(Some(false)) => TICK_POLL,
+                    Ok(Some(delay)) => delay,
                     Ok(None) | Err(_) => IDLE_WAIT,
                 };
             }
         });
     }
 
-    /// 推进一次；未运行时返回 `None`，否则返回状态是否改变。
+    /// 推进一次；未运行时返回 `None`，否则返回下一次推进前的等待时长。
     ///
     /// 在克隆的状态机副本上无锁执行 `tick`（`perform()` 最多耗时 12 秒以上），完成后再短锁合并，
     /// 保证暂停/停止/查询接口不会被长时间阻塞。使用单调递增的 `command_gen` 判断期间是否收到
     /// 任何用户命令，避免状态值恰好相同导致的 ABA 覆盖。
-    fn managed_tick(self: &Arc<Self>) -> Option<bool> {
+    fn managed_tick(self: &Arc<Self>) -> Option<Duration> {
         let _tick_guard = lock(&self.managed_tick_lock);
         let (mut machine_copy, before_control, before_config) = {
             let slot = lock(&self.managed);
@@ -333,7 +336,26 @@ impl App {
                 json!({}),
             );
         }
-        Some(changed)
+        let status = slot.machine.state.status;
+        if !status.is_active() {
+            return None;
+        }
+        let next_wait = if changed {
+            TICK_AFTER_CHANGE
+        } else if matches!(
+            status,
+            Status::TownNativePrep
+                | Status::UnlockingBatch
+                | Status::Executing
+                | Status::RollingBack
+        ) {
+            TICK_TOWN_FAST
+        } else if status == Status::Stabilizing {
+            TICK_STABILIZING
+        } else {
+            TICK_POLL
+        };
+        Some(next_wait)
     }
 
     /// 保存文档与轮次回执、写日志、推送 `managed` 与 `state` 事件。

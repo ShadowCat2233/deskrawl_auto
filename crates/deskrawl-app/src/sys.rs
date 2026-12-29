@@ -44,9 +44,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, HHOOK, IsWindowVisible,
-    MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE,
+    EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowThreadProcessId, HHOOK,
+    IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, RegisterWindowMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE,
 };
 use windows_sys::core::BOOL;
 
@@ -88,9 +88,34 @@ pub struct WindowTarget {
     pub thread_id: u32,
 }
 
+/// Unity 主窗口类名（游戏隐藏到系统托盘时仍保持该顶层窗口与主线程消息循环）。
+const UNITY_WND_CLASS: [u16; 13] = [
+    b'U' as u16,
+    b'n' as u16,
+    b'i' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'C' as u16,
+    b'l' as u16,
+    b'a' as u16,
+    b's' as u16,
+    b's' as u16,
+];
+
+fn is_unity_main_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    // SAFETY: hwnd 来自 EnumWindows，buf 为有效可写缓冲区且传入精确长度。
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    len as usize == UNITY_WND_CLASS.len() && buf[..UNITY_WND_CLASS.len()] == UNITY_WND_CLASS
+}
+
 struct WindowSearch {
     pid: u32,
     found: Option<WindowTarget>,
+    fallback: Option<WindowTarget>,
 }
 
 unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -106,19 +131,29 @@ unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let visible = unsafe { IsWindowVisible(hwnd) } != 0;
     // SAFETY: 同上。
     let owned = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
-    if visible && !owned {
-        search.found = Some(WindowTarget {
+    if !owned {
+        let target = WindowTarget {
             hwnd: hwnd as usize,
             thread_id: tid,
-        });
-        return 0;
+        };
+        if visible {
+            search.found = Some(target);
+            return 0;
+        }
+        if search.fallback.is_none() && is_unity_main_window(hwnd) {
+            search.fallback = Some(target);
+        }
     }
     1
 }
 
-/// 查找指定进程第一个可见、无所有者的顶层窗口与其线程编号。
+/// 查找指定进程第一个可见、无所有者的顶层窗口（托盘隐藏时回退匹配 `UnityWndClass` 主窗口）。
 pub fn find_window(pid: u32) -> Result<WindowTarget, String> {
-    let mut search = WindowSearch { pid, found: None };
+    let mut search = WindowSearch {
+        pid,
+        found: None,
+        fallback: None,
+    };
     // SAFETY: 回调签名符合 WNDENUMPROC；lparam 指向局部变量且同步返回。
     unsafe {
         EnumWindows(
@@ -128,7 +163,8 @@ pub fn find_window(pid: u32) -> Result<WindowTarget, String> {
     };
     search
         .found
-        .ok_or_else(|| format!("进程 {pid} 没有可见的无所有者顶层窗口"))
+        .or(search.fallback)
+        .ok_or_else(|| format!("进程 {pid} 没有可用的顶层游戏窗口"))
 }
 
 /// 向指定进程主窗口发送正常关闭消息 `WM_CLOSE`（绝不使用 `TerminateProcess` 破坏存档）。

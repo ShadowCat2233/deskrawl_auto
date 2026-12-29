@@ -9,7 +9,7 @@ Rust 2024 edition，单一 cargo workspace，`resolver = "3"`。所有 crate 版
 | crate | 类型 | 职责 | 允许依赖的内部 crate |
 | --- | --- | --- | --- |
 | `deskrawl-core` | lib | 规则模型、判定、物品/词条模型、预览计算。无 I/O，无 Windows API。 | — |
-| `deskrawl-exec-proto` | lib | 进程内执行器协议（`executor-spec.md` 第 3 节）：4096 字节共享内存布局的定长小端编解码、命令与响应、宿主与组件的纯函数状态转换、背包摘要、`actions.json` 模型与校验、`Arm` 载荷。纯计算，无 I/O、无 `unsafe`；外部依赖只有 `serde`、`serde_json`、`thiserror`、`sha2`。 | — |
+| `deskrawl-exec-proto` | lib | 进程内执行器协议（`executor-spec.md` 第 3 节、`m14a-spec.md`、`m16-spec.md`）：v4 版 65536 字节（64 KiB）共享内存布局的定长小端编解码、命令与响应、宿主与组件的纯函数状态转换、背包摘要、`actions.json` 模型与校验、`Arm`/`ArmManaged`/`ArmM14`/`ArmM16` 载荷。纯计算，无 I/O、无 `unsafe`；外部依赖只有 `serde`、`serde_json`、`thiserror`、`sha2`。 | — |
 | `deskrawl-executor` | cdylib + rlib | 进程内执行器组件（`executor-spec.md` 第 4 节）：由宿主经 `WH_GETMESSAGE` 线程钩子加载进游戏进程，导出钩子回调 `deskrawl_executor_hook_proc` 与 `deskrawl_executor_version`；在游戏窗口线程处理共享内存中的 `Arm`/`Probe`/批量命令/`Unload`；命令处理是纯安全 Rust，经 `Platform` 与 `Il2cppRuntime` trait 与系统隔离（测试用假实现）。`unsafe` 只在 `sys` 模块（以及 `hook_probe` 示例的 `sys` 模块）。rlib 只供测试与宿主侧示例链接。 | exec-proto |
 | `deskrawl-store` | lib | 数据目录解析、原子写、备份、JSONL 日志、配置迁移。 | core |
 | `deskrawl-game` | lib | 进程/模块枚举、内存读写、PE 与 IL2CPP metadata 解析、物品对象读取、写操作。 | core |
@@ -80,10 +80,11 @@ Win32 调用集中在 bin 的 `sys` 模块，是该 crate 唯一允许 `unsafe` 
 
 ```
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --release --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --workspace --locked
 cargo deny check
+node --test "crates/deskrawl-http/web-tests/*.test.mjs"
 ```
 
 ## 编码约定

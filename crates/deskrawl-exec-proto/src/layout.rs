@@ -136,13 +136,16 @@ pub const FLAG_MANAGED_ARMED: u32 = 1 << 3;
 pub const FLAG_RESULT_PRESENT: u32 = 1 << 4;
 /// 响应标志位 5：M14 白名单槽已启用（`ArmM14` 成功且未卸载）。
 pub const FLAG_M14_ARMED: u32 = 1 << 5;
+/// 响应标志位 6：M16 白名单槽已启用（`ArmM16` 成功且未卸载）。
+pub const FLAG_M16_ARMED: u32 = 1 << 6;
 /// 全部已定义的标志位；其余位必须为 0。
 pub const FLAGS_KNOWN: u32 = FLAG_MAIN_THREAD_OK
     | FLAG_EXCEPTION_PRESENT
     | FLAG_ARMED
     | FLAG_MANAGED_ARMED
     | FLAG_RESULT_PRESENT
-    | FLAG_M14_ARMED;
+    | FLAG_M14_ARMED
+    | FLAG_M16_ARMED;
 
 // 编译期核对各段首尾相接：任何偏移被误改都会在编译时失败，而不是在共享内存里悄悄错位。
 const _: () = {

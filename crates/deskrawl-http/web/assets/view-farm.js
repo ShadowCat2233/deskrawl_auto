@@ -684,8 +684,8 @@ export function createFarmView(ctx, root) {
         mapListHost));
 
     renderContent();
-    tick();
     timer = setInterval(tick, REFRESH_INTERVAL_MS);
+    tick();
   }
 
   function hide() {

@@ -357,6 +357,8 @@ function deepSettingsFromInputs(raw) {
     wave_stall_seconds: Number.isInteger(waveStall) ? waveStall : 180,
     return_town_timeout_seconds: intField(raw.return_town_timeout_seconds, "回城超时秒数", 5, 300, 30),
     stabilize_samples: intField(raw.stabilize_samples, "稳定采样数", 2, 5, 2),
+    full_bag: raw.full_bag ?? "ignore",
+    return_on_full_chests: intField(raw.return_on_full_chests, "回城开箱数量", 0, 200, 0),
     pickup_ground: boolOr(raw.pickup_ground, true),
     pickup_in_field: boolOr(raw.pickup_in_field, false),
     field_pickup_threshold: intField(raw.field_pickup_threshold, "场中拾取阈值", 1, 500, 10),

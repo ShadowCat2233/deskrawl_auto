@@ -1,6 +1,7 @@
-// 仓库页（M11b-3）：页卡片、分区下拉、格子选择、预演对比、确认执行与搬运回执。
+// 仓库整理页：一键智能分区与存入、后台自动整理、页卡片、明细搬运与回执。
 
-import { confirmDialog, el, replace, toast } from "./dom.js";
+import { enableOnlineWrites, ensureDragReady, ensureQuickConsent } from "./consent.js";
+import { button, el, field, replace, toast } from "./dom.js";
 import {
   STORAGE_ZONE_CATEGORIES,
   formatTime,
@@ -29,6 +30,7 @@ export function createStorage(ctx, root) {
   let busy = false;
 
   const toolbar = el("div", { class: "toolbar" });
+  const quickCard = el("section", { class: "card storage-quick-card" });
   const statusHost = el("div", { class: "messages", attrs: { "aria-live": "polite" } });
   const pagesHost = el("div", { class: "storage-pages" });
   const zonesHost = el("section", { class: "card storage-zones" });
@@ -36,7 +38,7 @@ export function createStorage(ctx, root) {
   const previewHost = el("div", { class: "storage-preview" });
   const receiptsHost = el("section", { class: "card storage-receipts" });
 
-  replace(root, toolbar, statusHost, pagesHost, zonesHost, transferHost, previewHost, receiptsHost);
+  replace(root, toolbar, statusHost, quickCard, pagesHost, zonesHost, transferHost, previewHost, receiptsHost);
 
   function selectionSignature() {
     return `${direction}|${includeLocked ? 1 : 0}|${[...selected].join(",")}`;
@@ -67,23 +69,150 @@ export function createStorage(ctx, root) {
     await loadReceipts();
   }
 
+  async function quickAutoPartitionAndSave() {
+    const pages = store.storage?.layout?.pages ?? [];
+    const unlocked = pages
+      .filter((p) => p.unlocked)
+      .map((p) => p.index)
+      .sort((a, b) => a - b);
+    if (!unlocked.length) {
+      toast("暂无已解锁仓库页。", "warn");
+      return;
+    }
+    const pick = (target) => {
+      const le = unlocked.filter((i) => i <= target);
+      return le.length ? le[le.length - 1] : unlocked[0];
+    };
+    const nextZones = {
+      material: pick(0),
+      consumable: pick(0),
+      equipment: pick(0),
+      rune: pick(Math.min(3, unlocked.length - 1)),
+      gem: pick(Math.min(4, unlocked.length - 1)),
+      commodity: pick(Math.min(4, unlocked.length - 1)),
+    };
+    const res = await api.put("/storage/zones", {
+      zones: nextZones,
+      expected_revision: store.storage.revision,
+    });
+    zonesDirty = false;
+    draftZones = { ...(res?.zones ?? nextZones) };
+    toast("已按物品类型自动分配仓库页并保存！", "ok");
+    await ctx.loadStorage();
+    await ctx.loadSettings();
+  }
+
+  async function quickDepositAllUnlocked() {
+    if (!ctx.connected()) return;
+    const bagSlots = warehouseContainerSlots(
+      store.snapshot?.snapshot,
+      store.snapshot?.preview?.slots,
+      "inventory",
+      store.storage?.layout?.page_size || 50,
+    );
+    const unlockedIndices = bagSlots.filter((s) => !s.locked).map((s) => s.index);
+    if (!unlockedIndices.length) {
+      toast("背包里没有需要存入的未锁定物品。", "info");
+      return;
+    }
+    const ok = await ensureQuickConsent({
+      actionName: `按分区存入背包中的 ${unlockedIndices.length} 格未锁定物品`,
+      details: ["将自动按下方仓库分区归类存入，已锁定物品保持在背包不动。"],
+    });
+    if (!ok) return;
+    await ensureDragReady(api);
+    const preview = await api.post("/storage/transfer/preview", {
+      direction: "deposit",
+      indices: unlockedIndices,
+      include_locked: false,
+    });
+    const summary = transferPlanSummary(preview?.plan ?? {});
+    if (summary.steps === 0) {
+      toast("当前目标仓库页已满或无需搬运。", "info");
+      return;
+    }
+    const receipt = await api.post("/storage/transfer/execute", {
+      direction: "deposit",
+      indices: unlockedIndices,
+      include_locked: false,
+      confirm: true,
+      plan_hash: preview.plan_hash,
+    });
+    lastReceipt = receipt;
+    toast(
+      receipt.outcome === "ok"
+        ? `已按分区存入 ${receipt.moved_count ?? summary.movedCount} 件物品！`
+        : `搬运结果：${receiptTitle(receipt)}`,
+      receipt.outcome === "ok" ? "ok" : "info",
+    );
+    await refreshAll();
+  }
+
   function renderToolbar() {
-    const confirmed = Boolean(store.storage?.drag_confirmed);
     replace(
       toolbar,
       ctxButton("刷新仓库", refreshAll),
-      confirmed
-        ? ctxButton("撤销拖拽确认", async () => {
-            await api.post("/managed/drag-confirm", { confirmed: false });
+      el("span", { class: "muted small", text: "执行搬运会自动备份本地存档；可在下方一键归类存入，或手动勾选明细。" }),
+    );
+  }
+
+  function renderQuickCard() {
+    const data = store.storage;
+    if (!ctx.connected() || !data) {
+      replace(quickCard);
+      return;
+    }
+    const st = store.settings?.settings?.storage ?? {};
+    const autoCb = el("input", {
+      type: "checkbox",
+      checked: st.auto_organize === true,
+      on: {
+        change: async (e) => {
+          const checked = e.currentTarget.checked;
+          if (checked) {
+            const ok = await ensureQuickConsent({
+              actionName: "开启后台自动整理仓库",
+              details: ["将定时自动把宝石/符文及背包富余装备存入对应分区页。"],
+            });
+            if (!ok) {
+              e.currentTarget.checked = false;
+              return;
+            }
+            await ensureDragReady(api);
+          }
+          await ctx.run(e.currentTarget, async () => {
+            const settings = store.settings ?? (await api.get("/settings"));
+            await api.post("/settings", {
+              settings: {
+                ...settings.settings,
+                storage: {
+                  ...settings.settings.storage,
+                  auto_organize: checked,
+                },
+              },
+              expected_revision: settings.revision,
+            });
+            toast(checked ? "已开启后台自动整理仓库。" : "已关闭后台自动整理。", "ok");
+            await ctx.loadSettings();
             await ctx.loadStorage();
-            toast("已撤销“没有在拖拽物品”确认，搬运接口将拒绝执行。", "info");
-          })
-        : ctxButton("确认未在拖拽物品", async () => {
-            await api.post("/managed/drag-confirm", { confirmed: true });
-            await ctx.loadStorage();
-            toast("已确认本次会话未在拖拽物品。", "ok");
-          }),
-      el("span", { class: "muted small", text: "预演只读；执行前会完整备份存档目录，首次只允许一个搬运步骤。" }),
+          });
+        },
+      },
+    });
+    replace(
+      quickCard,
+      el(
+        "div",
+        { class: "dash-card-head" },
+        el("h2", { text: "一键整理仓库" }),
+        el("label", { class: "check" }, autoCb, el("span", { text: "开启后台定时自动存宝石/符文" })),
+      ),
+      el(
+        "div",
+        { class: "button-row" },
+        ctxButton("一键将背包未锁定物品按分区存入", quickDepositAllUnlocked, { primary: true }),
+        ctxButton("一键智能分区（自动分配装备/符文/宝石页）", quickAutoPartitionAndSave),
+      ),
     );
   }
 
@@ -125,18 +254,15 @@ export function createStorage(ctx, root) {
     if (issues.length) {
       items.push(el("p", { class: "banner banner-warn", text: `部分仓库信息读取失败：${issues.join("；")}` }));
     }
-    if (data.online) {
+    if (data.online && !data.allow_online) {
       items.push(
-        el("p", {
-          class: data.allow_online ? "banner banner-warn" : "banner banner-error",
-          text: data.allow_online
-            ? "当前是在线角色：已允许写入，本地备份无法回滚服务器存档。"
-            : "当前是在线角色：未允许在线写入，搬运将被拒绝（可在“设置 → 写操作”中开启）。",
-        }),
+        el(
+          "div",
+          { class: "banner banner-warn write-blockers" },
+          el("span", { text: "当前是在线角色（默认只读），开启权限后即可整理和搬运仓库。" }),
+          button("一键开启在线操作", (e) => ctx.run(e.currentTarget, () => enableOnlineWrites(ctx)), { kind: "primary" }),
+        ),
       );
-    }
-    if (!data.drag_confirmed) {
-      items.push(el("p", { class: "banner banner-warn", text: "本次会话尚未确认“没有在拖拽物品”（D-023）；执行搬运前请点击上方确认按钮。" }));
     }
     replace(statusHost, ...items);
   }
@@ -203,7 +329,7 @@ export function createStorage(ctx, root) {
     replace(
       zonesHost,
       el("h2", { text: "仓库分区（类别 → 目标页）" }),
-      el("p", { class: "muted small", text: "保存时校验页号存在；未解锁页在预演与执行前拒绝。修改分区后建议重新预演。" }),
+      el("p", { class: "muted small", text: "保存时校验页号存在；未解锁页在预览与执行前拒绝。修改分区后建议重新预览。" }),
       el("div", { class: "storage-zone-grid" }, ...rows),
       (() => {
         const st = store.settings?.settings?.storage ?? {};
@@ -252,22 +378,26 @@ export function createStorage(ctx, root) {
           await ctx.loadStorage();
         });
         return el(
-          "div",
-          { class: "auto-organize" },
-          el("h3", { text: "后台自动整理（默认关闭）" }),
-          el(
-            "label",
-            { class: "check" },
-            autoCb,
-            el("span", { text: "启用后台自动整理：定时把宝石/符文与（背包空格 ≤ 阈值时）装备存入各自分区页" }),
-          ),
+          "details",
+          { class: "advanced-fold auto-organize-fold" },
+          el("summary", { text: "高级：后台自动整理（默认关闭）" }),
           el(
             "div",
-            { class: "form-row" },
-            field("检查间隔（秒，2–60）", interval),
-            field("背包剩余空格阈值（0 关闭）", threshold),
-            field("装备范围", scope),
-            saveAuto,
+            { class: "auto-organize" },
+            el(
+              "label",
+              { class: "check" },
+              autoCb,
+              el("span", { text: "启用后台自动整理：定时把宝石/符文与（背包空格 ≤ 阈值时）装备存入各自分区页" }),
+            ),
+            el(
+              "div",
+              { class: "form-row" },
+              field("检查间隔（秒，2–60）", interval),
+              field("背包剩余空格阈值（0 关闭）", threshold),
+              field("装备范围", scope),
+              saveAuto,
+            ),
           ),
         );
       })(),
@@ -392,7 +522,7 @@ export function createStorage(ctx, root) {
       );
     });
 
-    const previewBtn = ctxButton("生成预演", async () => {
+    const previewBtn = ctxButton("预览搬运", async () => {
       try {
         const result = await api.post("/storage/transfer/preview", {
           direction,
@@ -442,7 +572,7 @@ export function createStorage(ctx, root) {
 
     replace(
       transferHost,
-      el("h2", { text: "搬运选择与预演" }),
+      el("h2", { text: "选择要搬动的物品" }),
       el(
         "div",
         { class: "toolbar" },
@@ -467,7 +597,7 @@ export function createStorage(ctx, root) {
               el("tbody", {}, ...rows),
             ),
           )
-        : el("p", { class: "muted", text: "源容器当前没有非空格子，或快照尚未读取。" }),
+        : el("p", { class: "muted", text: "这里暂时没有物品，或还在读取中。" }),
       el("div", { class: "form-actions" }, previewBtn),
     );
   }
@@ -511,21 +641,18 @@ export function createStorage(ctx, root) {
             confirm: true,
             plan_hash: previewData.plan_hash,
           };
-          const ok = await confirmDialog({
-            title: "确认执行仓库搬运",
-            body: [
-              transferDirectionText(payload.direction),
-              `将按计划执行 ${summary.steps} 个步骤、共 ${summary.movedCount} 件物品。`,
-              summary.leftoverCount > 0 ? `注意：目标页已满，预计有 ${summary.leftoverCount} 件物品留在源格。` : "",
-              "执行前会完整备份存档目录；每一步执行后都会读回核对，不一致立即停止。",
-            ].filter(Boolean),
-            confirmText: "备份并执行",
+          const ok = await ensureQuickConsent({
+            actionName: `${transferDirectionText(payload.direction)}（共 ${summary.movedCount} 件）`,
+            details: [
+              summary.leftoverCount > 0 ? `目标页空间不足，预计有 ${summary.leftoverCount} 件留在原处。` : "",
+            ],
           });
           if (!ok || busy) return;
           await ctx.run(node, async () => {
             busy = true;
             if (node) node.disabled = true;
             try {
+              await ensureDragReady(api);
               const receipt = await api.post("/storage/transfer/execute", payload);
               lastReceipt = receipt;
               toast(`搬运结果：${receiptTitle(receipt)}`, receipt.outcome === "ok" ? "ok" : "info");
@@ -546,8 +673,8 @@ export function createStorage(ctx, root) {
     const previewCard = el(
       "section",
       { class: "card" },
-      el("h2", { text: "预演结果（未写入游戏）" }),
-      stale ? el("p", { class: "banner banner-warn", text: "选择已改变，请重新生成预演后再执行。" }) : null,
+      el("h2", { text: "预览结果（未写入游戏）" }),
+      stale ? el("p", { class: "banner banner-warn", text: "选择已改变，请重新预览搬运后再执行。" }) : null,
       el(
         "p",
         { class: "small", text: `步骤 ${summary.steps}（合并 ${summary.mergeSteps}、新格 ${summary.placeSteps}）· 预计搬运 ${summary.movedCount} 件 · 剩余 ${summary.leftoverCount} 件 · 目标页 ${summary.pages.map((p) => p + 1).join("、") || "—"}` },
@@ -604,6 +731,7 @@ export function createStorage(ctx, root) {
   function render() {
     renderToolbar();
     renderStatus();
+    renderQuickCard();
     renderPages();
     renderZones();
     renderTransfer();
@@ -615,6 +743,7 @@ export function createStorage(ctx, root) {
     if (change === "storage") {
       render();
     } else if (["snapshot", "state", "settings", "catalog"].includes(change)) {
+      renderQuickCard();
       renderPages();
       renderTransfer();
       renderPreview();

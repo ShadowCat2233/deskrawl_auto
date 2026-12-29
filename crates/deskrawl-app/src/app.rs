@@ -1734,12 +1734,51 @@ impl App {
             .iter()
             .map(|c| json!({ "name": c.as_str(), "label": c.label() }))
             .collect();
+        let items: Vec<Value> = inner
+            .item_catalog
+            .as_ref()
+            .map(|catalog| {
+                let lang = language.as_deref().unwrap_or(deskrawl_core::ENGLISH);
+                catalog
+                    .definitions
+                    .keys()
+                    .map(|asset| {
+                        let display = catalog.item_name(asset, lang).unwrap_or(asset);
+                        let cat = catalog
+                            .item_category(asset)
+                            .map(deskrawl_core::ItemCategory::as_str)
+                            .unwrap_or("other");
+                        json!({
+                            "asset": asset,
+                            "name": display,
+                            "category": cat,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let difficulties: Vec<Value> = self
+            .native_game_enum_tables()
+            .world_difficulty
+            .into_iter()
+            .map(|(name, value)| {
+                let label = match name.as_str() {
+                    "Normal" => "普通".to_owned(),
+                    "Nightmare" => "噩梦".to_owned(),
+                    "Hell" => "地狱".to_owned(),
+                    other => other.to_owned(),
+                };
+                json!({ "name": name, "value": value, "label": label })
+            })
+            .collect();
         Ok(json!({
             "enums": out,
             "languages": languages,
             "language": language,
             "rarity_colors": rarity_colors,
             "categories": categories,
+            "items": items,
+            "difficulties": difficulties,
         }))
     }
 

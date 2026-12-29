@@ -289,6 +289,8 @@ pub struct SimGame {
     pub carriage_items_sim: i64,
     /// 玩家是否死亡。
     pub player_dead: bool,
+    /// 战斗已停但仍留在战斗场景，没有结算面板。
+    pub stopped_in_combat: bool,
     /// 模拟可开宝箱数。
     pub chests_available: i32,
     /// 可选物品目录（用于托管按品类统计背包物品，如宝箱阈值；默认 `None`）。
@@ -494,6 +496,7 @@ impl Default for SimGame {
             ground_drops_sim: 0,
             carriage_items_sim: 0,
             player_dead: false,
+            stopped_in_combat: false,
             chests_available: 0,
             item_catalog: None,
             equipped: EquippedSummary {
@@ -864,6 +867,10 @@ impl ManagedBackend for SimGame {
                     gs.carriage_items = Some(self.carriage_items_sim);
                     gs.player = Some(if self.player_dead { "Dead" } else { "Running" }.to_owned());
                     gs.run_active = Some(self.area != TOWN_AREA);
+                    if self.stopped_in_combat && self.area == "Combat" && !self.player_dead {
+                        gs.player = Some("Stopped".to_owned());
+                        gs.run_active = Some(false);
+                    }
                 }
                 gs
             },

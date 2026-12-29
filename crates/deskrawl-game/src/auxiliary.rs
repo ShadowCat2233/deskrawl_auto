@@ -138,9 +138,7 @@ pub fn identify_inventory_materials(model: &GameModel) -> Result<AuxiliaryType, 
     };
     let materials = |fields: &[FieldInfo]| {
         only(instances(fields).filter(|f| {
-            f.type_name
-                .starts_with("System.Collections.Generic.Dictionary<")
-                && f.type_name.ends_with("Int32>")
+            f.type_name == "System.Collections.Generic.Dictionary<ItemData, System.Int32>"
         }))
         .cloned()
     };

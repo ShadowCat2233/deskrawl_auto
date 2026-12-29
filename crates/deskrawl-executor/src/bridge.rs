@@ -353,8 +353,8 @@ pub fn record_action3(channel: u32, ok: bool, data: &Action3CallbackData) -> boo
     true
 }
 
-/// 在锁内复制槽布局并调用方读取原生回调参数，再落槽（生产跳板用；布局拷贝后释放锁再读内存亦可，
-/// 这里一次闭包完成，闭包内部只做纯内存拷贝，不再调用本模块避免二次加锁）。
+/// 先复制槽布局并释放锁，再由调用方读取原生回调参数，最后重新加锁落槽（闭包内部只做纯内存拷贝，
+/// 不再调用本模块避免二次加锁）。
 pub fn invoke_action3_reader(
     channel: u32,
     reader: impl FnOnce(Action3Layout) -> (bool, Action3CallbackData),

@@ -73,7 +73,8 @@ fn v4_layout_and_constants_are_exact() {
     assert_eq!(FLAG_MANAGED_ARMED, 1 << 3);
     assert_eq!(FLAG_RESULT_PRESENT, 1 << 4);
     assert_eq!(FLAG_M14_ARMED, 1 << 5);
-    assert_eq!(FLAGS_KNOWN, 0b111111);
+    assert_eq!(FLAG_M16_ARMED, 1 << 6);
+    assert_eq!(FLAGS_KNOWN, 0b111_1111);
 }
 
 #[test]

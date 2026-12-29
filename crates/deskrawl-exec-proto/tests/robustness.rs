@@ -50,6 +50,7 @@ fn bases() -> Vec<(&'static str, Box<ShmBuf>)> {
             armed: true,
             managed_armed: false,
             m14_armed: false,
+            m16_armed: false,
             result: None,
             callback_thread_id: 10,
             window_thread_id: 10,

@@ -377,11 +377,23 @@ impl App {
         }
 
         let adapter_id = ready.adapter_id.clone();
-        let session = cache
-            .session
-            .as_deref_mut()
-            .ok_or_else(|| AppError::Internal("M14 会话状态异常缺失".to_owned()))?;
-        f(session, &adapter_id)
+        let result = {
+            let session = cache
+                .session
+                .as_deref_mut()
+                .ok_or_else(|| AppError::Internal("M14 会话状态异常缺失".to_owned()))?;
+            f(session, &adapter_id)
+        };
+        if cache.session.as_deref().is_some_and(|s| !s.is_healthy()) {
+            cache.managed_armed = false;
+            cache.m14_armed = false;
+            cache.m16_armed = false;
+            cache.key = None;
+            if let Some(old) = cache.session.take() {
+                let _ = old.close();
+            }
+        }
+        result
     }
 
     pub(super) fn m14_query_value(

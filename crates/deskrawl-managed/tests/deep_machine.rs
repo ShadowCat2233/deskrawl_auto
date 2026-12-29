@@ -1602,3 +1602,215 @@ fn observe_miss_switch_map_reenters_other_map() {
             ) >= 1
     });
 }
+
+#[test]
+fn full_bag_pauses_or_returns_according_to_player_choice() {
+    for (choice, expected) in [
+        ("pause", Status::Paused),
+        ("return_town", Status::ReturningTown),
+    ] {
+        let mut g = deep_game();
+        let mut settings = deep_settings();
+        settings.deep.full_bag = serde_json::from_value(serde_json::json!(choice)).unwrap();
+        let mut m = Machine::new(settings, MachineState::default());
+        run_to_in_combat(&mut m, &mut g);
+        for i in 0..g.inventory_size {
+            g.inventory.insert(i, SimSlot::stack(1));
+        }
+        drive_until(&mut m, &mut g, 20, 600, choice, |m, _| {
+            m.state.status == expected
+        });
+    }
+}
+
+#[test]
+fn mythic_single_run_returns_before_paying_for_another_challenge() {
+    let mut g = deep_game();
+    let mut s = deep_settings();
+    s.deep.primary_map_id = "MythA".to_owned();
+    s.deep.stop_after_return_town = true;
+    let mut m = Machine::new(s, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    g.map_completion_shown = true;
+    g.completion_shown_sim = true;
+    drive_until(&mut m, &mut g, 160, 600, "回城停止", |m, _| {
+        m.state.status == Status::Stopped
+    });
+    assert_eq!(m.state.cycles, 1);
+    assert_eq!(
+        count_native(&g, |a| matches!(a, NativeAction::MythicAdvance { .. })),
+        0
+    );
+    assert_eq!(
+        count_native(&g, |a| matches!(a, NativeAction::EnterMap { .. })),
+        1
+    );
+}
+
+#[test]
+fn mythic_loot_is_collected_and_unlocked_gear_deposited_before_stop() {
+    let mut g = deep_game();
+    let mut s = deep_settings();
+    s.deep.primary_map_id = "MythA".to_owned();
+    s.deep.pickup_in_field = true;
+    s.deep.field_pickup_threshold = 1;
+    s.deep.stop_after_return_town = true;
+    let mut m = Machine::new(s, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    g.ground_drops_sim = 3;
+    drive_until(&mut m, &mut g, 20, 600, "场中拾取", |_, g| {
+        g.ground_drops_sim == 0
+    });
+    g.inventory
+        .insert(70, SimSlot::gear("rift-loot", 0, Some(5.0), false));
+    g.inventory
+        .insert(71, SimSlot::gear("rift-keep", 2, Some(9.0), true));
+    g.carriage_items_sim = 2;
+    g.ground_drops_sim = 1;
+    g.map_completion_shown = true;
+    g.completion_shown_sim = true;
+    drive_until(&mut m, &mut g, 160, 600, "回城清包停止", |m, _| {
+        m.state.status == Status::Stopped
+    });
+    assert_eq!(g.ground_drops_sim, 0);
+    assert_eq!(g.carriage_items_sim, 0);
+    assert!(
+        g.storage
+            .values()
+            .any(|s| s.uid.as_deref() == Some("rift-loot"))
+    );
+    assert_eq!(g.inventory[&71].uid.as_deref(), Some("rift-keep"));
+}
+
+#[test]
+fn same_size_drop_after_empty_ground_is_new_loot() {
+    let mut g = deep_game();
+    let mut s = deep_settings();
+    s.deep.pickup_in_field = true;
+    s.deep.field_pickup_threshold = 1;
+    let mut m = Machine::new(s, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    for expected in 1..=2 {
+        g.ground_drops_sim = 1;
+        tick_dt(&mut m, &mut g, 600);
+        assert_eq!(g.ground_drops_sim, 0);
+        assert_eq!(m.state.deep.field_pickup_count, expected);
+        tick_dt(&mut m, &mut g, 600);
+    }
+}
+
+#[test]
+fn rift_without_panel_waits_for_stable_stop_then_collects_without_reentry() {
+    let mut g = deep_game();
+    let mut s = deep_settings();
+    s.deep.primary_map_id = "MythA".to_owned();
+    let mut m = Machine::new(s, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+    tick_dt(&mut m, &mut g, 600);
+    g.stopped_in_combat = true;
+    for _ in 0..10 {
+        tick_dt(&mut m, &mut g, 1000);
+        assert_eq!(m.state.status, Status::InCombat);
+    }
+    g.stopped_in_combat = false;
+    tick_dt(&mut m, &mut g, 600);
+    g.stopped_in_combat = true;
+    g.ground_drops_sim = 4;
+    g.carriage_items_sim = 4;
+    for _ in 0..10 {
+        tick_dt(&mut m, &mut g, 1000);
+        assert_eq!(m.state.status, Status::InCombat);
+    }
+    drive_until(&mut m, &mut g, 150, 600, "无结算回城", |m, _| {
+        m.state.status == Status::Stopped
+    });
+    assert_eq!(m.state.cycles, 0);
+    assert_eq!(g.ground_drops_sim, 0);
+    assert_eq!(g.carriage_items_sim, 0);
+    assert_eq!(
+        count_native(&g, |a| matches!(a, NativeAction::EnterMap { .. })),
+        1
+    );
+}
+
+#[test]
+fn interrupted_return_town_retries_automatically_and_caps_at_three() {
+    let mut g = deep_game();
+    let mut s = deep_settings();
+    s.deep.return_town_timeout_seconds = 30;
+    let mut m = Machine::new(s, MachineState::default());
+    run_to_in_combat(&mut m, &mut g);
+
+    // 模拟第 1 次回城 ok 但传送被打断（未切场且不在读条），第 2 次重试后正常回城。
+    let mut q = VecDeque::new();
+    q.push_back(NativeResult::ok());
+    g.native_faults.insert("return_town".to_owned(), q);
+    g.map_completion_shown = true;
+    g.completion_shown_sim = true;
+
+    drive_until(
+        &mut m,
+        &mut g,
+        50,
+        600,
+        "首次回城进入 Stabilizing",
+        |m, _| {
+            m.state.status == Status::Stabilizing && m.state.deep.stabilize_target_area == "Town"
+        },
+    );
+    assert_eq!(g.area, "Combat");
+    assert_eq!(
+        count_native(&g, |a| matches!(
+            a,
+            NativeAction::ReturnTown { cancel: false }
+        )),
+        1
+    );
+
+    // 6s 后检测到仍在 Combat 且未读条，自动重试回城并成功切回城镇。
+    tick_dt(&mut m, &mut g, 6_500);
+    assert_eq!(m.state.status, Status::ReturningTown);
+    assert_eq!(m.state.deep.return_town_retries, 1);
+    drive_until(
+        &mut m,
+        &mut g,
+        50,
+        600,
+        "重试回城后完成整理并二次进图",
+        |m, _| m.state.status == Status::InCombat && m.state.cycles >= 1,
+    );
+    assert_eq!(
+        count_native(&g, |a| matches!(
+            a,
+            NativeAction::ReturnTown { cancel: false }
+        )),
+        2
+    );
+    assert_eq!(m.state.deep.return_town_retries, 0);
+
+    // 连续 4 次回城均被打断：最多自动重试 3 次，随后安全暂停。
+    let mut q2 = VecDeque::new();
+    for _ in 0..4 {
+        q2.push_back(NativeResult::ok());
+    }
+    g.native_faults.insert("return_town".to_owned(), q2);
+    g.map_completion_shown = true;
+    g.completion_shown_sim = true;
+    drive_until(
+        &mut m,
+        &mut g,
+        400,
+        2_500,
+        "超过 3 次重试后安全暂停",
+        |m, _| m.state.status == Status::Paused,
+    );
+    assert_eq!(m.state.deep.return_town_retries, 3);
+    assert_eq!(
+        count_native(&g, |a| matches!(
+            a,
+            NativeAction::ReturnTown { cancel: false }
+        )),
+        6,
+        "前 2 次 + 本轮首次 1 次 + 自动重试 3 次 = 6 次"
+    );
+}

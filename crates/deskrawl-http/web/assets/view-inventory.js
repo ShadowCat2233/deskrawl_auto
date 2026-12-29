@@ -1,6 +1,7 @@
 // 背包页：背包与仓库两个网格、筛选、格子详情。
 
 import { download, fetchIconDataUrl } from "./api.js";
+import { enableOnlineWrites } from "./consent.js";
 import { button, confirmDialog, el, field, icon, replace, select, toast } from "./dom.js";
 import {
   ITEM_CATEGORIES,
@@ -55,19 +56,22 @@ export function createInventory(ctx, root) {
       replace(blockers);
       return;
     }
+    const onlineReadOnly = store.state?.writes?.online === true && store.state?.write_allowed !== true;
     replace(
       blockers,
       el(
         "div",
         { class: "banner banner-warn write-blockers" },
         icon("warn"),
-        el("span", { text: "锁定与解锁暂不可用：" }),
-        el("ul", {}, ...list.map((text) => el("li", { text }))),
+        el("span", { text: onlineReadOnly ? "当前为在线角色（默认只读），暂时无法锁定/解锁：" : "锁定与解锁暂不可用：" }),
+        onlineReadOnly
+          ? button("一键开启在线操作", (e) => ctx.run(e.currentTarget, () => enableOnlineWrites(ctx)), { kind: "primary" })
+          : el("ul", {}, ...list.map((text) => el("li", { text }))),
       ),
     );
   }
 
-  // 格子详情中的锁定/解锁按钮：先预演，确认后应用。
+  // 格子详情中的锁定/解锁按钮：先预览，确认后应用。
   function renderWriteControls() {
     const slot = currentSlot();
     if (!writeHost || !slot) return;
@@ -93,7 +97,7 @@ export function createInventory(ctx, root) {
           iconName: locked ? "unlock" : "lock",
           kind: "primary",
           disabled: !allowed || !target || busy,
-          title: allowed ? `先预演，确认后再${label}` : reasons.join("；"),
+          title: allowed ? `点击直接${label}` : reasons.join("；"),
         },
       ),
       allowed ? null : el("p", { class: "muted small", text: reasons.join("；") }),
@@ -262,9 +266,10 @@ export function createInventory(ctx, root) {
           path: "/inventory/unlock-all",
           body: { expected_snapshot: store.snapshot?.snapshot?.captured_at, scope },
           title: "一键解锁全部已锁定格子",
+          forceConfirm: true,
         }),
       ),
-    { kind: "primary", title: "先预演，确认后解锁所选范围内的全部已锁定格子" },
+    { kind: "danger-ghost", title: "解锁所选范围内的全部已锁定物品" },
   );
   async function exportItems(event, format) {
     await ctx.run(event.currentTarget, async () => {
@@ -283,25 +288,35 @@ export function createInventory(ctx, root) {
   const exportCsvBtn = button("导出清单 CSV", (e) => exportItems(e, "csv"), { title: "导出当前范围内的物品清单" });
   const batchBar = el("div", { class: "toolbar batch-bar" });
   replace(
-    toolbar,
-    field("结果", outcomeSelect),
-    field("品类", categorySelect),
-    field("品质", raritySelect),
-    field("搜索", search),
-    field("锁状态", lockedSelect),
-    field("物品等级", el("span", { class: "range" }, minLevelInput, el("span", { class: "muted", text: "–" }), maxLevelInput)),
-    field("最低强化", minUpgradeInput),
-    field("排序", sortSelect),
-    el("label", { class: "check" }, auto, autoText),
-    el("label", { class: "check" }, autoLock, autoLockText),
-    batchBar,
-  );
-  replace(
     batchBar,
     field("批量范围", scopeSelect),
     unlockAllBtn,
     exportJsonBtn,
     exportCsvBtn,
+  );
+  const moreFilters = el(
+    "details",
+    { class: "advanced-fold filter-more" },
+    el("summary", { text: "更多筛选 / 批量解锁 / 导出" }),
+    el(
+      "div",
+      { class: "toolbar filter-more-body" },
+      field("锁状态", lockedSelect),
+      field("物品等级", el("span", { class: "range" }, minLevelInput, el("span", { class: "muted", text: "–" }), maxLevelInput)),
+      field("最低强化", minUpgradeInput),
+      field("排序", sortSelect),
+    ),
+    batchBar,
+  );
+  replace(
+    toolbar,
+    field("搜索", search),
+    field("品类", categorySelect),
+    field("品质", raritySelect),
+    field("规则状态", outcomeSelect),
+    el("label", { class: "check" }, auto, autoText),
+    el("label", { class: "check" }, autoLock, autoLockText),
+    moreFilters,
   );
 
   function renderToolbar() {
@@ -344,18 +359,18 @@ export function createInventory(ctx, root) {
       return;
     }
     if (!preview) {
-      replace(summary, "正在读取快照……");
+      replace(summary, "正在读取背包……");
       return;
     }
     const t = preview.totals;
     const captured = store.snapshot.snapshot?.captured_at;
     const parts = [
-      `快照时间 ${formatTime(captured)}`,
+      `上次刷新 ${formatTime(captured)}`,
       `命中 ${t.matched}`,
       `未知 ${t.unknown}`,
-      `无规则命中 ${t.no_match}`,
+      `未匹配 ${t.no_match}`,
     ];
-    if (!preview.complete) parts.push("快照不完整");
+    if (!preview.complete) parts.push("部分物品尚未读到");
     if (preview.invalid_rules.length) parts.push(`${preview.invalid_rules.length} 条规则无效`);
     replace(summary, parts.join(" · "));
   }
@@ -639,7 +654,7 @@ export function createInventory(ctx, root) {
         : null,
       item.issues?.length ? el("p", { class: "banner banner-warn", text: `读取问题：${item.issues.join("；")}` }) : null,
       el("h3", { text: `词条（${instance?.affixes?.length ?? 0}）` }),
-      instance ? affixes : el("p", { class: "muted", text: item.instance_state === "missing" ? "装备数据暂未读到，稍后刷新快照。" : "不是装备。" }),
+      instance ? affixes : el("p", { class: "muted", text: item.instance_state === "missing" ? "装备数据暂未读到，稍后刷新物品。" : "不是装备。" }),
       el("h3", { text: "规则判定" }),
       slot.explanations.length ? explanations : el("p", { class: "muted", text: "没有启用的规则。" }),
       button("关闭详情", () => {

@@ -83,6 +83,10 @@ struct FakeExecutor {
     open_calls: AtomicUsize,
     mouse_down: AtomicBool,
     now_ms: AtomicU64,
+    arm_m16_flag: AtomicBool,
+    merchant_shops_fail: AtomicBool,
+    lose_game_on_buy: AtomicBool,
+    recipe_gate: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
 }
 
 impl Default for FakeExecutor {
@@ -93,6 +97,10 @@ impl Default for FakeExecutor {
             open_calls: AtomicUsize::new(0),
             mouse_down: AtomicBool::new(false),
             now_ms: AtomicU64::new(100_000),
+            arm_m16_flag: AtomicBool::new(true),
+            merchant_shops_fail: AtomicBool::new(false),
+            lose_game_on_buy: AtomicBool::new(false),
+            recipe_gate: Mutex::new(None),
         }
     }
 }
@@ -221,9 +229,9 @@ fn send_simulated(
     match &cmd {
         Command::Probe => return Ok(resp_ok(0)),
         Command::ArmM16(_) => {
-            return Ok(SendOutcome::Responded(Response::with_outcome(
-                ProtoOutcome::Ok,
-            )));
+            let mut r = Response::with_outcome(ProtoOutcome::Ok);
+            r.m16_armed = exec.arm_m16_flag.load(Ordering::SeqCst);
+            return Ok(SendOutcome::Responded(r));
         }
         Command::ArmM14(_) => {
             return Ok(SendOutcome::Responded(Response::with_outcome(
@@ -246,6 +254,10 @@ fn send_simulated(
             offset,
             limit,
         } => {
+            if let Some((entered, release)) = exec.recipe_gate.lock().unwrap().take() {
+                entered.wait();
+                release.wait();
+            }
             let recipes = default_recipes();
             let total = recipes.len();
             let start = (offset as usize).min(total);
@@ -273,6 +285,19 @@ fn send_simulated(
                 "abilities": abilities,
                 "current_slots": current_slots,
             })))
+        }
+        Command::M16Query {
+            kind: M16QueryKind::MerchantShops,
+            ..
+        } => {
+            if exec.merchant_shops_fail.load(Ordering::SeqCst) {
+                return Ok(SendOutcome::Responded(Response::with_outcome(
+                    ProtoOutcome::Refused(RefusedReason::SaveBusy),
+                )));
+            }
+            Ok(resp_json(
+                json!({"total": 0, "offset": 0, "limit": 32, "items": []}),
+            ))
         }
         Command::M16CraftRecipe {
             output_asset,
@@ -336,7 +361,7 @@ fn send_simulated(
                 sim.buy_calls += 1;
                 let s = sim.buy_script.pop_front().unwrap_or_else(|| {
                     let mut r = Response::with_outcome(ProtoOutcome::Ok);
-                    r.returned_a = 300;
+                    r.returned_a = sim.buy_unit_price.min(i64::from(max_unit_price)) as i32;
                     r.returned_b = 1;
                     Ok(SendOutcome::Responded(r))
                 });
@@ -351,6 +376,9 @@ fn send_simulated(
                 Ok(SendOutcome::TimedOut) => apply_flag,
                 _ => false,
             };
+            if exec.lose_game_on_buy.load(Ordering::SeqCst) {
+                backend.lose_game.store(true, Ordering::SeqCst);
+            }
             if should_apply {
                 if let Some(cur) = &currency_asset {
                     let mut guard = backend.inventory_slots.lock().unwrap();
@@ -376,6 +404,19 @@ fn send_simulated(
                     .clone()
                     .unwrap_or_else(|| base_item_id.clone());
                 apply_craft_effect(backend, &out_asset, 1, &[]);
+                if out_asset == "CommonHelm1" {
+                    let mut slots = backend.inventory_slots.lock().unwrap();
+                    let item = slots
+                        .as_mut()
+                        .unwrap()
+                        .last_mut()
+                        .unwrap()
+                        .item
+                        .as_mut()
+                        .unwrap();
+                    item.item_type = 3;
+                    item.equip_slot = 2;
+                }
             }
             script
         }
@@ -618,10 +659,19 @@ fn setup(name: &str) -> World {
 }
 
 fn patch_m16(h: &Harness, settings: Value) -> Value {
-    let r = h.post(
-        "/api/v1/m16/skills/presets",
-        &json!({ "settings": settings }),
-    );
+    let needs_confirm = [
+        "gem_recipe_enabled",
+        "merchant_buy_enabled",
+        "skill_preset_enabled",
+        "skill_auto_preset_enabled",
+    ]
+    .iter()
+    .any(|k| settings.get(*k).and_then(Value::as_bool) == Some(true));
+    let mut body = json!({ "settings": settings });
+    if needs_confirm {
+        body["confirm_risk"] = json!(true);
+    }
+    let r = h.post("/api/v1/m16/skills/presets", &body);
     assert_eq!(r.status, 200, "更新 m16 设置失败：{}", r.text());
     r.json()
 }
@@ -823,7 +873,7 @@ fn craft_timeout_never_reissues_and_keeps_pending_on_uncertain() {
     let w = setup("m16-craft-timeout");
     patch_m16(&w.h, json!({"gem_recipe_enabled": true}));
 
-    // 场景 A：超时且未执行 → 核验未消耗，清理 pending 并停止，craft_calls 保持 1（不重发）
+    // 场景 A：超时且暂未消耗，冻结后续操作，craft_calls 保持 1（不重发）
     {
         let mut sim = w.exec.sim.lock().unwrap();
         sim.apply_craft_on_send = false;
@@ -834,9 +884,18 @@ fn craft_timeout_never_reissues_and_keeps_pending_on_uncertain() {
         &json!({"output_asset": "GemRuby2", "times": 5, "confirm_risk": true}),
     );
     assert_eq!(r1.status, 200, "{}", r1.text());
-    assert_eq!(r1.json()["status"], "stopped_refused_or_rejected");
+    assert_eq!(r1.json()["status"], "pending_unresolved");
+    let blocked = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"confirm_risk":true,"output_asset":"GemRuby2","times":1}),
+    );
+    assert_eq!(blocked.status, 409);
+    let clear = w.h.post(
+        "/api/v1/m16/craft/pending/clear",
+        &json!({"confirm_risk":true,"intent_id":r1.json()["pending_after"]["intent_id"]}),
+    );
+    assert_eq!(clear.status, 200, "{}", clear.text());
     assert_eq!(w.exec.craft_count(), 1, "超时不允许重发");
-    assert!(!pending_path(&w.h).exists());
 
     // 场景 B：返回 Ok 但外部快照无变化（无法确认）→ 保留 pending 并冻结后续写入
     {
@@ -1081,6 +1140,7 @@ fn merchant_buy_blind_box_verifies_by_currency_and_occupied_slots() {
     fs::write(save_dir.join("save.json"), b"{}").unwrap();
     *w.h.backend.save_dirs.lock().unwrap() = vec![save_dir];
 
+    install_merchant_catalog(&w);
     // 初始背包：2000 个 SoulShard 材料 + 1 件装备；盲盒模板 RandomHelm 不在背包中。
     apply_craft_effect(&w.h.backend, "SoulShard", 2000, &[]);
     apply_craft_effect(&w.h.backend, "UncommonPant1", 1, &[]);
@@ -1137,7 +1197,7 @@ fn merchant_buy_timeout_no_retry_and_uncertain_keeps_pending() {
     let w = setup("m16-merchant-timeout");
     patch_m16(&w.h, json!({"merchant_buy_enabled": true}));
 
-    // 1. 超时且未生效 → 核验无扣款，清理 pending 停止，绝不重发
+    // 1. 超时且暂未扣款，保留 pending，绝不重发
     {
         let mut sim = w.exec.sim.lock().unwrap();
         sim.apply_buy_on_send = false;
@@ -1151,7 +1211,14 @@ fn merchant_buy_timeout_no_retry_and_uncertain_keeps_pending() {
         }),
     );
     assert_eq!(r1.status, 200, "{}", r1.text());
-    assert_eq!(r1.json()["status"], "stopped_refused_or_rejected");
+    assert_eq!(r1.json()["status"], "pending_unresolved");
+    let blocked = w.h.post("/api/v1/m16/merchant/run",&json!({"confirm_risk":true,"max_count":1,"quotes":[{"base_item_id":"GemRuby2","slot":"Gem","price":300}]}));
+    assert_eq!(blocked.status, 409);
+    let clear = w.h.post(
+        "/api/v1/m16/merchant/pending/clear",
+        &json!({"confirm_risk":true,"intent_id":r1.json()["pending_after"]["intent_id"]}),
+    );
+    assert_eq!(clear.status, 200, "{}", clear.text());
     assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 1, "超时不允许重发");
 
     // 2. 返回 Ok 但未扣款未发货 → 外部核验不一致，保留 pending 并冻结后续
@@ -1175,4 +1242,214 @@ fn merchant_buy_timeout_no_retry_and_uncertain_keeps_pending() {
     );
     assert_eq!(again.status, 409);
     assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 2);
+}
+
+#[test]
+fn m16_review_regressions_confirm_risk_backup_race_query_snapshot_and_flag() {
+    let w = setup("m16-regressions");
+
+    // FX-02：false -> true 开启任意 M16 写开关必须 confirm_risk: true
+    for key in [
+        "gem_recipe_enabled",
+        "merchant_buy_enabled",
+        "skill_preset_enabled",
+    ] {
+        let r = w.h.post(
+            "/api/v1/m16/skills/presets",
+            &json!({ "settings": { key: true } }),
+        );
+        assert_eq!(
+            r.status,
+            400,
+            "{key} 未传 confirm_risk 应被拒：{}",
+            r.text()
+        );
+    }
+    // 传入 confirm_risk: true 允许开启，关闭无需 confirm_risk
+    patch_m16(&w.h, json!({ "gem_recipe_enabled": true }));
+    let off = w.h.post(
+        "/api/v1/m16/skills/presets",
+        &json!({ "settings": { "gem_recipe_enabled": false } }),
+    );
+    assert_eq!(off.status, 200, "关闭开关不应要求 confirm_risk");
+
+    // FX-11：craft/recipes 非法查询参数必须返回 400（不静默夹取）
+    for q in [
+        "?max_times=abc",
+        "?max_times=0",
+        "?max_times=11",
+        "?reserve_gold=-1",
+        "?reserve_gold=nope",
+    ] {
+        let r = w.h.get(&format!("/api/v1/m16/craft/recipes{q}"));
+        assert_eq!(r.status, 400, "{q} 应返回 400：{}", r.text());
+    }
+
+    // FX-11：MerchantShops 失败时错误向上透传，不吞掉错误回退 M14
+    w.exec.merchant_shops_fail.store(true, Ordering::SeqCst);
+    let ov = w.h.get("/api/v1/m16/merchant/overview");
+    assert_ne!(ov.status, 200, "MerchantShops 失败不应被静默吞掉");
+    assert!(
+        ov.text().contains("M16 查询被拒绝"),
+        "应保留原始 M16 错误：{}",
+        ov.text()
+    );
+    w.exec.merchant_shops_fail.store(false, Ordering::SeqCst);
+
+    // FX-03：技能预设不存在或 already_active 时不产生冗余备份
+    patch_m16(
+        &w.h,
+        json!({
+            "skill_preset_enabled": true,
+            "skill_presets": [
+                {"name": "当前已生效", "min_player_level": 1, "slots": ["Valiant Strike", "", "", ""]}
+            ]
+        }),
+    );
+    let b0 = backup_count(&w.h);
+    let missing = w.h.post(
+        "/api/v1/m16/skills/apply",
+        &json!({"preset_name": "不存在", "confirm_risk": true}),
+    );
+    assert_eq!(missing.status, 404);
+    assert_eq!(backup_count(&w.h), b0, "预设不存在不应产生备份");
+
+    let active = w.h.post(
+        "/api/v1/m16/skills/apply",
+        &json!({"preset_name": "当前已生效", "confirm_risk": true}),
+    );
+    assert_eq!(active.status, 200);
+    assert_eq!(active.json()["status"], "already_active");
+    assert_eq!(backup_count(&w.h), b0, "already_active 不应产生备份");
+
+    // FX-04：并发两个 m16_craft_run 请求，后到达者立即返回 409 且不创建额外备份
+    patch_m16(&w.h, json!({ "gem_recipe_enabled": true }));
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    *w.exec.recipe_gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let b1 = backup_count(&w.h);
+    let app_bg = Arc::clone(&w.h.app);
+    let t1 = std::thread::spawn(move || app_bg.m16_craft_run("GemRuby2", 1, 0, true, None));
+    entered.wait();
+    let b_during = backup_count(&w.h);
+    let race = w.h.post(
+        "/api/v1/m16/craft/run",
+        &json!({"output_asset": "GemRuby2", "times": 1, "confirm_risk": true}),
+    );
+    assert_eq!(
+        race.status,
+        409,
+        "并发执行应被操作槽互斥拒绝：{}",
+        race.text()
+    );
+    assert_eq!(backup_count(&w.h), b_during, "并发被拒前不应创建额外备份");
+    release.wait();
+    let r_first = t1.join().unwrap();
+    assert!(r_first.is_ok(), "首请求应正常完成：{r_first:?}");
+    assert!(backup_count(&w.h) > b1);
+
+    // FX-05：merchant_buy 非 Ok/超时时若快照读取失败，必须保留 pending，绝不得误判 not_executed
+    let w_snap = setup("m16-snap-fail");
+    patch_m16(&w_snap.h, json!({ "merchant_buy_enabled": true }));
+    {
+        let mut sim = w_snap.exec.sim.lock().unwrap();
+        sim.apply_buy_on_send = false;
+        sim.buy_script.push_back(Ok(SendOutcome::TimedOut));
+    }
+    w_snap.exec.lose_game_on_buy.store(true, Ordering::SeqCst);
+    let r_uncertain = w_snap.h.post(
+        "/api/v1/m16/merchant/run",
+        &json!({
+            "confirm_risk": true, "max_count": 1,
+            "quotes": [{"base_item_id": "GemRuby2", "slot": "Gem", "price": 300}]
+        }),
+    );
+    assert_eq!(r_uncertain.status, 200, "{}", r_uncertain.text());
+    assert_eq!(
+        r_uncertain.json()["status"],
+        "pending_unresolved",
+        "快照失败应保持 pending_unresolved 而非 not_executed：{}",
+        r_uncertain.text()
+    );
+    let mpp = w_snap
+        .h
+        .app
+        .store()
+        .data_dir()
+        .runtime_dir()
+        .join("m16-merchant-pending.json");
+    assert!(
+        mpp.exists(),
+        "快照读取失败时必须保留 m16-merchant-pending.json"
+    );
+    assert!(
+        r_uncertain.json()["steps"][0]["verification"]["snapshot_error"].is_string(),
+        "应报告 snapshot_error：{}",
+        r_uncertain.text()
+    );
+
+    // FX-12：ArmM16 返回 Ok 但 m16_armed=false 时必须拒绝使用该会话
+    let w2 = setup("m16-flag-check");
+    w2.exec.arm_m16_flag.store(false, Ordering::SeqCst);
+    let bad_arm = w2.h.get("/api/v1/m16/skills");
+    assert_ne!(bad_arm.status, 200, "m16_armed=false 时应拒绝");
+    assert!(
+        bad_arm.text().contains("ArmM16"),
+        "错误文案应说明 ArmM16 未就绪：{}",
+        bad_arm.text()
+    );
+}
+
+fn install_merchant_catalog(w: &World) {
+    use deskrawl_core::EnumKind;
+    let mut catalog = support::enum_catalog();
+    catalog.insert(EnumKind::ItemType, vec![("Equipment".into(), 3)]);
+    catalog.insert(
+        EnumKind::EquipSlot,
+        vec![("Helm".into(), 2), ("Ring".into(), 3)],
+    );
+    *w.h.backend.catalog_override.lock().unwrap() = Some(catalog);
+}
+
+#[test]
+fn merchant_rejects_unrelated_loot_wrong_slot_and_price_mismatch() {
+    for (target, output, price) in [
+        ("GemRuby2", "CommonHelm1", 300),
+        ("RandomRing", "CommonHelm1", 300),
+        ("GemRuby2", "GemRuby2", 1),
+        ("GemRuby2", "GemRuby2", 301),
+    ] {
+        let w = setup("m16-mismatch");
+        install_merchant_catalog(&w);
+        patch_m16(&w.h, json!({"merchant_buy_enabled":true}));
+        {
+            let mut sim = w.exec.sim.lock().unwrap();
+            sim.buy_random_output = Some(output.into());
+            sim.buy_script.push_back(Ok(resp_ok(price)));
+        }
+        let r=w.h.post("/api/v1/m16/merchant/run",&json!({"confirm_risk":true,"max_count":2,"quotes":[{"base_item_id":target,"slot":"Ring","price":300}]}));
+        assert_eq!(r.json()["status"], "pending_unresolved", "{}", r.text());
+        assert!(r.json()["pending_after"].is_object());
+        assert_eq!(w.exec.sim.lock().unwrap().buy_calls, 1);
+    }
+}
+
+#[test]
+fn merchant_unclaimed_is_safe_to_clear() {
+    let w = setup("m16-unclaimed");
+    patch_m16(&w.h, json!({"merchant_buy_enabled":true}));
+    w.exec
+        .sim
+        .lock()
+        .unwrap()
+        .buy_script
+        .push_back(Ok(SendOutcome::NotClaimed));
+    let r=w.h.post("/api/v1/m16/merchant/run",&json!({"confirm_risk":true,"max_count":1,"quotes":[{"base_item_id":"GemRuby2","slot":"Gem","price":300}]}));
+    assert_eq!(
+        r.json()["status"],
+        "stopped_refused_or_rejected",
+        "{}",
+        r.text()
+    );
+    assert!(r.json()["pending_after"].is_null());
 }

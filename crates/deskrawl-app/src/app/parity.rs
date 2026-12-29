@@ -95,6 +95,8 @@ pub struct ParityState {
     pub ledger: VecDeque<Value>,
     /// 上一次观测到的格子状态。
     prev: Option<HashMap<String, SlotLite>>,
+    /// 上一次观测到的格子本地化显示名（供移除事件保留中文名）。
+    prev_labels: HashMap<String, String>,
     /// 持续监控已见过的物品 uid。
     known_uids: HashSet<String>,
     /// 持续监控基线所属连接会话。
@@ -120,6 +122,7 @@ impl ParityState {
         Self {
             ledger,
             prev: None,
+            prev_labels: HashMap::new(),
             known_uids: HashSet::new(),
             watcher_session: 0,
             ledger_path: Some(path),
@@ -436,10 +439,17 @@ impl App {
             if state.watcher_session != session {
                 state.watcher_session = session;
                 state.prev = None;
+                state.prev_labels.clear();
                 state.known_uids.clear();
             }
             let entries = if let Some(prev) = &state.prev {
-                diff_slots(prev, &current, &labels, &snapshot.captured_at)
+                diff_slots(
+                    prev,
+                    &current,
+                    &state.prev_labels,
+                    &labels,
+                    &snapshot.captured_at,
+                )
             } else {
                 Vec::new()
             };
@@ -540,6 +550,7 @@ impl App {
                 }
             }
             state.prev = Some(current);
+            state.prev_labels = labels;
             plan
         };
         if let Some(request) = plan
@@ -570,6 +581,7 @@ impl App {
 fn diff_slots(
     prev: &HashMap<String, SlotLite>,
     current: &HashMap<String, SlotLite>,
+    prev_labels: &HashMap<String, String>,
     labels: &HashMap<String, String>,
     captured_at: &str,
 ) -> Vec<Value> {
@@ -579,8 +591,8 @@ fn diff_slots(
     keys.dedup();
     for key in keys {
         let (container, index) = key.split_once(':').unwrap_or((key.as_str(), ""));
-        let name_of = |lite: &SlotLite| -> String {
-            labels
+        let name_of = |lite: &SlotLite, table: &HashMap<String, String>| -> String {
+            table
                 .get(key)
                 .cloned()
                 .or_else(|| lite.item_name().map(str::to_owned))
@@ -602,7 +614,7 @@ fn diff_slots(
             (None, Some(cur)) if cur.item_name().is_some() && cur.count > 0 => {
                 push(
                     "gain",
-                    name_of(cur),
+                    name_of(cur, labels),
                     i64::from(cur.count),
                     Value::Null,
                     "observed",
@@ -611,7 +623,7 @@ fn diff_slots(
             (Some(old), None) if old.item_name().is_some() && old.count > 0 => {
                 push(
                     "remove",
-                    name_of(old),
+                    name_of(old, prev_labels),
                     i64::from(old.count),
                     Value::Null,
                     "observed",
@@ -624,7 +636,7 @@ fn diff_slots(
                     if old.item_name().is_some() && old.count > 0 {
                         push(
                             "remove",
-                            name_of(old),
+                            name_of(old, prev_labels),
                             i64::from(old.count),
                             Value::Null,
                             "observed",
@@ -633,7 +645,7 @@ fn diff_slots(
                     if cur.item_name().is_some() && cur.count > 0 {
                         push(
                             "gain",
-                            name_of(cur),
+                            name_of(cur, labels),
                             i64::from(cur.count),
                             Value::Null,
                             "observed",
@@ -643,7 +655,7 @@ fn diff_slots(
                     let delta = i64::from(cur.count) - i64::from(old.count);
                     push(
                         if delta > 0 { "gain" } else { "consume" },
-                        name_of(cur),
+                        name_of(cur, labels),
                         delta.abs(),
                         Value::Null,
                         "observed",
@@ -652,7 +664,7 @@ fn diff_slots(
                 if old.locked != cur.locked {
                     push(
                         if cur.locked { "lock" } else { "unlock" },
-                        name_of(cur),
+                        name_of(cur, labels),
                         1,
                         Value::Null,
                         "observed",
@@ -711,7 +723,15 @@ mod tests {
             "storage:6".to_owned(),
             lite(Some("u9"), Some("D"), 4, false),
         );
-        let entries = diff_slots(&prev, &cur, &HashMap::new(), "2026-01-01T00:00:00Z");
+        let mut prev_labels = HashMap::new();
+        prev_labels.insert("inventory:1".to_owned(), "旧护腿".to_owned());
+        let entries = diff_slots(
+            &prev,
+            &cur,
+            &prev_labels,
+            &HashMap::new(),
+            "2026-01-01T00:00:00Z",
+        );
         let kinds: Vec<&str> = entries.iter().filter_map(|e| e["kind"].as_str()).collect();
         assert!(kinds.contains(&"remove"));
         assert!(kinds.contains(&"consume"));
@@ -721,7 +741,7 @@ mod tests {
             .iter()
             .find(|e| e["kind"] == "remove" && e["source"]["index"] == 1)
             .unwrap();
-        assert_eq!(removed["item"], "A");
+        assert_eq!(removed["item"], "旧护腿");
         let consumed = entries
             .iter()
             .find(|e| e["kind"] == "consume" && e["source"]["index"] == 2)

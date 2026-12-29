@@ -49,7 +49,7 @@ export function createSteam(ctx, root) {
         text: "登录在独立窗口的 Steam 官方页面中进行，助手不接触你的账号与密码；会话只以 Windows 加密的形式保存在本机数据目录。出售与撤单前都会再次确认，上架可能需要在 Steam 手机令牌中确认。",
       }),
     ),
-    el("div", { class: "settings-layout" }, el("div", {}, statusCard, inventoryCard), el("div", {}, listingsCard, settingsCard)),
+    el("div", { class: "two-col-grid" }, statusCard, settingsCard, inventoryCard, listingsCard),
   );
 
   function state() {

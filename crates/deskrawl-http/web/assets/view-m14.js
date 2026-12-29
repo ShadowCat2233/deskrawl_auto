@@ -1,586 +1,502 @@
-// M14 页：合成与成长预设（D-016 备份 + 只核验不重发）、神秘商人只读规划、拍卖上传与手动多选上架。
-// 所有写开关默认关闭；任何开启风险开关或手动写入均弹风险确认框并传 confirm_risk: true。
+// 合成与工具页（扁平化架构，彻底消除三层子页签套娃）：
+// 提供 4 个平级子页面挂载：合成与制作 / 技能与成长 / 神秘商人 / 拍卖与 Steam。
 
+import { ensureQuickConsent } from "./consent.js";
 import { button, confirmDialog, el, field, replace, select, toast } from "./dom.js";
 import { submit } from "./writes.js";
 import { receiptTitle } from "./logic.js";
 import {
   AUCTION_CATEGORY_OPTIONS,
-  M14_RISK_TEXT,
-  M14_SWITCH_LABELS,
   STEAM_PRICING_OPTIONS,
   canSubmitManualPreview,
   manualPreviewCounts,
   manualSelectionPayload,
-  m14SwitchPatchValid,
   merchantPlanSummary,
-  newlyEnabledM14Switches,
   parseIntClamped,
   parseKeyList,
 } from "./m14-logic.js";
 import { createM16Sections } from "./view-m16.js";
 
-export function createM14(ctx, root) {
+export function createM14(ctx) {
   const { api } = ctx;
   let overview = null;
+  let overviewError = null;
   let auctionStatus = null;
   let lastPreview = null;
-  let lastOpResult = null;
   let selectedBagSlots = new Set();
   let storageExtraText = "";
   let alsoSteamManual = false;
 
-  const statusBanner = el("div", {});
-  const settingsCard = el("section", { class: "card", attrs: { "aria-label": "M14 开关与配置" } });
-  const cubeGrowthCard = el("section", { class: "card", attrs: { "aria-label": "合成与成长执行" } });
-  const merchantCard = el("section", { class: "card", attrs: { "aria-label": "神秘商人只读规划" } });
-  const autoAuctionCard = el("section", { class: "card", attrs: { "aria-label": "拍卖自动上传与状态" } });
-  const manualAuctionCard = el("section", { class: "card", attrs: { "aria-label": "手动多选上架交易所" } });
-  const m16Host = el("div", { class: "stack", attrs: { "aria-label": "M16 宝石制作与技能预设扩展" } });
-  const m16Sections = createM16Sections(ctx, m16Host);
+  const m16 = createM16Sections(ctx, null, { mount: false });
+  const cubeCard = el("section", { class: "card", attrs: { "aria-label": "魔盒合成" } });
+  const growthCard = el("section", { class: "card", attrs: { "aria-label": "天赋与生活技能" } });
+  const merchantPlanCard = el("section", { class: "card", attrs: { "aria-label": "神秘商人规划" } });
+  const autoAuctionCard = el("section", { class: "card", attrs: { "aria-label": "拍卖自动上传" } });
+  const manualAuctionCard = el("section", { class: "card", attrs: { "aria-label": "手动上架交易所" } });
+  const auctionConfigCard = el("section", { class: "card", attrs: { "aria-label": "拍卖规则设置" } });
 
-  replace(
-    root,
-    el(
-      "p",
-      { class: "banner" },
-      el("span", {
-        text: `M14 写操作全部默认关闭，遵循 D-016 每次写入前完整备份与「只核验不重发」。风险确认文案：${M14_RISK_TEXT}。神秘商人当前仅提供只读规划（plan_only），不会自动购买；仓库物品需先手动取回背包再上架。`,
-      }),
-    ),
-    statusBanner,
-    el(
-      "div",
-      { class: "settings-layout" },
-      el("div", {}, settingsCard, cubeGrowthCard, merchantCard),
-      el("div", {}, autoAuctionCard, manualAuctionCard),
-    ),
-    m16Host,
-  );
-
-  async function refreshAll() {
-    overview = await api.get("/m14/overview");
-    auctionStatus = await api.get("/m14/auction/status");
-    renderAll();
+  async function refreshOverview() {
+    overviewError = null;
+    try {
+      const [ov, st] = await Promise.all([api.get("/m14/overview"), api.get("/m14/auction/status")]);
+      overview = ov;
+      auctionStatus = st;
+    } catch (err) {
+      overviewError = err?.info?.message || err?.message || "读取工具状态失败";
+      if (!(err?.info?.code === "not_connected")) {
+        ctx.reportError(err);
+      }
+    } finally {
+      renderAll();
+    }
   }
 
-  function currentM14Settings() {
+  function s() {
     return overview?.settings || {};
   }
 
-  function renderBanner() {
+  async function ensureSettingEnabled(flagKey, actionName) {
+    if (s()[flagKey] === true) return;
+    await api.put("/m14/settings", { settings: { [flagKey]: true }, confirm_risk: true });
+    await refreshOverview();
+  }
+
+  // ---- 1. 魔盒合成（宝石 / 符文 / 装备） ----
+  function renderCubeCard() {
+    const cur = s();
     const gates = overview?.gates || {};
-    const pending = overview?.pending || { state: "absent" };
-    const frozen = auctionStatus?.frozen === true;
-    replace(
-      statusBanner,
-      el(
-        "div",
-        { class: frozen ? "banner error" : "banner", attrs: { role: "status" } },
-        el("p", {
-          text: `连接状态：${overview?.connected ? "已连接游戏" : "未连接游戏"} · M14 白名单可用：${overview?.actions_m14_available ? "是" : "否"} · 门状态：${gates.reason || "通过"} · 合成在途标记：${pending.state}`,
-        }),
-        frozen
-          ? el("p", { text: `拍卖上传/出售已冻结：${auctionStatus.frozen_reason || "请检查三层日志文件"}`, class: "error" })
-          : null,
-      ),
-    );
-  }
-
-  function renderSettingsCard() {
-    const s = currentM14Settings();
-    const ms = s.merchant_strategy || {};
-
-    const switchInputs = {};
-    const switchRows = el("div", { class: "form-grid" });
-    for (const key of Object.keys(M14_SWITCH_LABELS)) {
-      const input = el("input", { type: "checkbox" });
-      input.checked = s[key] === true;
-      switchInputs[key] = input;
-      switchRows.append(field(M14_SWITCH_LABELS[key], input, "默认关闭；开启需 confirm_risk"));
-    }
-
-    const maxPoints = el("input", { type: "number", value: String(s.talent_max_points ?? 70), attrs: { min: "1", max: "70" } });
-    const talentJson = el("textarea", { rows: 3 });
-    talentJson.value = JSON.stringify(s.talent_plan || {});
-    const lifeReserve = el("input", { type: "number", value: String(s.life_skill_reserve_gold ?? 0), attrs: { min: "0" } });
-    const lifePlan = el("input", { type: "text", value: (s.life_skill_plan || []).join(", ") });
-    const retRatio = el("input", { type: "number", value: String(ms.return_town_ratio_pct ?? 85), attrs: { min: "0", max: "100" } });
-    const resRatio = el("input", { type: "number", value: String(ms.reserve_ratio_pct ?? 0), attrs: { min: "0", max: "100" } });
-    const slotCounts = el("textarea", { rows: 2 });
-    slotCounts.value = JSON.stringify(ms.slot_counts || {});
-
-    // 七类允许类别勾选框。
-    const allowedNow = new Set(s.auction_allowed_categories || []);
-    const catInputs = new Map();
-    const catBox = el("div", { class: "checkbox-grid" });
-    for (const opt of AUCTION_CATEGORY_OPTIONS) {
-      const cb = el("input", { type: "checkbox" });
-      cb.checked = allowedNow.has(opt.value);
-      catInputs.set(opt.value, cb);
-      catBox.append(el("label", {}, cb, ` ${opt.label}`));
-    }
-
-    const forceKeep = el("textarea", { rows: 2 });
-    forceKeep.value = (s.auction_force_keep || []).join(", ");
-    const pricingSelect = select(STEAM_PRICING_OPTIONS, s.steam_pricing_mode || "lowest_listing", null);
-
-    // 合成高级选项：规则命中是否参与、跳过合成的符文、最高产出品质。
-    const ruleMatchCb = el("input", { type: "checkbox" });
-    ruleMatchCb.checked = s.cube_rule_matched_participate === true;
-    const skipRunes = el("input", { type: "text", value: (s.cube_skip_rune_bases || []).join(", ") });
-    const maxOutRarity = el("input", {
-      type: "text",
-      value: s.cube_max_output_rarity ?? "",
-      placeholder: "留空不限制，例如 Legendary",
-    });
-
-    const saveBtn = button(
-      "保存 M14 配置",
-      (e) =>
-        ctx.run(e.currentTarget, async () => {
-          const patch = {};
-          for (const [key, input] of Object.entries(switchInputs)) {
-            if (input.checked !== (s[key] === true)) patch[key] = input.checked;
-          }
-          const nextTalent = JSON.parse(talentJson.value || "{}");
-          const nextSlotCounts = JSON.parse(slotCounts.value || "{}");
-          const maxPts = parseIntClamped(maxPoints.value, 1, 70, 70);
-          const newCats = AUCTION_CATEGORY_OPTIONS.map((o) => o.value).filter((v) => catInputs.get(v).checked);
-          patch.talent_max_points = maxPts;
-          patch.talent_plan = nextTalent;
-          patch.life_skill_reserve_gold = parseIntClamped(lifeReserve.value, 0, Number.MAX_SAFE_INTEGER, 0);
-          patch.life_skill_plan = parseKeyList(lifePlan.value);
-          patch.auction_allowed_categories = newCats;
-          patch.auction_force_keep = parseKeyList(forceKeep.value);
-          patch.steam_pricing_mode = pricingSelect.value;
-          patch.cube_rule_matched_participate = ruleMatchCb.checked;
-          patch.cube_skip_rune_bases = parseKeyList(skipRunes.value);
-          patch.cube_max_output_rarity = maxOutRarity.value.trim() || null;
-          patch.merchant_strategy = {
-            merchant_enabled: ms.merchant_enabled === true,
-            return_town_ratio_pct: parseIntClamped(retRatio.value, 0, 100, 85),
-            reserve_ratio_pct: parseIntClamped(resRatio.value, 0, 100, 0),
-            slot_counts: nextSlotCounts,
-          };
-
-          const labels = newlyEnabledM14Switches(s, patch);
-          let confirmRisk = false;
-          if (labels.length > 0) {
-            confirmRisk = await confirmDialog({
-              title: `开启风险开关：${labels.join("、")}`,
-              body: [
-                M14_RISK_TEXT,
-                "涉及 Steam 自动出售时，开启即进行真实 Steam 会话/账号核验并写入库存基线；上架可能产生真实市场挂牌与手机确认。",
-              ],
-              confirmText: "我已了解风险，确认开启",
-              danger: true,
-            });
-            if (!confirmRisk) return;
-          }
-          const check = m14SwitchPatchValid(s, patch, confirmRisk);
-          if (!check.ok) {
-            toast(check.reason, "warn");
-            return;
-          }
-          await api.put("/m14/settings", { settings: patch, confirm_risk: confirmRisk });
-          toast("M14 配置已保存", "ok");
-          await refreshAll();
-        }),
-      { iconName: "check", kind: "primary" },
-    );
-
-    replace(
-      settingsCard,
-      el("h2", { text: "开关与名单（默认全关，七类默认空）" }),
-      switchRows,
-      el("h3", { text: "合成高级选项" }),
-      el("label", { class: "check" }, ruleMatchCb, el("span", { text: "命中已启用规则的物品也参与合成（默认排除，防误消耗）" })),
-      field("跳过合成的符文基础资源键（逗号分隔，仅符文合成生效）", skipRunes),
-      field("最高产出品质常量名（留空不限制；超出上限的配方跳过）", maxOutRarity),
-      el("h3", { text: "天赋 / 生活技能预设" }),
-      field("天赋单职业最多点数 (1–70)", maxPoints, "四职业独立 talent_plan：JSON 对象，值为目标 key 列表（重复次数为目标点数）"),
-      field("talent_plan（JSON）", talentJson, "例如 {\"hero_1\":[\"keyA\",\"keyA\",\"keyB\"]} 或 default"),
-      field("生活技能保留金币 reserve_gold", lifeReserve),
-      field("生活技能优先目标 key（逗号分隔）", lifePlan),
-      el("h3", { text: "拍卖允许七类（默认空）与强制保留" }),
-      catBox,
-      field("强制保留标识（基础资源键/商品 ID，逗号分隔，优先于类别）", forceKeep),
-      field("Steam 定价方式", pricingSelect),
-      field("商人回城触发比例 %", retRatio),
-      field("商人碎片保留比例 %", resRatio),
-      field("商人部位配额（JSON 映射）", slotCounts),
-      saveBtn,
-    );
-  }
-
-  function renderCubeGrowth() {
-    const runCube = (kind, label) =>
+    const runCube = (kind, flagKey, label) =>
       button(
-        `执行一次${label}合成`,
+        `一键合成${label}`,
         (e) =>
           ctx.run(e.currentTarget, async () => {
-            const ok = await confirmDialog({
-              title: `确认执行一次${label}合成`,
-              body: [M14_RISK_TEXT, "按实时配方 count（1–10 槽）执行，包括 3 合 1 同名神圣配方；不足 count 件不部分提交；锁定/穿戴/保留/强化/孔位保护默认生效。"],
-              confirmText: "备份并执行一次",
-              danger: true,
+            const ok = await ensureQuickConsent({
+              actionName: `魔盒${label}合成`,
+              details: ["自动识别可合成配方（含 3 合 1），已锁定/已穿戴装备默认保护，执行前自动备份存档。"],
             });
             if (!ok) return;
-            lastOpResult = await api.post("/m14/cube/run", { kind, max_batches: 1, confirm_risk: true });
-            // 批次含锁定物品：逐件解锁（每件独立备份/回执）后重跑一次合成。
-            const first = lastOpResult?.batches?.[0];
+            await ensureSettingEnabled(flagKey, `${label}合成`);
+            let res = await api.post("/m14/cube/run", { kind, max_batches: 1, confirm_risk: true });
+            const first = res?.batches?.[0];
             if (first?.status === "needs_unlock" && Array.isArray(first.unlock_items) && first.unlock_items.length > 0) {
               const okUnlock = await confirmDialog({
-                title: `批次含 ${first.unlock_items.length} 个已锁定格子`,
-                body: [
-                  "已开启“允许解锁并消耗锁定物品”。本轮尚未合成、尚未解锁。",
-                  "将逐件解锁（每件独立备份与回执），全部成功后再重跑一次合成。",
-                ],
-                confirmText: "逐件解锁并继续合成",
+                title: `解锁 ${first.unlock_items.length} 件锁定物品并合成？`,
+                body: ["已开启“允许消耗锁定物品”，将逐件解锁并备份后完成本轮合成。"],
+                confirmText: "解锁并合成",
                 danger: true,
               });
               if (!okUnlock) {
-                await refreshAll();
+                await refreshOverview();
                 return;
               }
               for (const item of first.unlock_items) {
                 const rec = await submit(api, "/inventory/unlock", { mode: "apply", items: [item] });
                 if (rec.outcome !== "ok") {
                   toast(`解锁未成功：${receiptTitle(rec)}`, "error");
-                  await refreshAll();
+                  await refreshOverview();
                   return;
                 }
               }
-              lastOpResult = await api.post("/m14/cube/run", { kind, max_batches: 1, confirm_risk: true });
+              res = await api.post("/m14/cube/run", { kind, max_batches: 1, confirm_risk: true });
             }
-            toast(`合成执行返回：${lastOpResult.status}`, "ok");
-            await refreshAll();
+            toast(`${label}合成完成（${res.status}）`, "ok");
+            await refreshOverview();
           }),
-        { kind: "primary" },
+        { kind: "primary", disabled: !ctx.connected() },
       );
 
-    const runGrowth = (scope, label) =>
+    // 合成高级选项（默认折叠）
+    const consumeLockedCb = el("input", { type: "checkbox", checked: cur.cube_consume_locked === true });
+    const ruleMatchCb = el("input", { type: "checkbox", checked: cur.cube_rule_matched_participate === true });
+    const skipRunes = el("input", { type: "text", value: (cur.cube_skip_rune_bases || []).join(", "), placeholder: "逗号分隔符文名" });
+    const maxOutRarity = el("input", { type: "text", value: cur.cube_max_output_rarity ?? "", placeholder: "留空不限，例如 Legendary" });
+    const saveAdvBtn = button("保存合成选项", (e) =>
+      ctx.run(e.currentTarget, async () => {
+        const turningOnConsume = cur.cube_consume_locked !== true && consumeLockedCb.checked;
+        if (turningOnConsume) {
+          const ok = await ensureQuickConsent({ actionName: "允许合成消耗已锁定物品" });
+          if (!ok) return;
+        }
+        await api.put("/m14/settings", {
+          settings: {
+            cube_consume_locked: consumeLockedCb.checked,
+            cube_rule_matched_participate: ruleMatchCb.checked,
+            cube_skip_rune_bases: parseKeyList(skipRunes.value),
+            cube_max_output_rarity: maxOutRarity.value.trim() || null,
+          },
+          confirm_risk: turningOnConsume,
+        });
+        toast("合成选项已保存。", "ok");
+        await refreshOverview();
+      }),
+    );
+
+    const pendingState = overview?.pending?.state;
+    replace(
+      cubeCard,
+      el(
+        "div",
+        { class: "dash-card-head" },
+        el("h2", { text: "魔盒一键合成" }),
+        button("刷新", () => refreshOverview(), { iconName: "refresh", kind: "ghost" }),
+      ),
+      el("p", { class: "muted small", text: "在主城即可一键合成背包里的宝石、符文或装备（默认跳过已锁定与已穿戴装备）。" }),
+      overviewError ? el("p", { class: "banner banner-warn small", text: overviewError }) : null,
+      gates.reason ? el("p", { class: "banner banner-warn small", text: `当前提示：${gates.reason}` }) : null,
+      el(
+        "div",
+        { class: "button-row" },
+        runCube("gem", "gem_cube_enabled", "宝石"),
+        runCube("rune", "rune_cube_enabled", "符文"),
+        runCube("equip", "equip_cube_enabled", "装备"),
+      ),
+      pendingState && pendingState !== "absent"
+        ? el(
+            "div",
+            { class: "button-row" },
+            el("span", { class: "banner banner-warn small", text: `存在未闭环合成状态（${pendingState}）` }),
+            button("核对并清除状态", (e) =>
+              ctx.run(e.currentTarget, async () => {
+                const res = await api.post("/m14/pending/clear", { kind: "cube", confirm_risk: true });
+                toast(res.cleared ? "已清除陈旧合成状态。" : "无需清除。", "ok");
+                await refreshOverview();
+              }),
+            ),
+          )
+        : null,
+      el(
+        "details",
+        { class: "advanced-fold" },
+        el("summary", { text: "进阶：合成过滤与锁定规则" }),
+        el("label", { class: "check" }, ruleMatchCb, el("span", { text: "命中保护规则的物品也参与合成" })),
+        el("label", { class: "check" }, consumeLockedCb, el("span", { text: "允许解锁并消耗已锁定物品" })),
+        el("div", { class: "dash-inline-fields" }, field("跳过的符文列表", skipRunes), field("最高产出品质限制", maxOutRarity)),
+        el("div", { class: "form-actions" }, saveAdvBtn),
+      ),
+    );
+  }
+
+  // ---- 2. 天赋与生活技能自动学习 ----
+  function renderGrowthCard() {
+    const cur = s();
+    const runGrowth = (scope, flagKey, label) =>
       button(
-        `执行一次${label}预设`,
+        `一键应用${label}`,
         (e) =>
           ctx.run(e.currentTarget, async () => {
-            const ok = await confirmDialog({
-              title: `确认执行${label}预设`,
-              body: [
-                M14_RISK_TEXT,
-                scope === "talent" ? "天赋只加不减：已投入点数不会被洗掉，点数不足即停止。" : "每步学习前重新核对金币保留预算并完整备份。",
-              ],
-              confirmText: "备份并执行",
-              danger: true,
+            const ok = await ensureQuickConsent({
+              actionName: `应用${label}预设`,
+              details: [scope === "talent" ? "仅加点不洗点，点数不足自动停。" : "按金币保留下限学习生活技能。"],
             });
             if (!ok) return;
-            lastOpResult = await api.post("/m14/growth/run", { scope, confirm_risk: true });
-            toast(`${label}返回：${lastOpResult.status}`, "ok");
-            await refreshAll();
+            await ensureSettingEnabled(flagKey, `${label}预设`);
+            const res = await api.post("/m14/growth/run", { scope, confirm_risk: true });
+            toast(`${label}执行完成（${res.status}）`, "ok");
+            await refreshOverview();
           }),
+        { kind: "primary", disabled: !ctx.connected() },
       );
 
-    const clearPending = button(
-      "核对并清除陈旧合成 pending 标记",
-      (e) =>
-        ctx.run(e.currentTarget, async () => {
-          const ok = await confirmDialog({
-            title: "清除陈旧合成在途标记",
-            body: ["仅在当前只读快照确认本批原材料全部仍在背包时才会清除；若已有材料消失会被拒绝。"],
-            confirmText: "核对并清除",
-          });
-          if (!ok) return;
-          lastOpResult = await api.post("/m14/pending/clear", { kind: "cube", confirm_risk: true });
-          toast(`清除结果：${lastOpResult.cleared ? "已清除" : "无待清除标记"}`, "ok");
-          await refreshAll();
-        }),
-    );
+    const maxPoints = el("input", { type: "number", value: String(cur.talent_max_points ?? 70), attrs: { min: "1", max: "70" } });
+    const lifeReserve = el("input", { type: "number", value: String(cur.life_skill_reserve_gold ?? 0), attrs: { min: "0" } });
+    const lifePlan = el("input", { type: "text", value: (cur.life_skill_plan || []).join(", "), placeholder: "逗号分隔生活技能名" });
+    const talentJson = el("textarea", { rows: 3 });
+    talentJson.value = JSON.stringify(cur.talent_plan || {});
 
     replace(
-      cubeGrowthCard,
-      el("h2", { text: "合成与成长预设执行" }),
-      el("p", { class: "hint", text: "执行前提：对应类别开关已开启、主城、无传送读条、鼠标左键未按下、托管已暂停。每次写入前先完整备份存档。" }),
-      el("div", { class: "button-row" }, runCube("gem", "宝石"), runCube("rune", "符文"), runCube("equip", "装备")),
-      el("div", { class: "button-row" }, runGrowth("talent", "天赋"), runGrowth("life_skill", "生活技能")),
-      el("div", { class: "button-row" }, clearPending),
+      growthCard,
+      el("h2", { text: "天赋与生活技能预设" }),
+      el("p", { class: "muted small", text: "配置好方案后点击下方按钮即可自动加点或学习，执行前自动备份存档。" }),
+      el("div", { class: "button-row" }, runGrowth("talent", "talent_preset_enabled", "天赋"), runGrowth("life_skill", "life_skill_enabled", "生活技能")),
+      el(
+        "details",
+        { class: "advanced-fold" },
+        el("summary", { text: "配置天赋点与生活技能方案" }),
+        el("div", { class: "dash-inline-fields" }, field("单职业天赋点数上限 (1–70)", maxPoints), field("生活技能保留金币", lifeReserve)),
+        field("生活技能优先顺序（逗号分隔）", lifePlan),
+        field("天赋方案（JSON）", talentJson, "示例：{\"default\":[\"keyA\",\"keyB\"]}"),
+        button("保存成长方案", (e) =>
+          ctx.run(e.currentTarget, async () => {
+            const nextTalent = JSON.parse(talentJson.value || "{}");
+            await api.put("/m14/settings", {
+              settings: {
+                talent_max_points: parseIntClamped(maxPoints.value, 1, 70, 70),
+                talent_plan: nextTalent,
+                life_skill_reserve_gold: parseIntClamped(lifeReserve.value, 0, Number.MAX_SAFE_INTEGER, 0),
+                life_skill_plan: parseKeyList(lifePlan.value),
+              },
+              confirm_risk: false,
+            });
+            toast("成长方案已保存。", "ok");
+            await refreshOverview();
+          }),
+        ),
+      ),
     );
   }
 
-  function renderMerchant() {
+  // ---- 3. 神秘商人碎片只读规划（作为辅助折卡片） ----
+  function renderMerchantPlanCard() {
     const shards = el("input", { type: "number", value: "0", attrs: { min: "0" } });
     const tier = el("input", { type: "number", value: "0", attrs: { min: "0", max: "4" } });
-    const unlockedCb = el("input", { type: "checkbox" });
-    const manualCb = el("input", { type: "checkbox" });
-    const summaryBox = el("div", { class: "hint", attrs: { "aria-live": "polite" }, text: merchantPlanSummary(null) });
-    let lastPlan = null;
-
-    const planBtn = button(
-      "查询神秘商人只读规划",
-      (e) =>
-        ctx.run(e.currentTarget, async () => {
-          lastPlan = await api.post("/m14/merchant/plan", {
-            shards: parseIntClamped(shards.value, 0, Number.MAX_SAFE_INTEGER, 0),
-            relic_tier: parseIntClamped(tier.value, 0, 4, 0),
-            unlocked: unlockedCb.checked,
-            manual_trigger: manualCb.checked,
-          });
-          replace(
-            summaryBox,
-            el("p", { text: merchantPlanSummary(lastPlan) }),
-            el(
-              "pre",
-              { text: JSON.stringify(lastPlan.batches || [], null, 2) },
-            ),
-          );
-        }),
-    );
+    const unlockedCb = el("input", { type: "checkbox", checked: true });
+    const summaryBox = el("div", { class: "muted small", attrs: { "aria-live": "polite" }, text: "输入当前碎片数即可测算预计购买批次（只读，不扣货币）。" });
 
     replace(
-      merchantCard,
-      el("h2", { text: "神秘商人（只读规划 plan_only）" }),
-      el("p", { class: "hint", text: "原生购买唯一性尚未完成验证，M14a 不代解锁、不自动购买。解锁条件（原生）：20 级 / 2000 金 / 3 恶魔头骨。" }),
-      el("div", { class: "form-grid" },
-        field("当前灵魂碎片 shards", shards),
-        field("圣匣容量等级 relic_tier (0–4)", tier)),
-      field("已原生解锁", unlockedCb),
-      field("已在商人窗口（手动触发比例豁免）", manualCb),
-      planBtn,
-      summaryBox,
+      merchantPlanCard,
+      el(
+        "details",
+        { class: "advanced-fold" },
+        el("summary", { text: "辅助工具：灵魂碎片消费测算（只读）" }),
+        el("div", { class: "dash-inline-fields" }, field("当前灵魂碎片", shards), field("圣匣等级 (0–4)", tier)),
+        el("label", { class: "check" }, unlockedCb, el("span", { text: "已在游戏内解锁神秘商人" })),
+        button("测算购买方案", (e) =>
+          ctx.run(e.currentTarget, async () => {
+            const plan = await api.post("/m14/merchant/plan", {
+              shards: parseIntClamped(shards.value, 0, Number.MAX_SAFE_INTEGER, 0),
+              relic_tier: parseIntClamped(tier.value, 0, 4, 0),
+              unlocked: unlockedCb.checked,
+              manual_trigger: true,
+            });
+            replace(summaryBox, el("p", { text: merchantPlanSummary(plan) }));
+          }),
+        ),
+        summaryBox,
+      ),
     );
-    void lastPlan;
   }
 
-  function renderAutoAuction() {
+  // ---- 4. 拍卖行与 Steam 联动 ----
+  function renderAuctionSection() {
+    const cur = s();
     const st = auctionStatus || {};
-    const candList = el("div", {});
     const cands = Array.isArray(st.candidates) ? st.candidates : [];
-    const selectedOptions = new Set(
-      AUCTION_CATEGORY_OPTIONS.map((o) => o.value).filter((v) => (st.auction_allowed_categories || []).includes(v)),
-    );
-    void selectedOptions;
-
-    for (const c of cands) {
-      candList.append(
-        el(
-          "label",
-          { class: "hint" },
-          `${c.slot_index}: ${c.uid || "(无 uid)"} · ${c.category || "非七类"} · ${c.eligible ? "符合自动名单" : `跳过(${c.skipped_reason || "原因未列"})`}`,
-        ),
-      );
-    }
-
-    const refreshBtn = button(
-      "刷新拍卖与候选状态",
-      (e) => ctx.run(e.currentTarget, () => refreshAll()),
-    );
-
-    const runAutoBtn = button(
-      "执行一轮拍卖上传",
-      (e) =>
-        ctx.run(e.currentTarget, async () => {
-          const ok = await confirmDialog({
-            title: "执行一轮游戏拍卖上传",
-            body: [
-              M14_RISK_TEXT,
-              "只上传七类已勾选允许类别中的物品；强制保留名单优先；若三层日志存在未闭环记录则先只读核验且不叠加新上传。",
-            ],
-            confirmText: "备份并执行一轮",
-            danger: true,
-          });
-          if (!ok) return;
-          lastOpResult = await api.post("/m14/auction/run", { confirm_risk: true, max_items: 1 });
-          toast(`拍卖上传轮次完成：${lastOpResult.status}`, "ok");
-          await refreshAll();
-        }),
-      { kind: "primary" },
-    );
-
     const counts = st.open_counts || {};
+
+    // 拍卖类别与自动开关设置
+    const allowedNow = new Set(cur.auction_allowed_categories || []);
+    const catInputs = new Map();
+    const catBox = el("div", { class: "dash-check-chips" });
+    for (const opt of AUCTION_CATEGORY_OPTIONS) {
+      const cb = el("input", { type: "checkbox", checked: allowedNow.has(opt.value) });
+      catInputs.set(opt.value, cb);
+      catBox.append(el("label", { class: "quick-choice" }, cb, el("span", { text: opt.label })));
+    }
+    const pricingSelect = select(STEAM_PRICING_OPTIONS, cur.steam_pricing_mode || "lowest_listing", null);
+    const forceKeep = el("input", { type: "text", value: (cur.auction_force_keep || []).join(", "), placeholder: "不想被自动上架的物品名（逗号分隔）" });
+
+    replace(
+      auctionConfigCard,
+      el("h3", { text: "自动上传名单与定价设置" }),
+      el("p", { class: "muted small", text: "勾选允许自动上传到交易所的高价值物品类别：" }),
+      catBox,
+      el("div", { class: "dash-inline-fields" }, field("Steam 自动定价方式", pricingSelect), field("强制保留（永不上传）", forceKeep)),
+      button(
+        "保存拍卖设置",
+        (e) =>
+          ctx.run(e.currentTarget, async () => {
+            const newCats = AUCTION_CATEGORY_OPTIONS.map((o) => o.value).filter((v) => catInputs.get(v).checked);
+            await api.put("/m14/settings", {
+              settings: {
+                auction_allowed_categories: newCats,
+                auction_force_keep: parseKeyList(forceKeep.value),
+                steam_pricing_mode: pricingSelect.value,
+              },
+              confirm_risk: false,
+            });
+            toast("拍卖设置已保存。", "ok");
+            await refreshOverview();
+          }),
+        { kind: "primary" },
+      ),
+    );
+
     replace(
       autoAuctionCard,
-      el("h2", { text: "拍卖行自动上传与三层日志状态" }),
-      st.frozen ? el("p", { class: "banner error", text: `已冻结：${st.frozen_reason || "日志损坏"}` }) : null,
+      el("h3", { text: "游戏拍卖行自动上传" }),
+      st.frozen ? el("p", { class: "banner banner-error small", text: `已暂停：${st.frozen_reason || "请检查操作记录"}` }) : null,
       el("p", {
-        class: "hint",
-        text: `未闭环上传 ${counts.upload_pending ?? 0} · 待认领 Steam 衔接 ${counts.awaiting_steam_intents ?? 0} · 活跃 Steam 卖单 ${counts.active_steam_orders ?? 0}（累计 ${counts.total_orders ?? 0}）`,
+        class: "muted small",
+        text: `处理中 ${counts.upload_pending ?? 0} · 待挂 Steam ${counts.awaiting_steam_intents ?? 0} · 活跃卖单 ${counts.active_steam_orders ?? 0}`,
       }),
-      el("div", { class: "button-row" }, refreshBtn, runAutoBtn),
-      el("h3", { text: "当前背包物品自动预筛（仅供自动名单参考）" }),
-      cands.length > 0 ? candList : el("p", { class: "hint", text: "背包为空或未连接读取状态。" }),
-    );
-  }
-
-  function renderManualAuction() {
-    const st = auctionStatus || {};
-    const cands = Array.isArray(st.candidates) ? st.candidates : [];
-    const selBox = el("div", {});
-
-    for (const c of cands) {
-      const cb = el("input", { type: "checkbox" });
-      cb.checked = selectedBagSlots.has(c.slot_index);
-      cb.addEventListener("change", () => {
-        if (cb.checked) selectedBagSlots.add(c.slot_index);
-        else selectedBagSlots.delete(c.slot_index);
-      });
-      selBox.append(
-        el(
-          "label",
-          { class: "hint" },
-          cb,
-          ` 背包格 ${c.slot_index} · ${c.base_item_key || c.uid}（uid=${c.uid || "无"}）`,
+      el(
+        "div",
+        { class: "button-row" },
+        button(
+          "执行一轮自动上传",
+          (e) =>
+            ctx.run(e.currentTarget, async () => {
+              const ok = await ensureQuickConsent({
+                actionName: "执行一轮游戏拍卖行上传",
+                details: ["只上传已勾选允许类别中的未锁定高价值物品。"],
+              });
+              if (!ok) return;
+              const res = await api.post("/m14/auction/run", { confirm_risk: true, max_items: 1 });
+              toast(`拍卖上传完成（${res.status}）`, "ok");
+              await refreshOverview();
+            }),
+          { kind: "primary", disabled: !ctx.connected() },
         ),
-      );
-    }
+        button("刷新状态", (e) => ctx.run(e.currentTarget, refreshOverview), { iconName: "refresh" }),
+      ),
+    );
 
+    // 手动多选上架
+    const selBox = el("div", { class: "dash-check-chips" });
+    for (const c of cands) {
+      const cb = el("input", {
+        type: "checkbox",
+        checked: selectedBagSlots.has(c.slot_index),
+        on: {
+          change: () => {
+            if (cb.checked) selectedBagSlots.add(c.slot_index);
+            else selectedBagSlots.delete(c.slot_index);
+          },
+        },
+      });
+      selBox.append(el("label", { class: "quick-choice" }, cb, el("span", { text: `格${c.slot_index + 1} · ${c.base_item_key || c.uid}` })));
+    }
     const storageInput = el("input", {
       type: "text",
       value: storageExtraText,
-      placeholder: "如 0, 3（仓库格号）",
+      placeholder: "可选：附加仓库格号，如 0, 3",
+      on: { input: (e) => { storageExtraText = e.currentTarget.value; } },
     });
-    storageInput.addEventListener("input", () => {
-      storageExtraText = storageInput.value;
+    const autoRetrieveCb = el("input", { type: "checkbox", checked: true });
+    const steamCb = el("input", {
+      type: "checkbox",
+      checked: alsoSteamManual,
+      on: { change: () => { alsoSteamManual = steamCb.checked; } },
     });
-    const autoRetrieveCb = el("input", { type: "checkbox" });
-    autoRetrieveCb.checked = true;
-    autoRetrieveCb.addEventListener("change", () => {
-      renderPreviewDetail();
-    });
-    const steamCb = el("input", { type: "checkbox" });
-    steamCb.checked = alsoSteamManual;
-    steamCb.addEventListener("change", () => {
-      alsoSteamManual = steamCb.checked;
-    });
-
-    const previewBox = el("div", { attrs: { "aria-live": "polite" } });
-
+    const previewBox = el("div", { class: "muted small", attrs: { "aria-live": "polite" } });
     const renderPreviewDetail = () => {
       if (!lastPreview) {
-        replace(previewBox, el("p", { class: "hint", text: "尚未生成预览" }));
+        replace(previewBox, el("p", { text: "勾选物品后点「预览并准备上架」。" }));
         return;
       }
-      const counts = manualPreviewCounts(lastPreview);
+      const countsP = manualPreviewCounts(lastPreview);
       const check = canSubmitManualPreview(lastPreview, Date.now());
       replace(
         previewBox,
-        el("p", {
-          text: `预览 ${lastPreview.preview_id} · 共 ${counts.total} 项（可提交 ${counts.eligible}、仓库需先取回 ${counts.storage_need_retrieve}、其它跳过 ${counts.blocked}）· 到期时间 ${new Date(lastPreview.expires_at_ms).toLocaleTimeString()}`,
-        }),
-        el("p", { class: "hint", text: check.ok ? "当前预览可提交（提交时会逐件复核身份与主城状态）。" : check.reason }),
-        el("pre", {
-          text: JSON.stringify(
-            lastPreview.items.map((it) => ({
-              slot: it.slot_index,
-              container: it.container,
-              uid: it.uid,
-              eligible: it.eligible,
-              reason: it.reason,
-              estimated_seller_price: it.estimated_seller_price,
-            })),
-            null,
-            2,
-          ),
-        }),
+        el("p", { text: `可上架 ${countsP.eligible} 件 · 跳过 ${countsP.blocked} 件 · ${check.ok ? "可立即提交" : check.reason}` }),
       );
     };
-
-    const previewBtn = button(
-      "生成上架预览（60 秒有效）",
-      (e) =>
-        ctx.run(e.currentTarget, async () => {
-          const selections = Array.from(selectedBagSlots).map((index) => ({ container: "inventory", index }));
-          for (const tok of parseKeyList(storageExtraText)) {
-            const n = Number.parseInt(tok, 10);
-            if (Number.isInteger(n) && n >= 0) selections.push({ container: "storage", index: n });
-          }
-          const payload = manualSelectionPayload(selections, alsoSteamManual, autoRetrieveCb.checked);
-          lastPreview = await api.post("/m14/manual-auction/preview", payload);
-          toast("预览已生成（不依赖自动名单；also_sell_steam 已严格核验）", "ok");
-          renderPreviewDetail();
-        }),
-    );
-
-    const submitBtn = button(
-      "提交上架",
-      (e) =>
-        ctx.run(e.currentTarget, async () => {
-          const check = canSubmitManualPreview(lastPreview, Date.now());
-          if (!check.ok) {
-            toast(check.reason, "warn");
-            return;
-          }
-          const ok = await confirmDialog({
-            title: "确认上架交易所",
-            body: [
-              M14_RISK_TEXT,
-              lastPreview.auto_retrieve_storage
-                ? "勾选了自动取回仓库物品：提交时先经搬运链路取回背包（含备份与回执），再逐件上传。"
-                : null,
-              lastPreview.also_sell_steam
-                ? "已勾选同时挂 Steam：逐件走三层防重日志并按定价上架，核验失效将立即终止后续联动。"
-                : "仅上架游戏拍卖行，不触碰 Steam 市场。",
-            ],
-            confirmText: "备份并提交",
-            danger: true,
-          });
-          if (!ok) return;
-          const res = await api.post("/m14/manual-auction/submit", {
-            preview_id: lastPreview.preview_id,
-            confirm_risk: true,
-          });
-          toast(`手动上架处理完成：${res.status}`, "ok");
-          lastPreview = null;
-          renderPreviewDetail();
-          await refreshAll();
-        }),
-      { kind: "primary" },
-    );
-
-    const cancelBtn = button(
-      "取消后续未提交批次",
-      (e) =>
-        ctx.run(e.currentTarget, async () => {
-          if (!lastPreview) {
-            toast("没有可取消的预览", "warn");
-            return;
-          }
-          const res = await api.post("/m14/manual-auction/cancel", { preview_id: lastPreview.preview_id });
-          toast(res.note || "已取消后续未提交批次", "ok");
-          lastPreview.cancelled = true;
-          renderPreviewDetail();
-        }),
-    );
-
     renderPreviewDetail();
+
     replace(
       manualAuctionCard,
-      el("h2", { text: "手动多选上架交易所（与自动名单解耦）" }),
-      el("p", { class: "hint", text: "支持背包多选直接上架；仍排除穿戴/绑定/强化/孔位与原生不可交易物品，不改锁定。勾选自动取回后，仓库物品会在提交时先经搬运链路取回背包再上传（含备份与回执）。" }),
-      selBox,
-      field("附加仓库格下标", storageInput),
-      el("label", { class: "check" }, autoRetrieveCb, el("span", { text: "自动取回仓库物品后再上架（默认开启；未勾选时仅提示先手动取回）" })),
-      field("可选同时挂 Steam（also_sell_steam，核验失效不静默降级）", steamCb),
-      el("div", { class: "button-row" }, previewBtn, submitBtn, cancelBtn),
+      el("h3", { text: "手动多选上架交易所" }),
+      cands.length ? selBox : el("p", { class: "muted small", text: "连接游戏并读取背包后可在此勾选物品。" }),
+      el("div", { class: "dash-inline-fields" }, field("附加仓库格号", storageInput)),
+      el("div", { class: "dash-toggles" },
+        el("label", { class: "check" }, autoRetrieveCb, el("span", { text: "自动先从仓库取回物品" })),
+        el("label", { class: "check" }, steamCb, el("span", { text: "同时联动挂到 Steam 市场" })),
+      ),
+      el(
+        "div",
+        { class: "button-row" },
+        button("预览上架清单", (e) =>
+          ctx.run(e.currentTarget, async () => {
+            const selections = Array.from(selectedBagSlots).map((index) => ({ container: "inventory", index }));
+            for (const tok of parseKeyList(storageExtraText)) {
+              const n = Number.parseInt(tok, 10);
+              if (Number.isInteger(n) && n >= 0) selections.push({ container: "storage", index: n });
+            }
+            const payload = manualSelectionPayload(selections, alsoSteamManual, autoRetrieveCb.checked);
+            lastPreview = await api.post("/m14/manual-auction/preview", payload);
+            toast("已生成上架预览（60 秒内有效）。", "ok");
+            renderPreviewDetail();
+          }),
+        ),
+        button(
+          "确认上架",
+          (e) =>
+            ctx.run(e.currentTarget, async () => {
+              const check = canSubmitManualPreview(lastPreview, Date.now());
+              if (!check.ok) {
+                toast(check.reason, "warn");
+                return;
+              }
+              const ok = await ensureQuickConsent({
+                actionName: "提交手动上架到交易所",
+                details: [lastPreview.also_sell_steam ? "已勾选同时挂到 Steam 市场。" : "仅上传到游戏拍卖行。"],
+              });
+              if (!ok) return;
+              const res = await api.post("/m14/manual-auction/submit", {
+                preview_id: lastPreview.preview_id,
+                confirm_risk: true,
+              });
+              toast(`上架提交完成（${res.status}）`, "ok");
+              lastPreview = null;
+              renderPreviewDetail();
+              await refreshOverview();
+            }),
+          { kind: "primary" },
+        ),
+      ),
       previewBox,
     );
   }
 
   function renderAll() {
-    renderBanner();
-    renderSettingsCard();
-    renderCubeGrowth();
-    renderMerchant();
-    renderAutoAuction();
-    renderManualAuction();
+    renderCubeCard();
+    renderGrowthCard();
+    renderMerchantPlanCard();
+    renderAuctionSection();
   }
 
   renderAll();
 
   return {
-    show() {
-      refreshAll().catch((err) => ctx.reportError(err));
-      m16Sections.refresh().catch((err) => ctx.reportError(err));
+    mountCraft(panel) {
+      replace(panel, el("div", { class: "two-col-grid" }, m16.sections.craftCard, cubeCard), m16.sections.resultBox);
+      return {
+        show() {
+          refreshOverview();
+          if (ctx.connected()) m16.refresh();
+        },
+        hide() {},
+      };
     },
-    hide() {},
+    mountSkills(panel) {
+      replace(panel, el("div", { class: "stack" }, m16.sections.skillCard, growthCard));
+      return {
+        show() {
+          refreshOverview();
+          if (ctx.connected()) m16.refresh();
+        },
+        hide() {},
+      };
+    },
+    mountMerchant(panel) {
+      replace(panel, el("div", { class: "stack" }, m16.sections.merchantCard, merchantPlanCard));
+      return {
+        show() {
+          refreshOverview();
+          if (ctx.connected()) m16.refresh();
+        },
+        hide() {},
+      };
+    },
+    mountTrade(panel, createSteamFn) {
+      const steamHost = el("div", { class: "stack" });
+      const steamView = createSteamFn(steamHost);
+      const auctionFold = el(
+        "details",
+        { class: "advanced-fold" },
+        el("summary", { text: "游戏内拍卖行上传与自动联动（进阶）" }),
+        el("div", { class: "stack" }, auctionConfigCard, el("div", { class: "two-col-grid" }, autoAuctionCard, manualAuctionCard)),
+      );
+      replace(panel, steamHost, auctionFold);
+      return {
+        show() {
+          steamView?.show?.();
+          refreshOverview();
+        },
+        hide() {
+          steamView?.hide?.();
+        },
+      };
+    },
   };
 }

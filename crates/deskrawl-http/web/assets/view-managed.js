@@ -1,8 +1,11 @@
 // 托管页（M8）：状态与控制、设置、只读预览、最近的轮次回执。
 // 托管只锁定要保留的物品；批量按钮始终由用户在游戏中亲自按下。
 
+import { ensureDragReady, ensureQuickConsent } from "./consent.js";
 import { button, confirmDialog, el, field, replace, select } from "./dom.js";
 import { formatTime } from "./logic.js";
+import { MANAGED_PRESETS } from "./presets.js";
+import { mapLabel } from "./quick.js";
 import {
   AWAIT_TIMEOUT_MAX,
   AWAIT_TIMEOUT_MIN,
@@ -27,28 +30,139 @@ export function createManaged(ctx, root) {
   let view = null;
   let loading = false;
   let timer = null;
+  let knownMaps = [];
+  let mapsPid = null;
 
+  const mapDatalist = el("datalist", { id: "managed-map-options" });
+  const diffDatalist = el("datalist", { id: "managed-diff-options" });
+  const presetsCard = el("section", { class: "card preset-card", attrs: { "aria-label": "存仓方式" } });
   const statusCard = el("section", { class: "card", attrs: { "aria-label": "托管状态", "aria-live": "polite" } });
   const settingsCard = el("section", { class: "card", attrs: { "aria-label": "托管设置" } });
   const previewCard = el("section", { class: "card", attrs: { "aria-label": "只读预览" } });
   const roundsCard = el("section", { class: "card", attrs: { "aria-label": "最近的轮次" } });
   replace(
     root,
+    mapDatalist,
+    diffDatalist,
     el(
       "p",
       { class: "banner" },
       el("span", {
-        text: "托管模式只读取游戏并锁定规则要保留的物品。默认由你在游戏中亲自按批量按钮；仅当你确认风险并开启“自动执行”后，才会由进程内执行器在游戏主线程调用按钮对应方法。每次应用前都会自动备份游戏存档并生成回执。",
+        text: "日常挂机推荐直接用「一键挂机」；本页用于配置双图轮刷、世界首领、神话裂隙、观星、自动重连等进阶策略。",
       }),
     ),
-    el("div", { class: "settings-layout" }, el("div", {}, statusCard, previewCard), el("div", {}, settingsCard, roundsCard)),
+    presetsCard,
+    el("div", { class: "two-col-grid" }, statusCard, settingsCard, previewCard, roundsCard),
   );
+
+  function syncChoiceDatalists() {
+    replace(
+      mapDatalist,
+      ...knownMaps.map((m) => el("option", { value: m.map_key, text: mapLabel(m) })),
+    );
+    const diffs =
+      store.catalog?.enums?.world_difficulty ??
+      store.catalog?.enums?.WorldDifficulty ??
+      store.catalog?.enums?.difficulty ??
+      [];
+    replace(
+      diffDatalist,
+      ...diffs.map((d) => el("option", { value: d.name, text: d.label ? `${d.label} (${d.name})` : d.name })),
+    );
+  }
+
+  async function applyPreset(node, preset) {
+    if (!view) return;
+    const baseSettings = view.state?.pending_settings ?? view.settings;
+    const mergedDeep = { ...(baseSettings.deep ?? {}), ...(preset.settings.deep ?? {}) };
+    const nextSettings = {
+      ...baseSettings,
+      ...preset.settings,
+      deep: mergedDeep,
+    };
+    let confirmRisk = false;
+    if (preset.risky) {
+      const ok = await ensureQuickConsent({
+        actionName: `应用托管预设「${preset.title}」`,
+        details: [preset.description],
+      });
+      if (!ok) return;
+      confirmRisk = true;
+    }
+    const body = confirmRisk ? { settings: nextSettings, confirm_risk: true } : { settings: nextSettings };
+    const saved = await ctx.run(node, () => api.post("/managed", body));
+    if (saved) {
+      view = saved;
+      render();
+    }
+  }
+
+  function renderPresets() {
+    if (!view) {
+      replace(presetsCard);
+      return;
+    }
+    const actions = managedActions(view.state);
+    const editable = actions.canEdit && !actions.hotReload && view.state?.status !== "paused";
+    const cur = view.state?.pending_settings ?? view.settings;
+    const cards = MANAGED_PRESETS.map((preset) => {
+      if (preset.settings.deep.enabled && !cur.deep?.primary_map_id && !cur.deep?.enabled) {
+        return el("div", { class: "preset-item" },
+          el("strong", { text: "自动刷图（进阶）" }),
+          el("p", { class: "muted small", text: "需要先在高级设置里指定关卡。只想存装备，可以跳过这一步。" }),
+          button("查看刷图设置", () => {
+            for (const fold of settingsCard.querySelectorAll(".advanced-fold, .deep-details")) fold.open = true;
+            settingsCard.querySelector(".deep-details summary")?.focus();
+          }));
+      }
+      const active =
+        cur.action === preset.settings.action &&
+        Boolean(cur.auto_execute) === Boolean(preset.settings.auto_execute) &&
+        Object.entries(preset.settings.deep).every(([key, value]) => cur.deep?.[key] === value);
+      return el(
+        "div",
+        { class: ["preset-item", active && "is-active"] },
+        el(
+          "div",
+          { class: "preset-item-head" },
+          el("strong", { text: preset.title }),
+          el("span", { class: active ? "badge-pill badge-pill-ok" : "badge", text: active ? "当前" : preset.badge }),
+        ),
+        el("p", { class: "muted small", text: preset.description }),
+        button(active ? "当前已选" : "选择此方案", (e) => applyPreset(e.currentTarget, preset), {
+          kind: active ? "ghost" : "primary",
+          disabled: !editable || active,
+        }),
+      );
+    });
+    replace(
+      presetsCard,
+      el(
+        "div",
+        { class: "template-head" },
+        el("h2", { text: "回城后怎么处理装备？" }),
+        el("span", { class: "muted small", text: "第一次建议选「安全存仓」" }),
+      ),
+      el("div", { class: "preset-grid" }, ...cards),
+    );
+  }
 
   async function load() {
     if (loading) return;
     loading = true;
     try {
       view = await api.get("/managed");
+      const pid = store.state?.game?.pid ?? null;
+      if (ctx.connected() && (mapsPid !== pid || knownMaps.length === 0)) {
+        mapsPid = pid;
+        try {
+          const ov = await api.get("/farm/overview");
+          knownMaps = Array.isArray(ov?.maps) ? ov.maps : [];
+        } catch {
+          // 读取地图候选失败时不阻断页面。
+        }
+      }
+      syncChoiceDatalists();
       render();
     } catch (err) {
       ctx.reportError(err, "读取托管状态失败：");
@@ -58,7 +172,12 @@ export function createManaged(ctx, root) {
   }
 
   async function command(node, path, body = {}) {
-    const result = await ctx.run(node, () => api.post(`/managed/${path}`, body));
+    const result = await ctx.run(node, async () => {
+      if (path === "run") {
+        await ensureDragReady(api);
+      }
+      return api.post(`/managed/${path}`, body);
+    });
     if (result) {
       view = result;
       render();
@@ -94,7 +213,7 @@ export function createManaged(ctx, root) {
       { kind: dragConfirmed ? "ghost" : "primary" },
     );
     const probeButton = button(
-      "预演执行器（Probe）",
+      "连接自检（预演）",
       async (e) => {
         const res = await ctx.run(e.currentTarget, () =>
           api.post("/managed/executor", {
@@ -106,7 +225,7 @@ export function createManaged(ctx, root) {
         if (res) {
           const detail = res.result?.detail ?? res.result?.outcome ?? "完成";
           await confirmDialog({
-            title: "执行器预演结果",
+            title: "执行器自检结果",
             body: [`结果：${res.result?.outcome ?? "未知"}`, detail, `回执：${res.result?.receipt ?? "无"}`],
             confirmText: "知道了",
           });
@@ -139,7 +258,7 @@ export function createManaged(ctx, root) {
         ? null
         : el("p", {
             class: "muted small",
-            text: "本数据目录首次自动执行成功前只允许“全部存入”，分解与出售保持人工步骤（D-023）。",
+            text: "本数据目录首次自动执行成功前只允许“全部存入”，分解与出售保持人工步骤。",
           }),
       ...stateLines(state).map((text) => el("p", { class: "muted small", text })),
       ...deepSummaryLines(view.settings?.deep, state.deep).map((text) => el("p", { class: "muted small", text })),
@@ -174,15 +293,21 @@ export function createManaged(ctx, root) {
         button("重置", (e) => command(e.currentTarget, "reset"), { kind: "ghost", disabled: !actions.canReset }),
       ),
       el(
-        "div",
-        { class: "button-row" },
-        dragButton,
-        probeButton,
+        "details",
+        { class: "advanced-fold" },
+        el("summary", { text: "自检与高级状态" }),
+        el("div", { class: "button-row" }, probeButton, dragButton),
+        el(
+          "p",
+          { class: execAvailable ? "small" : "muted small", text: `执行器状态：${execText}` },
+        ),
+        view.bulk_applied_before
+          ? null
+          : el("p", {
+              class: "muted small",
+              text: "首次自动执行成功前只允许“全部存入”，完成一轮后即可自动出售与分解。",
+            }),
       ),
-      el("p", {
-        class: "muted small",
-        text: dragConfirmed ? "本次会话已确认“没有在拖拽物品”。停止或断开游戏后需要重新确认。" : "开启自动执行前，每次托管会话需确认一次“没有在拖拽物品”（D-023）。",
-      }),
       ctx.connected() ? null : el("p", { class: "muted small", text: "连接游戏后才能开始托管。" }),
     );
   }
@@ -244,30 +369,13 @@ export function createManaged(ctx, root) {
             const deepRisky = deepRiskySettings(result.settings);
             let confirmRisk = false;
             if (enablingAuto || deepRisky) {
-              const bodyLines = [];
-              if (enablingAuto) {
-                bodyLines.push(
-                  "开启后，托管会在游戏主线程加载进程内组件并调用游戏批量按钮对应的方法（不做界面模拟输入）。",
-                  "发布版默认关闭自动执行；首次成功前仅允许“全部存入”（D-023）。",
-                );
-              }
-              if (deepRisky) {
-                bodyLines.push(
-                  "开启深度托管后将自动调用游戏函数执行拾取、回城入图、开箱、换装、按品质处置或重连等操作。",
-                  "每次真实写入前会自动完整备份存档目录并生成回执；换装与开箱请先在城镇小步验证。",
-                );
-                if (result.settings.deep?.auto_reconnect) {
-                  bodyLines.push(
-                    `已开启自动重连：角色模式 ${result.settings.deep.reconnect_mode}，槽位序号 ${result.settings.deep.reconnect_slot_index}（从 0 起）。`,
-                  );
-                }
-              }
-              bodyLines.push("进程内调用可能违反游戏服务条款并存在账号或存档风险；你确认已了解上述风险并自行承担。");
-              const ok = await confirmDialog({
-                title: deepRisky ? "深度托管原生动作风险确认（M13）" : "开启自动执行风险确认（D-022）",
-                body: bodyLines,
-                confirmText: "我了解风险并开启",
-                danger: true,
+              const ok = await ensureQuickConsent({
+                actionName: deepRisky ? "保存并开启高级自动挂机策略" : "开启自动执行批量清包",
+                details: [
+                  result.settings.deep?.auto_reconnect
+                    ? `已开启自动重连：角色模式 ${result.settings.deep.reconnect_mode}，槽位 ${result.settings.deep.reconnect_slot_index}。`
+                    : "",
+                ],
               });
               if (!ok) {
                 if (enablingAuto) autoExec.checked = false;
@@ -286,13 +394,18 @@ export function createManaged(ctx, root) {
           },
         },
       },
-      field("批量操作", action, "托管提示或自动执行的批量按钮"),
+      field("批量操作", action, "回城后要执行或提示的批量按钮"),
       rarityField,
-      field("自动执行批量动作（进程内执行器）", autoExec, "默认关闭。开启需二次风险确认（D-022）；在线角色同时受“允许对在线角色写入”控制"),
-      field("等待超时（分钟）", timeout, "提示按按钮后，超过这段时间背包没有变化就暂停"),
-      field("最多轮数", cycles, "0 表示不限"),
-      field("运行时间上限（分钟）", budget, "0 表示不限"),
-      deepPanel.details,
+      field("自动执行批量动作", autoExec, "默认关闭。开启前会弹出风险确认；在线角色还需在设置开启在线写入"),
+      el(
+        "details",
+        { class: "advanced-fold" },
+        el("summary", { text: "自定义参数与深度选项" }),
+        field("等待超时（分钟）", timeout, "提示按按钮后，超过这段时间背包没有变化就暂停"),
+        field("最多轮数", cycles, "0 表示不限"),
+        field("运行时间上限（分钟）", budget, "0 表示不限"),
+        deepPanel.details,
+      ),
       errors,
       submitBtn,
       hotReload
@@ -390,6 +503,7 @@ export function createManaged(ctx, root) {
       replace(statusCard, el("p", { class: "muted", text: "正在读取托管状态……" }));
       return;
     }
+    renderPresets();
     renderStatus();
     if (!settingsCard.contains(document.activeElement)) {
       renderSettings();
@@ -440,7 +554,7 @@ export function deepSummaryLines(deepSettings, deepState) {
   return lines;
 }
 
-// “深度托管（M13）”折叠设置分区：所有原生控件默认安全值，自动项均默认关闭。
+// “自动刷图与高级操作”折叠设置分区：所有原生控件默认安全值，自动项均默认关闭。
 function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
   const d = initial ?? {};
   const eq = d.equip_upgrade ?? {};
@@ -452,7 +566,8 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
   };
   const num = (val, min, max, step = 1) =>
     el("input", { type: "number", min, max, step, value: val === null || val === undefined ? "" : String(val) });
-  const text = (val, placeholder = "") => el("input", { type: "text", value: val ?? "", placeholder });
+  const text = (val, placeholder = "", listId = null) =>
+    el("input", { type: "text", value: val ?? "", placeholder, attrs: listId ? { list: listId } : {} });
   const sel = (options, value, onChange) => select(options, String(value ?? ""), onChange);
 
   const enabled = checkbox(d.enabled);
@@ -465,9 +580,9 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
     ],
     d.strategy ?? "single_map",
   );
-  const primaryMap = text(d.primary_map_id, "例如关卡资产 key");
-  const secondaryMap = text(d.secondary_map_id);
-  const targetDiff = text(d.target_difficulty, "留空表示不限制封顶难度（填难度常量名）");
+  const primaryMap = text(d.primary_map_id, "点此下拉选择地图，或输入名称", "managed-map-options");
+  const secondaryMap = text(d.secondary_map_id, "双图轮刷时选择第二张图", "managed-map-options");
+  const targetDiff = text(d.target_difficulty, "留空不封顶；可下拉选择难度", "managed-diff-options");
   const runsPerDiff = num(d.runs_per_difficulty ?? 1, 1, 1000);
   const priority = sel(
     [
@@ -477,9 +592,9 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
     ],
     d.priority ?? "none",
   );
-  const wbMap = text(d.world_boss_map_id, "留空自动选首个世界首领图");
-  const wbDifficulty = text(d.world_boss_difficulty ?? "", "留空不切换；填写难度常量名，如 Inferno1");
-  const myMap = text(d.mythic_map_id, "留空自动选首个神话图");
+  const wbMap = text(d.world_boss_map_id, "留空自动选首个世界首领图", "managed-map-options");
+  const wbDifficulty = text(d.world_boss_difficulty ?? "", "留空不切换；可下拉选择难度", "managed-diff-options");
+  const myMap = text(d.mythic_map_id, "留空自动选首个神话图", "managed-map-options");
   const mythicStart = num(d.mythic_start_tier ?? 1, 1, 100);
   const mythicMax = num(d.mythic_max_tier ?? 1, 1, 100);
   const mythicTownEvery = num(d.mythic_town_every_runs ?? 5, 0, 1000);
@@ -498,6 +613,11 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
   const returnTimeout = num(d.return_town_timeout_seconds ?? 30, 5, 300);
   const stabilizeSamples = num(d.stabilize_samples ?? 2, 2, 5);
 
+  const fullBag = select([
+    { value: "ignore", label: "正常结算后整理" },
+    { value: "pause", label: "暂停并等我处理" },
+    { value: "return_town", label: "提前回城，按当前方案处理" },
+  ], d.full_bag ?? "ignore");
   const pickupGround = checkbox(d.pickup_ground ?? true);
   const pickupInField = checkbox(d.pickup_in_field);
   const fieldThreshold = num(d.field_pickup_threshold ?? 10, 1, 500);
@@ -515,7 +635,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
     ],
     d.observe_miss_action ?? "reenter_same",
   );
-  const observeSwitchMap = text(d.observe_switch_map_id ?? "", "留空使用副地图 ID");
+  const observeSwitchMap = text(d.observe_switch_map_id ?? "", "留空使用副地图；可下拉选择", "managed-map-options");
 
   const returnOnChests = num(d.return_on_full_chests ?? 0, 0, 200);
   const autoChests = checkbox(d.auto_open_chests);
@@ -597,7 +717,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
   const fieldset = el(
     "fieldset",
     { class: "deep-fieldset", disabled: !editable },
-    field("开启深度托管（M13）", enabled, "默认关闭。关闭时托管流程与旧版完全一致；开启需填写对应策略地图 ID 并确认原生写入风险"),
+    field("开启自动刷图与高级操作", enabled, "默认关闭。关闭时托管流程与旧版完全一致；开启需填写对应策略地图 ID 并确认原生写入风险"),
     el(
       "div",
       { class: "deep-grid" },
@@ -626,6 +746,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       field("稳定采样数", stabilizeSamples, "相邻两次采样至少间隔 500ms"),
     ),
     el("h4", { class: "deep-subtitle", text: "拾取与马车" }),
+    field("普通地图背包满时", fullBag),
     field("回城地面拾取", pickupGround),
     field("场中拾取（达到地面掉落阈值先原地拾取）", pickupInField),
     el(
@@ -722,7 +843,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
     details: el(
       "details",
       { class: "deep-details" },
-      el("summary", { text: "深度托管（M13）" }),
+      el("summary", { text: "自动刷图与高级操作" }),
       el(
         "p",
         { class: "muted small", text: "所有原生自动项（总开关、自动执行、自动换装、自动开箱、品质分桶、自动重连）默认关闭。每次真实写入前强制完整备份存档。" },
@@ -749,6 +870,7 @@ function buildDeepPanel(initial, editable, onSubmitDisabledChange) {
       wave_stall_seconds: waveStall.value,
       return_town_timeout_seconds: returnTimeout.value,
       stabilize_samples: stabilizeSamples.value,
+      full_bag: fullBag.value,
       pickup_ground: pickupGround.checked,
       pickup_in_field: pickupInField.checked,
       field_pickup_threshold: fieldThreshold.value,

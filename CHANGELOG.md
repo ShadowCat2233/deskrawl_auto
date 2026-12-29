@@ -6,13 +6,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
+### Added
+
+- **玩家友好新版界面与快速挂机流程**：新增首页工作台（`view-home.js`）、快速挂机向导（`view-quick.js` / `quick.js`）、托管总控中心（`view-managed-hub.js` / `managed-start.js`）、背包与规则工坊（`view-bag-hub.js` / `view-rules-studio.js`）、快捷授权记忆（`consent.js`）、开箱即用规则预设（`presets.js`）、`docs/玩家快速上手.txt` 及本地预览打包脚本 `scripts/package-player.ps1`，并补齐对应前端单元测试。
+- **自动挂机支持英雄地图（`Heroic`）**：快速挂机与托管地图列表纳入当前可用且无需入场材料的英雄地图（例如 `DesertHeroic` 塔赞荒漠·英雄），观星切图同步支持英雄地图；不可用或未解锁的英雄地图继续过滤。
+
 ### Fixed
 
+- **深度托管回城传送中断自动重试**：修复战斗区发起主动回城后若传送读条被打断（`area == Combat` 且 `portal_casting == false`）会干等 30 秒直接暂停的问题；现改为 6 秒检测到未读条即自动重试回城（最多自动重试 3 次，连续失败才安全暂停），并补充 `interrupted_return_town_retries_automatically_and_caps_at_three` 单元测试。
+- **回城整理与切场稳定节拍提速**：将托管驱动在回城整理与逐格加解锁阶段（`TownNativePrep` / `UnlockingBatch` / `Executing` / `RollingBack`）的轮询间隔由 `2000ms` 优化为 `120ms`，切场稳定确认（`Stabilizing`）优化为 `500ms`（对齐 500ms 采样门槛），战斗与观察中保持 `2000ms` 低占用轮询。
 - **M16b 神秘商人自动购买离线实机链路与内存安全修正（D-053）**：离线报价改从场景 NPC `DialogueInteractable.MerchantStock`（10 部位盲盒）读取并经 `M16QueryKind::MerchantShops` 返回原生 `hzw` 单价，货币 `SoulShard` 预算改由外部只读 `Inventory` 材料字典（`pmt`）精确读取；`qtx` 不符时原生 `MerchantUI.Show` 自动同步货币上下文并复核；盲盒闭环核验改按“扣款减少 + 背包占格增加/物品增加”（模板资源名不在背包也能正确闭环）。修复 `dict_ref_entries` 因 `_buckets` 数组干扰和 `FieldInfo.offset` 含 16 字节对象头导致的空表/错位读取；组件扫描新增 `safe_ref_handle` 纯内存类头校验、`instances_of_class` 原生 vtable 过滤与条目 `VirtualQuery` 保护读取，彻底消除堆扫描误命中导致的 IL2CPP 崩溃。已通过本地离线角色真机验收（P-013）：`SoulShard` 盲盒连续 2 件购买闭环与金币单件购买闭环均成功、游戏无崩溃。
 
 ### Added
 
-- **神秘商人自动购买（M16b，`docs/m16-spec.md` 第 8 节，D-052 撤销 D-041 只读限制）**：扩充独立 `M16Actions` 至 9 方法 / 4 单例 / 15 字段，新增 `CommandKind::M16MerchantBuy=31`、原生单价计算 `hzw` 与原生购买核心 `iae(item,1)`（固定单件，禁 `hzy` 十连与 `iak` 随机赌博入白名单，只买物品字典可解析的确定性商品）。组件强制本地离线角色与 `qtx` 货币上下文精确匹配门禁（防退而错扣金币）及单价上限门禁；宿主新增 `merchant_buy_enabled` 开关（默认关闭）、`plan_merchant_buy_steps` 保留线预算规划、逐件备份与 `m16-merchant-pending.json` 外部数量核验闭环（不重发、不确定冻结），3 个 `/api/v1/m16/merchant/*` 接口与“合成与拍卖”页第三张卡片。在线角色因原生 `iae` 拒绝而不开放。真机验收待 P-013。
+- **神秘商人自动购买（M16b，`docs/m16-spec.md` 第 8 节，D-052 撤销 D-041 只读限制）**：扩充独立 `M16Actions` 至 9 方法 / 4 单例 / 15 字段（后于 D-053 扩至 11/5/18），新增 `CommandKind::M16MerchantBuy=31`、原生单价计算 `hzw` 与原生购买核心 `iae(item,1)`（固定单件，禁 `hzy` 十连与 `iak` 随机赌博入白名单，只买物品字典可解析的确定性商品）。组件强制本地离线角色与 `qtx` 货币上下文精确匹配门禁（防退而错扣金币）及单价上限门禁；宿主新增 `merchant_buy_enabled` 开关（默认关闭）、`plan_merchant_buy_steps` 保留线预算规划、逐件备份与 `m16-merchant-pending.json` 外部数量核验闭环（不重发、不确定冻结），3 个 `/api/v1/m16/merchant/*` 接口与“合成与拍卖”页第三张卡片。在线角色因原生 `iae` 拒绝而不开放；后续已通过本地离线角色真机验收（见上方 P-013 修复项）。
 - **M16 宝石 10 合 1 原生制作与战斗技能预设切换（`docs/m16-spec.md` 第 7 节，D-051）**：新增 `actions.json` 独立 `m16` 白名单段（7 方法 / 3 单例 / 14 字段，`m16_entries.rs` 按结构特征自动识别并写入适配包 `actions.json`）与组件独立状态槽 `ArmM16`、`M16Query`、`M16CraftRecipe`、`M16EquipSkill` 命令（`CommandKind` 27–30，协议 v4 布局不变，零裸指针载荷，只传资源名/技能 key/整数）。组件层对宝石制作做本地角色、城镇、存忙、`craft_can_craft` 与内容签名唯一 `RecipeData` 定位门禁；对技能装配在原生 `bgx` 前强制 `bfi` 已学习 + `LevelRequirement<=player_level` 双门禁并同回调 `bgs` 回读。宿主侧 7 个 `/api/v1/m16/*` 接口、首次备份先于装钩子、逐件 `count=1` 备份与 `m16-craft-pending.json` 闭环核验（异常/超时绝不重发、不确定保留 pending 冻结叠加）、技能逐步备份与回读核验即停、可选后台按等级自动切换（默认关闭，需 `skill_auto_preset_enabled && confirm_auto && skill_preset_enabled`）。“合成与拍卖”页新增两个卡片（`view-m16.js` / `m16-logic.js`）。真机验收待维护者 P-012。
 - **词条组合规则体系（`docs/affix-combo-spec.md`，D-049）**：新增独立文档 `DocumentKind::AffixCombos`（`config/affix-combos.json`，schema 1，原子写与备份、损坏/版本过新保护与状态横幅）。按 `(equip_slot, asset?)` 装备分组组织多个命名组合，每组合独立配置主词条池（全中）、副词条池（`sub_min_hits` 默认全中）与随机词条池（`pool_min_hits` 默认 0 不约束）三池条件与 `lock`/`mark` 动作、品质过滤。判定复用核心三值判定（三池独立求值合并，支持 `Unknown` 传播与 `NoMatch` 优先、`asset` 未解析为 `Unknown`）。提供 7 个 `/api/v1/affix-combos*` 接口（列表、保存、批量删除组合/分组并清理空组、同部位复制追加或替换（支持按快照自动收集同部位其它装备资源名目标）、导入导出、纯只读预演与草稿预演）与乐观锁 `expected_revision`。命中项写锁定复用既有 `/inventory/lock` 预演→确认→备份→应用流程，不新增后端写原语。前端新增“词条组合”标签页与 `combos-logic.js`/`view-combos.js`，配 core、app 集成与 Node 测试。
 - **M16 只读预研与规范定稿（`docs/m16-native-spike.md`、`docs/m16-spec.md`，D-050）**：新增纯外部只读探针 `recipe_skill_seed_probe`（仅 `ReadProcessMemory`/`VirtualQueryEx`，零钩子零写入）与只读内存区域查询接口 `GameProcess::readable_regions`；扩充静态预研工具 `m14_probe`（`method-at`、`find-lit`、`hex` 子命令及正确的字符串字面量 usage 解码）。实机证实宝石 10 合 1 属于独立 `RecipeData` 制作系统（36 个配方，静态入口 `fb::dij`），技能 4 槽原生装配 `bgx` 不校验等级与已学状态；本轮只落盘证据与实现规范，未接入新写原语。

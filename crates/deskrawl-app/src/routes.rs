@@ -195,14 +195,28 @@ fn optional_query_str(uri: &Uri, name: &str) -> Result<Option<String>, AppError>
 
 async fn m16_craft_recipes(State(app): AppState, uri: Uri) -> ApiResult {
     let target = optional_query_str(&uri, "output_asset")?;
-    let max_times = optional_query_str(&uri, "max_times")?
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(5)
-        .clamp(1, 10);
-    let reserve_gold = optional_query_str(&uri, "reserve_gold")?
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0)
-        .max(0);
+    let max_times = match optional_query_str(&uri, "max_times")? {
+        None => 5,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(n) if (1..=10).contains(&n) => n,
+            _ => {
+                return Err(AppError::InvalidRequest(
+                    "max_times 必须为 1–10 之间的整数".to_owned(),
+                ));
+            }
+        },
+    };
+    let reserve_gold = match optional_query_str(&uri, "reserve_gold")? {
+        None => 0,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if n >= 0 => n,
+            _ => {
+                return Err(AppError::InvalidRequest(
+                    "reserve_gold 必须为非负整数".to_owned(),
+                ));
+            }
+        },
+    };
     let v = tokio::task::spawn_blocking(move || {
         app.m16_craft_overview(target.as_deref(), max_times, reserve_gold)
     })
@@ -242,7 +256,10 @@ async fn m16_craft_pending_clear(State(app): AppState, body: Bytes) -> ApiResult
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let intent_id = string(&map, "intent_id")?.to_owned();
-    let v = app.m16_clear_craft_pending(confirm_risk, &intent_id)?;
+    let v =
+        tokio::task::spawn_blocking(move || app.m16_clear_craft_pending(confirm_risk, &intent_id))
+            .await
+            .map_err(|e| AppError::Internal(format!("M16 清除制作 pending 任务异常：{e}")))??;
     ok(&v)
 }
 
@@ -376,7 +393,12 @@ async fn m16_merchant_pending_clear(State(app): AppState, body: Bytes) -> ApiRes
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let intent_id = string(&map, "intent_id")?.to_owned();
-    ok(&app.m16_clear_merchant_pending(confirm_risk, &intent_id)?)
+    let v = tokio::task::spawn_blocking(move || {
+        app.m16_clear_merchant_pending(confirm_risk, &intent_id)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("M16 清除商人 pending 任务异常：{e}")))??;
+    ok(&v)
 }
 
 fn ok(value: &Value) -> ApiResult {

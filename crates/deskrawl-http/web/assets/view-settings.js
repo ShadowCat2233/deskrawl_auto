@@ -1,6 +1,7 @@
 // 设置页：语言、监控、网络、写操作、窗口与托盘、老板键、更新、数据目录、按区块重置。
 
 import { ApiError } from "./api.js";
+import { hasQuickConsent, setQuickConsent } from "./consent.js";
 import { button, confirmDialog, el, field, replace, toast } from "./dom.js";
 import {
   MONITOR_MAX,
@@ -31,10 +32,42 @@ const ONLINE_RISK = "在线存档由服务器保存，本地备份无法回滚�
 export function createSettings(ctx, root) {
   const { store, api } = ctx;
   const form = el("form", { class: "card settings", attrs: { "aria-label": "设置" } });
+  const appearanceCard = el("section", { class: "card", attrs: { "aria-label": "界面颜色" } });
   const updateCard = el("section", { class: "card", attrs: { "aria-label": "更新" } });
   const resets = el("section", { class: "card" });
   const shellHost = el("div", { class: "muted small", attrs: { "aria-live": "polite" } });
-  replace(root, el("div", { class: "settings-layout" }, form, el("div", {}, updateCard, resets)));
+  replace(root, el("div", { class: "settings-layout" }, form, el("div", { class: "stack" }, appearanceCard, updateCard, el("details", { class: "advanced-fold" }, el("summary", { text: "恢复默认设置与清理缓存" }), resets))));
+
+  const MOODS = [
+    { id: "obsidian", label: "暗曜金（推荐）", swatch: "mood-swatch-obsidian" },
+    { id: "light", label: "清透浅色", swatch: "mood-swatch-light" },
+  ];
+
+  function renderAppearance() {
+    const current = ctx.getUiMood ? ctx.getUiMood() : "obsidian";
+    replace(
+      appearanceCard,
+      el("h2", { text: "界面外观" }),
+      el("p", { class: "muted small", text: "切换深色游戏主题或浅色模式，只在本机生效。" }),
+      el(
+        "div",
+        { class: "mood-switcher", attrs: { role: "group", "aria-label": "浅色光感预设" } },
+        ...MOODS.map((m) =>
+          el(
+            "button",
+            {
+              type: "button",
+              class: "mood-option",
+              attrs: { "aria-pressed": current === m.id ? "true" : "false" },
+              on: { click: () => ctx.setUiMood?.(m.id) },
+            },
+            el("span", { class: ["mood-swatch", m.swatch], attrs: { "aria-hidden": "true" } }),
+            el("span", { text: m.label }),
+          ),
+        ),
+      ),
+    );
+  }
 
   function renderShell() {
     replace(shellHost, ...shellLines(store.state?.shell).map((text) => el("p", { text })));
@@ -127,6 +160,21 @@ export function createSettings(ctx, root) {
     const autoLockNew = el("input", { type: "checkbox", checked: settings.monitor.auto_lock_new === true });
     const network = el("input", { type: "checkbox", checked: settings.network.enabled });
     const wasOnline = settings.writes?.allow_online === true;
+    const quickConsentCb = el("input", {
+      type: "checkbox",
+      checked: hasQuickConsent(),
+      on: {
+        change: (e) => {
+          setQuickConsent(e.currentTarget.checked);
+          toast(
+            e.currentTarget.checked
+              ? "已开启快捷授权：后续自动操作不再反复弹窗确认。"
+              : "已恢复每次操作前弹窗确认。",
+            "ok",
+          );
+        },
+      },
+    });
     const allowOnline = el("input", {
       type: "checkbox",
       checked: wasOnline,
@@ -234,7 +282,7 @@ export function createSettings(ctx, root) {
         ? el("p", { class: "banner banner-warn", text: "设置文件异常，当前使用默认值。保存会先备份原文件再写入。" })
         : null,
       field("物品名称语言", language, languages().length ? "列表来自游戏的本地化表。" : "连接游戏并加载物品目录后可选择全部语言。"),
-      el("label", { class: "check" }, monitorOn, el("span", { text: "自动刷新快照" })),
+      el("label", { class: "check" }, monitorOn, el("span", { text: "自动刷新背包" })),
       field("刷新间隔（秒）", interval, `${MONITOR_MIN}–${MONITOR_MAX} 秒；开启持续监控时也按此间隔刷新`),
       el("label", { class: "check" }, autoLockNew, el("span", { text: "持续监控：新获得的装备命中已启用规则时自动锁定（默认关闭）" })),
       el("label", { class: "check" }, network, el("span", { text: "允许联网（关闭后禁止一切远程请求）" })),
@@ -244,9 +292,10 @@ export function createSettings(ctx, root) {
       el(
         "fieldset",
         { class: "write-settings" },
-        el("legend", { text: "写操作" }),
-        el("label", { class: "check" }, allowOnline, el("span", { text: "允许对在线角色写入（锁定、解锁）" })),
-        el("p", { class: "banner banner-warn small", text: `风险：${ONLINE_RISK}打开时需要再次确认。` }),
+        el("legend", { text: "操作权限与快捷授权" }),
+        el("label", { class: "check" }, quickConsentCb, el("span", { text: "开启快捷授权（记住风险确认，后续挂机/锁装备/合成/搬运不再反复弹窗）" })),
+        el("label", { class: "check" }, allowOnline, el("span", { text: "允许对在线角色操作（锁定、搬运、自动挂机）" })),
+        el("p", { class: "banner banner-warn small", text: `提示：${ONLINE_RISK}` }),
       ),
       el(
         "fieldset",
@@ -327,6 +376,8 @@ export function createSettings(ctx, root) {
       render();
     } else if (change === "update") {
       renderUpdate();
+    } else if (change === "mood") {
+      renderAppearance();
     } else if (change === "state") {
       const catalog = store.state?.catalog;
       const key = JSON.stringify([catalog?.languages, catalog?.language, store.state?.offline]);
@@ -339,6 +390,7 @@ export function createSettings(ctx, root) {
     }
   });
   render();
+  renderAppearance();
   renderUpdate();
   renderResets();
   return {

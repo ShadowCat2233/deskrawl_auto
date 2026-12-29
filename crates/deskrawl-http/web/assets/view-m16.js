@@ -1,31 +1,26 @@
-// M16 卡片视图：宝石 10 合 1 制作与战斗技能预设（挂在“合成与拍卖”页底部）。
-// 全部使用 dom.js 安全 DOM 构建函数（纯 textContent 文本节点，杜绝 HTML 字符串注入）；写操作均弹确认并传 confirm_risk: true。
+// 宝石 10 合 1 制作、战斗技能预设、神秘商人自动购买卡片视图（开箱即用、零黑话、一键直达）。
 
+import { ensureQuickConsent } from "./consent.js";
 import { button, confirmDialog, el, field, replace, select, toast } from "./dom.js";
 import {
-  M16_RISK_TEXT,
-  M16_SWITCH_LABELS,
-  gemCraftCanSubmit,
   gemRecipeOptions,
-  merchantRunCanSubmit,
   parseIntClamped,
   presetDraftFromConfig,
   presetSelectOptions,
   removePreset,
-  skillApplyCanSubmit,
   upsertPreset,
   validatePresetDraft,
 } from "./m16-logic.js";
 
-export function createM16Sections(ctx, root) {
+export function createM16Sections(ctx, root, { mount = true } = {}) {
   const { api } = ctx;
   let craftState = null;
+  let craftError = "";
   let skillState = null;
+  let skillError = "";
   let selectedOutput = "";
   let craftTimes = 1;
   let craftReserve = 0;
-  let craftConfirm = false;
-  let skillConfirm = false;
   let selectedPreset = "";
   let presetDraft = presetDraftFromConfig(null);
   let originalPresetName = null;
@@ -37,113 +32,126 @@ export function createM16Sections(ctx, root) {
   let merchantReserve = 0;
   let merchantMaxCount = 3;
   let merchantMaxPrice = 100000;
-  let merchantConfirm = false;
 
   const craftCard = el("section", { class: "card", attrs: { "aria-label": "宝石 10 合 1 制作" } });
   const skillCard = el("section", { class: "card", attrs: { "aria-label": "战斗技能预设" } });
   const merchantCard = el("section", { class: "card", attrs: { "aria-label": "神秘商人自动购买" } });
-  const resultBox = el("pre", { class: "mono-block", text: "" });
+  const resultHost = el("div", { class: "m16-result-host" });
+  const m16Banner = el("p", {
+    class: "muted small",
+    text: "支持本地角色与已开启写入权限的在线角色；每次写入前均会自动完整备份本地存档。",
+  });
 
-  replace(
-    root,
-    el("p", {
-      class: "banner",
-      text: `M16 原生扩展：${M16_RISK_TEXT}。默认仅允许本地（离线）角色写入。`,
-    }),
-    el("div", { class: "settings-layout" }, el("div", {}, craftCard), el("div", {}, skillCard)),
-    merchantCard,
-    resultBox,
-  );
+  if (mount && root) {
+    replace(
+      root,
+      m16Banner,
+      el("div", { class: "two-col-grid" }, craftCard, skillCard),
+      merchantCard,
+      resultHost,
+    );
+  }
 
   async function refreshCraft() {
-    const q = selectedOutput ? `?output_asset=${encodeURIComponent(selectedOutput)}` : "";
-    craftState = await api.get(`/m16/craft/recipes${q}`);
-    if (!selectedOutput && craftState.target_output) selectedOutput = craftState.target_output;
+    craftError = "";
+    renderCraft();
+    try {
+      const q = selectedOutput ? `?output_asset=${encodeURIComponent(selectedOutput)}` : "";
+      craftState = await api.get(`/m16/craft/recipes${q}`);
+      if (!selectedOutput && craftState.target_output) selectedOutput = craftState.target_output;
+    } catch (err) {
+      craftError = err?.info?.message || String(err?.message || err);
+    }
     renderCraft();
   }
 
   async function refreshSkills() {
-    skillState = await api.get("/m16/skills");
+    skillError = "";
+    renderSkill();
+    try {
+      skillState = await api.get("/m16/skills");
+    } catch (err) {
+      skillError = err?.info?.message || String(err?.message || err);
+    }
     renderSkill();
   }
 
-  async function refreshAll() {
-    const results = await Promise.allSettled([refreshCraft(), refreshSkills(), refreshMerchant()]);
-    for (const r of results) {
-      if (r.status === "rejected") ctx.reportError(r.reason);
+  async function refreshMerchant() {
+    merchantError = "";
+    renderMerchant();
+    try {
+      const q = merchantCurrencyText.trim()
+        ? `?currency_asset=${encodeURIComponent(merchantCurrencyText.trim())}`
+        : "";
+      merchantState = await api.get(`/m16/merchant/overview${q}`);
+    } catch (err) {
+      merchantError = err?.info?.message || String(err?.message || err);
     }
+    renderMerchant();
+  }
+
+  async function refreshAll() {
+    await Promise.allSettled([refreshCraft(), refreshSkills(), refreshMerchant()]);
   }
 
   function showResult(title, v) {
     lastResult = { title, value: v };
-    resultBox.textContent = `${title}\n${JSON.stringify(v, null, 2)}`;
+    const statusText = v?.status || (v?.ok === true ? "完成" : "已返回");
+    replace(
+      resultHost,
+      el(
+        "section",
+        { class: "card" },
+        el("p", { class: "small", text: `${title}：${statusText}` }),
+        el(
+          "details",
+          { class: "advanced-fold" },
+          el("summary", { text: "查看详细数据" }),
+          el("pre", { class: "mono-block", text: JSON.stringify(v, null, 2) }),
+        ),
+      ),
+    );
   }
 
   async function patchM16Settings(patch, riskConfirmed) {
     const body = { settings: patch };
     if (riskConfirmed) body.confirm_risk = true;
-    const res = await api.post("/m16/skills/presets", body);
-    toast("M16 设置已保存", "ok");
-    return res;
-  }
-
-  async function toggleSwitch(key, label, nextChecked) {
-    const turningOn = nextChecked && key !== "confirm_auto";
-    if (turningOn) {
-      const ok = await confirmDialog({
-        title: `确认开启：${label}`,
-        body: [M16_RISK_TEXT],
-        confirmText: "确认开启",
-        danger: true,
-      });
-      if (!ok) {
-        renderCraft();
-        renderSkill();
-        return;
-      }
-    }
-    const patch = { [key]: nextChecked };
-    if (key === "skill_auto_preset_enabled" && nextChecked) {
-      patch.skill_preset_enabled = true;
-      patch.confirm_auto = true;
-    }
-    await patchM16Settings(patch, turningOn);
-    await refreshAll();
-  }
-
-  function switchRow(key, currentVal) {
-    const labelText = M16_SWITCH_LABELS[key] || key;
-    const cb = el("input", {
-      type: "checkbox",
-      checked: currentVal === true,
-      on: {
-        change: (e) => {
-          const checked = e.currentTarget.checked;
-          ctx.run(e.currentTarget, () => toggleSwitch(key, labelText, checked)).catch((err) => ctx.reportError(err));
-        },
-      },
-    });
-    return el("label", { class: "check" }, cb, el("span", { text: labelText }));
+    return api.post("/m16/skills/presets", body);
   }
 
   function renderCraft() {
+    if (!ctx.connected()) {
+      replace(craftCard, el("h2", { text: "宝石 10 合 1 制作" }), el("p", { class: "muted", text: "连接游戏后自动读取可用宝石配方。" }));
+      return;
+    }
     if (!craftState) {
-      replace(craftCard, el("h2", { text: "宝石 10 合 1 制作" }), el("p", { text: "加载中…" }));
+      replace(
+        craftCard,
+        el("div", { class: "dash-card-head" }, el("h2", { text: "宝石 10 合 1 制作" }), button("重试读取", () => refreshCraft(), { iconName: "refresh", kind: "ghost" })),
+        craftError
+          ? el("p", { class: "banner banner-warn small", text: `读取宝石配方失败：${craftError}` })
+          : el("p", { class: "muted", text: "正在读取宝石配方…" }),
+      );
       return;
     }
     const opts = gemRecipeOptions(craftState.gem_10in1_recipes);
     if (!selectedOutput && opts.length > 0) selectedOutput = opts[0].value;
-    const outSel = select(opts, selectedOutput, (val) => {
-      selectedOutput = val;
-      refreshCraft().catch((err) => ctx.reportError(err));
-    });
+    const outSel = select(
+      opts.length ? opts : [{ value: "", label: "暂无可用配方" }],
+      selectedOutput,
+      (val) => {
+        selectedOutput = val;
+        refreshCraft().catch((err) => ctx.reportError(err));
+      },
+    );
+
     const timesInput = el("input", {
       type: "number",
       min: 1,
       max: 10,
       value: craftTimes,
       on: {
-        change: (e) => {
+        input: (e) => {
           craftTimes = parseIntClamped(e.currentTarget.value, 1, 1, 10);
         },
       },
@@ -153,105 +161,116 @@ export function createM16Sections(ctx, root) {
       min: 0,
       value: craftReserve,
       on: {
-        change: (e) => {
+        input: (e) => {
           craftReserve = Math.max(0, Number(e.currentTarget.value) || 0);
         },
       },
     });
-    const confirmCb = el("input", {
-      type: "checkbox",
-      checked: craftConfirm,
-      on: { change: (e) => { craftConfirm = e.currentTarget.checked; } },
-    });
 
     const plan = craftState.plan;
+    const executable = Boolean(selectedOutput && !craftState.pending && (!plan || plan.executable !== false));
     const planText = plan
       ? plan.executable
-        ? `计划可执行：连续 ${plan.times} 次（每次 1 件，材料 ${plan.material_before} 个，金币 ${plan.gold_before}）`
-        : `当前计划不可执行：${plan.reason || "未知原因"}（背包材料 ${plan.material_before}，金币 ${plan.gold_before}）`
-      : "请选择目标宝石查看计划";
-
-    const submitGate = gemCraftCanSubmit({
-      overview: craftState,
-      selectedOutput,
-      times: craftTimes,
-      confirmChecked: craftConfirm,
-      running,
-    });
+        ? `可制作：最多 ${plan.times} 次（当前材料 ${plan.material_before} 个 · 金币 ${plan.gold_before}）`
+        : `暂时无法制作：${plan.reason || "材料或金币不足"}（材料 ${plan.material_before} · 金币 ${plan.gold_before}）`
+      : "选择目标宝石后自动计算可制作次数";
 
     const children = [
-      el("h2", { text: "宝石 10 合 1 制作" }),
-      el("p", { class: "hint", text: "走游戏原生制作系统（非九槽合成器），仅离线本地角色可用；每次 1 件独立备份与外部数量核验，异常绝不重发。" }),
-      switchRow("gem_recipe_enabled", craftState.enabled),
-      field("目标产出宝石", outSel),
-      el("div", { class: "toolbar" }, field("执行次数（1–10）", timesInput), field("保留金币 reserve_gold", reserveInput)),
-      el("p", { text: `当前金币：${craftState.gold ?? "?"} · ${planText}` }),
-      el("label", { class: "check" }, confirmCb, el("span", { text: "已阅读风险说明并确认本次宝石制作风险（confirm_risk）" })),
+      el(
+        "div",
+        { class: "dash-card-head" },
+        el("h2", { text: "宝石 10 合 1 制作" }),
+        button("刷新", () => refreshCraft().catch((err) => ctx.reportError(err)), { iconName: "refresh", kind: "ghost" }),
+      ),
+      el("p", { class: "muted small", text: "选择目标宝石与次数直接点击制作；自动备份存档，材料或金币不足时自动停止。" }),
+      field("目标宝石", outSel),
+      el("div", { class: "dash-inline-fields" }, field("制作次数（1–10）", timesInput), field("保留金币下限", reserveInput)),
+      el("p", { class: plan?.executable === false ? "banner banner-warn small" : "small", text: `当前金币：${craftState.gold ?? "—"} · ${planText}` }),
     ];
 
     if (craftState.pending) {
       const p = craftState.pending;
       children.push(
-        el("div", { class: "banner error", text: `存在未闭环制作标记：${p.intent_id}（目标 ${p.output_asset}），新制作已冻结。请在游戏内人工核对背包后再清除。` }),
-        button("人工核对已完成，清除 pending 标记", (e) => {
-          ctx.run(e.currentTarget, async () => {
-            const ok = await confirmDialog({
-              title: "确认清除未闭环制作标记？",
-              body: ["请确认已在游戏背包中人工核对本次材料与产出结果。清除后不会重发任何制作请求。"],
-              danger: true,
+        el("div", { class: "banner banner-error small", text: `上次制作结果未确认（${p.output_asset}），请先在游戏背包里看一眼是否成功。` }),
+        button(
+          "已核对背包，解除锁定",
+          (e) => {
+            ctx.run(e.currentTarget, async () => {
+              const ok = await confirmDialog({
+                title: "解除制作保护锁",
+                body: ["请确认已在游戏背包中核对上次材料与产物，解除后不会重发上次请求。"],
+                confirmText: "确认解除",
+                danger: true,
+              });
+              if (!ok) return;
+              const res = await api.post("/m16/craft/pending/clear", { confirm_risk: true, intent_id: p.intent_id });
+              showResult("解除制作锁", res);
+              await refreshCraft();
             });
-            if (!ok) return;
-            const res = await api.post("/m16/craft/pending/clear", { confirm_risk: true, intent_id: p.intent_id });
-            showResult("清除 pending 结果", res);
-            await refreshCraft();
-          }).catch((err) => ctx.reportError(err));
-        }, { kind: "danger" }),
+          },
+          { kind: "danger" },
+        ),
       );
     }
 
     children.push(
-      button("执行宝石 10 合 1（逐件备份与核验）", (e) => {
-        ctx.run(e.currentTarget, async () => {
-          const gate = gemCraftCanSubmit({
-            overview: craftState,
-            selectedOutput,
-            times: craftTimes,
-            confirmChecked: craftConfirm,
-            running,
-          });
-          if (!gate.ok) {
-            toast(gate.reason, "warn");
-            return;
-          }
-          const ok = await confirmDialog({
-            title: "确认执行宝石 10 合 1？",
-            body: [`目标：${selectedOutput}，计划最多执行 ${craftTimes} 次（按实际材料与预算截断）`, M16_RISK_TEXT],
-            confirmText: "执行制作",
-            danger: true,
-          });
-          if (!ok) return;
-          running = true;
-          try {
-            const res = await api.post("/m16/craft/run", {
-              output_asset: selectedOutput,
-              times: craftTimes,
-              reserve_gold: craftReserve,
-              confirm_risk: true,
+      el(
+        "div",
+        { class: "form-actions" },
+        button(
+          running ? "正在制作…" : "立即制作宝石",
+          (e) => {
+            ctx.run(e.currentTarget, async () => {
+              if (!selectedOutput) {
+                toast("请先选择目标宝石。", "warn");
+                return;
+              }
+              const ok = await ensureQuickConsent({
+                actionName: `宝石 10 合 1 制作「${selectedOutput}」×${craftTimes}`,
+                details: ["会消耗对应材料与金币，执行前自动备份本地存档。"],
+              });
+              if (!ok) return;
+              running = true;
+              renderCraft();
+              try {
+                if (!craftState.enabled) {
+                  await patchM16Settings({ gem_recipe_enabled: true }, true);
+                }
+                const res = await api.post("/m16/craft/run", {
+                  output_asset: selectedOutput,
+                  times: craftTimes,
+                  reserve_gold: craftReserve,
+                  confirm_risk: true,
+                });
+                toast("宝石制作执行完成！", "ok");
+                showResult("宝石 10 合 1 制作", res);
+                await refreshCraft();
+              } finally {
+                running = false;
+                renderCraft();
+              }
             });
-            showResult("宝石制作执行结果", res);
-            await refreshCraft();
-          } finally {
-            running = false;
-          }
-        }).catch((err) => ctx.reportError(err));
-      }, { kind: "primary", disabled: !submitGate.ok, title: submitGate.reason }),
+          },
+          { kind: "primary", disabled: running || !executable },
+        ),
+      ),
     );
     replace(craftCard, ...children);
   }
 
   function renderSkill() {
+    if (!ctx.connected()) {
+      replace(skillCard, el("h2", { text: "战斗技能预设" }), el("p", { class: "muted", text: "连接游戏后读取角色技能与当前 4 个技能槽。" }));
+      return;
+    }
     if (!skillState) {
-      replace(skillCard, el("h2", { text: "战斗技能预设" }), el("p", { text: "加载中…" }));
+      replace(
+        skillCard,
+        el("div", { class: "dash-card-head" }, el("h2", { text: "战斗技能预设" }), button("重试读取", () => refreshSkills(), { iconName: "refresh", kind: "ghost" })),
+        skillError
+          ? el("p", { class: "banner banner-warn small", text: `读取技能状态失败：${skillError}` })
+          : el("p", { class: "muted", text: "正在读取技能信息…" }),
+      );
       return;
     }
     const settings = skillState.settings || {};
@@ -259,10 +278,10 @@ export function createM16Sections(ctx, root) {
     const abilities = skillState.abilities || [];
     const curSlots = skillState.current_slots || ["", "", "", ""];
 
-    const abilityOpts = [{ value: "", label: "（保持不变）" }].concat(
+    const abilityOpts = [{ value: "", label: "（保持当前不变）" }].concat(
       abilities.map((a) => ({
         value: a.key,
-        label: `${a.key}（需 Lv${a.level_req}${a.learned ? "·已学" : "·未学"}）`,
+        label: `${a.key}（Lv${a.level_req} · ${a.learned ? "已学" : "未学"}）`,
       })),
     );
 
@@ -270,333 +289,373 @@ export function createM16Sections(ctx, root) {
       selectedPreset = val;
       renderSkill();
     });
-    const skillConfirmCb = el("input", {
+
+    const autoSwitchCb = el("input", {
       type: "checkbox",
-      checked: skillConfirm,
-      on: { change: (e) => { skillConfirm = e.currentTarget.checked; } },
-    });
-
-    // 预设编辑表单（用按钮触发读取各输入值，避免状态漂移）。
-    const nameInput = el("input", { type: "text", value: presetDraft.name });
-    const minLvInput = el("input", { type: "number", min: 1, max: 200, value: presetDraft.min_player_level });
-    const slotSelects = [0, 1, 2, 3].map((i) => select(abilityOpts, presetDraft.slots[i] || ""));
-
-    const presetListEl = el(
-      "div",
-      {},
-      presets.length === 0
-        ? el("p", { class: "hint", text: "尚未配置预设。建议为常用解锁档位各建一套（如 Lv1 / Lv5 / Lv15）。" })
-        : el(
-            "table",
-            { class: "data-table" },
-            el(
-              "thead",
-              el("tr", {}, el("th", { text: "名称" }), el("th", { text: "最低等级" }), el("th", { text: "槽位配置" }), el("th", { text: "操作" })),
-            ),
-            el(
-              "tbody",
-              ...presets.map((p) =>
-                el(
-                  "tr",
-                  {},
-                  el("td", { text: p.name }),
-                  el("td", { text: `Lv${p.min_player_level}` }),
-                  el("td", { text: p.slots.map((s, i) => `${i}:${s || "-"}`).join("  ") }),
-                  el(
-                    "td",
-                    {},
-                    button("编辑", () => {
-                      presetDraft = presetDraftFromConfig(p);
-                      originalPresetName = p.name;
-                      renderSkill();
-                    }),
-                    " ",
-                    button("删除", (e) => {
-                      ctx.run(e.currentTarget, async () => {
-                        const ok = await confirmDialog({
-                          title: `删除预设「${p.name}」？`,
-                          confirmText: "删除",
-                          danger: true,
-                        });
-                        if (!ok) return;
-                        await patchM16Settings({ skill_presets: removePreset(presets, p.name) }, false);
-                        if (originalPresetName === p.name) {
-                          presetDraft = presetDraftFromConfig(null);
-                          originalPresetName = null;
-                        }
-                        await refreshSkills();
-                      }).catch((err) => ctx.reportError(err));
-                    }, { kind: "danger" }),
-                  ),
-                ),
-              ),
-            ),
-          ),
-    );
-
-    const plan = skillState.plan;
-    const planLines = plan
-      ? [
-          `规划结果：${plan.preset || "无"} · 状态：${plan.status}`,
-          ...plan.steps.map((s) => `  槽${s.slot}：${s.previous_key || "空"} → ${s.ability_key}`),
-        ]
-      : ["规划结果：当前技能或角色等级未就绪"];
-
-    const applyGate = skillApplyCanSubmit({
-      overview: skillState,
-      selectedPresetName: selectedPreset,
-      confirmChecked: skillConfirm,
-      running,
-    });
-
-    replace(
-      skillCard,
-      el("h2", { text: "战斗技能预设" }),
-      el("p", {
-        class: "hint",
-        text: `当前角色等级：${skillState.player_level ?? "?"} · 当前 4 槽：${curSlots.map((s, i) => `${i}=${s || "空"}`).join("，")}`,
-      }),
-      el("div", { class: "stack" },
-        switchRow("skill_preset_enabled", settings.skill_preset_enabled),
-        switchRow("skill_auto_preset_enabled", settings.skill_auto_preset_enabled),
-        switchRow("confirm_auto", settings.confirm_auto),
-      ),
-      el("h3", { text: "已配置预设" }),
-      presetListEl,
-      el("h3", { text: originalPresetName ? `编辑预设：${originalPresetName}` : "新建预设" }),
-      el("div", { class: "toolbar" },
-        field("预设名称", nameInput),
-        field("最低角色等级（1–200）", minLvInput),
-      ),
-      el("div", { class: "settings-grid" },
-        ...slotSelects.map((sel, i) => field(`槽位 ${i}`, sel)),
-      ),
-      el("div", { class: "button-row" },
-        button("清空为新建", () => {
-          presetDraft = presetDraftFromConfig(null);
-          originalPresetName = null;
-          renderSkill();
-        }),
-        button(originalPresetName ? "保存修改到预设列表" : "添加预设到列表", (e) => {
-          const draft = {
-            name: nameInput.value,
-            min_player_level: parseIntClamped(minLvInput.value, 1, 1, 200),
-            slots: slotSelects.map((s) => s.value),
-          };
-          const check = validatePresetDraft(draft, presets, originalPresetName);
-          if (!check.ok) {
-            toast(check.errors.join("；"), "warn");
-            return;
-          }
-          const nextList = upsertPreset(presets, draft, originalPresetName);
-          ctx.run(e.currentTarget, async () => {
-            await patchM16Settings({ skill_presets: nextList }, false);
-            presetDraft = presetDraftFromConfig(draft);
-            originalPresetName = String(draft.name).trim();
-            await refreshSkills();
-          }).catch((err) => ctx.reportError(err));
-        }, { kind: "primary" }),
-      ),
-      el("h3", { text: "手动应用与规划预览" }),
-      field("选择要应用的预设", presetSel),
-      el("div", { class: "mono-block", text: planLines.join("\n") }),
-      el("label", { class: "check" }, skillConfirmCb, el("span", { text: "确认本次技能切换风险（confirm_risk）" })),
-      button("立即应用技能预设（逐步备份与回读）", (e) => {
-        ctx.run(e.currentTarget, async () => {
-          const gate = skillApplyCanSubmit({
-            overview: skillState,
-            selectedPresetName: selectedPreset,
-            confirmChecked: skillConfirm,
-            running,
-          });
-          if (!gate.ok) {
-            toast(gate.reason, "warn");
-            return;
-          }
-          const ok = await confirmDialog({
-            title: "确认应用技能预设？",
-            body: [selectedPreset ? `指定预设：${selectedPreset}` : "按当前等级自动选最高可执行预设", M16_RISK_TEXT],
-            confirmText: "应用预设",
-            danger: true,
-          });
-          if (!ok) return;
-          running = true;
-          try {
-            const body = { confirm_risk: true };
-            if (selectedPreset) body.preset_name = selectedPreset;
-            const res = await api.post("/m16/skills/apply", body);
-            showResult("技能预设应用结果", res);
-            await refreshSkills();
-          } finally {
-            running = false;
-          }
-        }).catch((err) => ctx.reportError(err));
-      }, { kind: "primary", disabled: !applyGate.ok, title: applyGate.reason }),
-      el("h3", { text: `技能目录（${abilities.length}）` }),
-      el("p", { class: "hint", text: abilities.map((a) => `${a.key}(Lv${a.level_req},${a.learned ? `已学${a.learned_level}` : "未学"})`).join(" · ") }),
-    );
-  }
-
-  async function refreshMerchant() {
-    try {
-      const q = merchantCurrencyText.trim()
-        ? `?currency_asset=${encodeURIComponent(merchantCurrencyText.trim())}`
-        : "";
-      merchantState = await api.get(`/m16/merchant/overview${q}`);
-      merchantError = "";
-    } catch (err) {
-      merchantError = String(err?.message || err);
-    }
-    renderMerchant();
-  }
-
-  function renderMerchant() {
-    if (!merchantCard.isConnected && !merchantState) {
-      // 初次渲染直接构建
-    }
-    const s = merchantState || { enabled: false, quotes: [], pending: null, budget: null };
-    const currencyInput = el("input", {
-      type: "text",
-      value: merchantCurrencyText,
-      placeholder: "留空 = 金币；填材料资源名 = 该材料/灵魂碎片货币",
-      on: { change: (e) => { merchantCurrencyText = e.currentTarget.value; } },
-    });
-    const reserveInput = el("input", {
-      type: "number", min: 0, value: merchantReserve,
-      on: { change: (e) => { merchantReserve = Math.max(0, Number(e.currentTarget.value) || 0); } },
-    });
-    const countInput = el("input", {
-      type: "number", min: 1, max: 20, value: merchantMaxCount,
-      on: { change: (e) => { merchantMaxCount = parseIntClamped(e.currentTarget.value, 1, 1, 20); } },
-    });
-    const maxPriceInput = el("input", {
-      type: "number", min: 1, max: 10000000, value: merchantMaxPrice,
-      on: { change: (e) => { merchantMaxPrice = Math.max(1, Number(e.currentTarget.value) || 1); } },
-    });
-    const confirmCb = el("input", {
-      type: "checkbox", checked: merchantConfirm,
-      on: { change: (e) => { merchantConfirm = e.currentTarget.checked; } },
-    });
-    const quoteRows = (s.quotes || []).slice(0, 40).map((q) =>
-      el("tr", {},
-        el("td", { text: q.base_item_id }),
-        el("td", { text: q.slot || "-" }),
-        el("td", { text: String(q.price) })),
-    );
-    const gate = merchantRunCanSubmit({
-      overview: s.quotes || merchantState ? { ...s, enabled: s.enabled === true } : null,
-      confirmChecked: merchantConfirm,
-      maxCount: merchantMaxCount,
-      maxUnitPrice: merchantMaxPrice,
-      running,
-    });
-    const swLabel = M16_SWITCH_LABELS.merchant_buy_enabled;
-    const swCb = el("input", {
-      type: "checkbox", checked: s.enabled === true,
+      checked: Boolean(settings.skill_auto_preset_enabled && settings.confirm_auto),
       on: {
         change: (e) => {
           const next = e.currentTarget.checked;
           ctx.run(e.currentTarget, async () => {
             if (next) {
-              const ok = await confirmDialog({
-                title: `确认开启：${swLabel}`,
-                body: [M16_RISK_TEXT],
-                confirmText: "确认开启",
-                danger: true,
+              const ok = await ensureQuickConsent({
+                actionName: "开启按角色等级自动切换战斗技能",
+                details: ["角色升级解锁更高档预设时自动换技能，切换前自动备份存档。"],
               });
-              if (!ok) { renderMerchant(); return; }
+              if (!ok) {
+                renderSkill();
+                return;
+              }
             }
-            await patchM16Settings({ merchant_buy_enabled: next }, next);
-            await refreshMerchant();
-          }).catch((err) => ctx.reportError(err));
+            await patchM16Settings(
+              next
+                ? { skill_preset_enabled: true, skill_auto_preset_enabled: true, confirm_auto: true }
+                : { skill_auto_preset_enabled: false, confirm_auto: false },
+              next,
+            );
+            toast(next ? "已开启按等级自动切换技能。" : "已关闭自动切换技能。", "ok");
+            await refreshSkills();
+          });
         },
       },
     });
-    const children = [
-      el("h2", { text: "神秘商人自动购买（原生单件购买）" }),
+
+    const nameInput = el("input", { type: "text", value: presetDraft.name, placeholder: "例如：15 级刷图套" });
+    const minLvInput = el("input", { type: "number", min: 1, max: 200, value: presetDraft.min_player_level });
+    const slotSelects = [0, 1, 2, 3].map((i) => select(abilityOpts, presetDraft.slots[i] || ""));
+
+    const presetListEl =
+      presets.length === 0
+        ? el("p", { class: "muted small", text: "还没有技能预设，在下方新建一套即可随时一键切换。" })
+        : el(
+            "div",
+            { class: "table-wrap" },
+            el(
+              "table",
+              { class: "table" },
+              el("thead", {}, el("tr", {}, el("th", { text: "预设名称" }), el("th", { text: "解锁等级" }), el("th", { text: "技能配置" }), el("th", { text: "操作" }))),
+              el(
+                "tbody",
+                {},
+                ...presets.map((p) =>
+                  el(
+                    "tr",
+                    {},
+                    el("td", { text: p.name }),
+                    el("td", { text: `Lv ${p.min_player_level}` }),
+                    el("td", { text: p.slots.map((s, i) => `${i + 1}:${s || "—"}`).join("  ") }),
+                    el(
+                      "td",
+                      {},
+                      el(
+                        "div",
+                        { class: "button-row" },
+                        button("应用", (e) => applySkillPreset(e.currentTarget, p.name), { kind: "primary", disabled: running }),
+                        button("编辑", () => {
+                          presetDraft = presetDraftFromConfig(p);
+                          originalPresetName = p.name;
+                          renderSkill();
+                        }),
+                        button(
+                          "删除",
+                          (e) => {
+                            ctx.run(e.currentTarget, async () => {
+                              await patchM16Settings({ skill_presets: removePreset(presets, p.name) }, false);
+                              if (originalPresetName === p.name) {
+                                presetDraft = presetDraftFromConfig(null);
+                                originalPresetName = null;
+                              }
+                              toast(`已删除预设「${p.name}」。`, "ok");
+                              await refreshSkills();
+                            });
+                          },
+                          { kind: "danger-ghost" },
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+    async function applySkillPreset(btnNode, targetName) {
+      const ok = await ensureQuickConsent({
+        actionName: targetName ? `切换到技能预设「${targetName}」` : "按当前等级自动应用最高技能预设",
+        details: ["将修改当前 4 个战斗技能槽，修改前自动备份存档。"],
+      });
+      if (!ok) return;
+      await ctx.run(btnNode, async () => {
+        running = true;
+        renderSkill();
+        try {
+          if (!settings.skill_preset_enabled) {
+            await patchM16Settings({ skill_preset_enabled: true }, true);
+          }
+          const body = { confirm_risk: true };
+          if (targetName) body.preset_name = targetName;
+          const res = await api.post("/m16/skills/apply", body);
+          toast("战斗技能预设已应用！", "ok");
+          showResult("战斗技能切换", res);
+          await refreshSkills();
+        } finally {
+          running = false;
+          renderSkill();
+        }
+      });
+    }
+
+    replace(
+      skillCard,
+      el(
+        "div",
+        { class: "dash-card-head" },
+        el("h2", { text: "战斗技能预设" }),
+        button("刷新", () => refreshSkills().catch((err) => ctx.reportError(err)), { iconName: "refresh", kind: "ghost" }),
+      ),
       el("p", {
-        class: "hint",
-        text: "仅本地离线角色；只购买物品字典中确定的基础商品（不调用随机十连赌博分支）。严格核对当前货币上下文（qtx），花材料货币时若当前商店货币不符直接拒绝，绝不退而错扣金币。逐件备份、核验与 pending 防重。",
+        class: "muted small",
+        text: `当前等级 Lv ${skillState.player_level ?? "?"} · 当前技能槽：${curSlots.map((s, i) => `槽${i + 1}=${s || "空"}`).join("  ")}`,
       }),
-      el("label", { class: "check" }, swCb, el("span", { text: swLabel })),
-      el("div", { class: "toolbar" },
-        field("货币资源名（可空）", currencyInput),
-        field("保留货币 reserve_amount", reserveInput),
-        field("最大件数（1–20）", countInput),
+      el("label", { class: "check" }, autoSwitchCb, el("span", { text: "角色升级时按预设自动切换技能" })),
+      presetListEl,
+      presets.length > 0
+        ? el(
+            "div",
+            { class: "toolbar" },
+            field("快速应用", presetSel),
+            button("一键应用选中预设", (e) => applySkillPreset(e.currentTarget, selectedPreset), {
+              kind: "primary",
+              disabled: running || !skillState.book_ready,
+            }),
+          )
+        : null,
+      el(
+        "details",
+        { class: "advanced-fold", open: presets.length === 0 || Boolean(originalPresetName) },
+        el("summary", { text: originalPresetName ? `编辑预设：${originalPresetName}` : "新建技能预设" }),
+        el("div", { class: "dash-inline-fields" }, field("预设名称", nameInput), field("最低生效等级", minLvInput)),
+        el("div", { class: "dash-inline-fields" }, ...slotSelects.map((sel, i) => field(`技能槽 ${i + 1}`, sel))),
+        el(
+          "div",
+          { class: "button-row" },
+          button(
+            originalPresetName ? "保存预设修改" : "保存为新预设",
+            (e) => {
+              const draft = {
+                name: nameInput.value,
+                min_player_level: parseIntClamped(minLvInput.value, 1, 1, 200),
+                slots: slotSelects.map((s) => s.value),
+              };
+              const check = validatePresetDraft(draft, presets, originalPresetName);
+              if (!check.ok) {
+                toast(check.errors.join("；"), "warn");
+                return;
+              }
+              const nextList = upsertPreset(presets, draft, originalPresetName);
+              ctx.run(e.currentTarget, async () => {
+                await patchM16Settings({ skill_presets: nextList }, false);
+                presetDraft = presetDraftFromConfig(null);
+                originalPresetName = null;
+                toast("技能预设已保存！", "ok");
+                await refreshSkills();
+              });
+            },
+            { kind: "primary" },
+          ),
+          originalPresetName
+            ? button("取消编辑", () => {
+                presetDraft = presetDraftFromConfig(null);
+                originalPresetName = null;
+                renderSkill();
+              })
+            : null,
+        ),
+      ),
+    );
+  }
+
+  function renderMerchant() {
+    if (!ctx.connected()) {
+      replace(merchantCard, el("h2", { text: "神秘商人自动购买" }), el("p", { class: "muted", text: "连接游戏后自动读取商人报价并支持一键购买（支持在线与本地角色）。" }));
+      return;
+    }
+    const s = merchantState || { enabled: false, quotes: [], pending: null, budget: null };
+    const currencyInput = el("input", {
+      type: "text",
+      value: merchantCurrencyText,
+      placeholder: "留空 = 花金币；填材料名 = 花对应碎片/材料",
+      on: { input: (e) => { merchantCurrencyText = e.currentTarget.value; } },
+    });
+    const reserveInput = el("input", {
+      type: "number",
+      min: 0,
+      value: merchantReserve,
+      on: { input: (e) => { merchantReserve = Math.max(0, Number(e.currentTarget.value) || 0); } },
+    });
+    const countInput = el("input", {
+      type: "number",
+      min: 1,
+      max: 20,
+      value: merchantMaxCount,
+      on: { input: (e) => { merchantMaxCount = parseIntClamped(e.currentTarget.value, 1, 1, 20); } },
+    });
+    const maxPriceInput = el("input", {
+      type: "number",
+      min: 1,
+      max: 10000000,
+      value: merchantMaxPrice,
+      on: { input: (e) => { merchantMaxPrice = Math.max(1, Number(e.currentTarget.value) || 1); } },
+    });
+
+    const quoteRows = (s.quotes || []).slice(0, 40).map((q) =>
+      el("tr", {}, el("td", { text: q.base_item_id }), el("td", { text: q.slot || "—" }), el("td", { text: String(q.price) })),
+    );
+    const hasAffordable = (s.quotes || []).some((q) => Number(q.price) > 0 && Number(q.price) <= merchantMaxPrice);
+
+    const children = [
+      el(
+        "div",
+        { class: "dash-card-head" },
+        el("h2", { text: "神秘商人自动购买" }),
+        button("刷新报价与预算", (e) => ctx.run(e.currentTarget, refreshMerchant), { iconName: "refresh", kind: "ghost" }),
+      ),
+      el("p", { class: "muted small", text: "支持本地与已开启写入权限的在线角色。逐件备份并核对货币类型，绝不花错金币。" }),
+      el(
+        "div",
+        { class: "dash-inline-fields" },
+        field("使用货币（留空=金币）", currencyInput),
+        field("保留余额下限", reserveInput),
+        field("最多购买件数", countInput),
         field("单价上限", maxPriceInput),
       ),
-      button("拉取最新报价与预算", (e) => {
-        ctx.run(e.currentTarget, () => refreshMerchant()).catch((err) => ctx.reportError(err));
+      el("p", {
+        class: merchantError ? "banner banner-warn small" : "small",
+        text: merchantError ? `读取报价提示：${merchantError}` : `当前可用货币余额：${s.budget ?? "—"} · 当前可买报价 ${quoteRows.length} 项`,
       }),
-      el("p", { class: merchantError ? "error" : "hint", text: merchantError ? `报价读取提示：${merchantError}` : `当前可用预算货币量：${s.budget ?? "?"}` }),
     ];
+
     if (s.pending) {
       const p = s.pending;
       children.push(
-        el("div", { class: "banner error", text: `存在未闭环购买标记：${p.intent_id}（${p.base_item_id}），新购买已冻结。请在游戏内核对后清除。` }),
-        button("人工核对完成，清除购买 pending", (e) => {
-          ctx.run(e.currentTarget, async () => {
-            const ok = await confirmDialog({ title: "确认清除购买 pending？", confirmText: "清除", danger: true });
-            if (!ok) return;
-            await api.post("/m16/merchant/pending/clear", { confirm_risk: true, intent_id: p.intent_id });
-            await refreshMerchant();
-          }).catch((err) => ctx.reportError(err));
-        }, { kind: "danger" }),
+        el("div", { class: "banner banner-error small", text: `上次购买结果未确认（${p.base_item_id}），请先在游戏内检查背包与货币。` }),
+        button(
+          "已核对，解除购买锁",
+          (e) => {
+            ctx.run(e.currentTarget, async () => {
+              const ok = await confirmDialog({
+                title: "解除购买保护锁",
+                body: ["请确认已在游戏内核对上次购买结果，解除后不会重发。"],
+                confirmText: "确认解除",
+                danger: true,
+              });
+              if (!ok) return;
+              await api.post("/m16/merchant/pending/clear", { confirm_risk: true, intent_id: p.intent_id });
+              await refreshMerchant();
+            });
+          },
+          { kind: "danger" },
+        ),
       );
     }
+
     children.push(
-      el("table", { class: "data-table" },
-        el("thead", el("tr", {}, el("th", { text: "商品 asset" }), el("th", { text: "部位" }), el("th", { text: "报价" }))),
-        el("tbody", ...quoteRows)),
-      el("label", { class: "check" }, confirmCb, el("span", { text: "确认本次神秘商人购买风险（confirm_risk）" })),
-      button("执行自动购买（逐件备份与核验）", (e) => {
-        ctx.run(e.currentTarget, async () => {
-          const liveGate = merchantRunCanSubmit({
-            overview: merchantState,
-            confirmChecked: merchantConfirm,
-            maxCount: merchantMaxCount,
-            maxUnitPrice: merchantMaxPrice,
-            running,
-          });
-          if (!liveGate.ok) { toast(liveGate.reason, "warn"); return; }
-          const ok = await confirmDialog({
-            title: "确认执行神秘商人自动购买？",
-            body: [`币种：${merchantCurrencyText.trim() || "金币"}，最多 ${merchantMaxCount} 件（按保留线与预算截断）`, M16_RISK_TEXT],
-            confirmText: "执行购买",
-            danger: true,
-          });
-          if (!ok) return;
-          running = true;
-          try {
-            const body = {
-              currency_asset: merchantCurrencyText.trim() || null,
-              reserve_amount: merchantReserve,
-              max_count: merchantMaxCount,
-              max_unit_price: merchantMaxPrice,
-              confirm_risk: true,
-            };
-            const res = await api.post("/m16/merchant/run", body);
-            showResult("神秘商人自动购买结果", res);
-            await refreshMerchant();
-          } finally {
-            running = false;
-          }
-        }).catch((err) => ctx.reportError(err));
-      }, { kind: "primary", disabled: !gate.ok, title: gate.reason }),
+      quoteRows.length
+        ? el(
+            "div",
+            { class: "table-wrap" },
+            el(
+              "table",
+              { class: "table" },
+              el("thead", {}, el("tr", {}, el("th", { text: "商品" }), el("th", { text: "部位" }), el("th", { text: "价格" }))),
+              el("tbody", {}, ...quoteRows),
+            ),
+          )
+        : el("p", { class: "muted small", text: "暂未读取到报价，请打开游戏内神秘商人界面后点右上角「刷新报价」。" }),
+      el(
+        "div",
+        { class: "form-actions" },
+        button(
+          running ? "正在购买…" : "一键自动购买",
+          (e) => {
+            ctx.run(e.currentTarget, async () => {
+              const ok = await ensureQuickConsent({
+                actionName: `神秘商人自动购买（最多 ${merchantMaxCount} 件）`,
+                details: [`币种：${merchantCurrencyText.trim() || "金币"}，单价上限 ${merchantMaxPrice}，逐件自动备份。`],
+              });
+              if (!ok) return;
+              running = true;
+              renderMerchant();
+              try {
+                if (!s.enabled) {
+                  await patchM16Settings({ merchant_buy_enabled: true }, true);
+                }
+                const res = await api.post("/m16/merchant/run", {
+                  currency_asset: merchantCurrencyText.trim() || null,
+                  reserve_amount: merchantReserve,
+                  max_count: merchantMaxCount,
+                  max_unit_price: merchantMaxPrice,
+                  confirm_risk: true,
+                });
+                toast("神秘商人购买执行完成！", "ok");
+                showResult("神秘商人购买", res);
+                await refreshMerchant();
+              } finally {
+                running = false;
+                renderMerchant();
+              }
+            });
+          },
+          { kind: "primary", disabled: running || Boolean(s.pending) || !hasAffordable },
+        ),
+      ),
     );
     replace(merchantCard, ...children);
   }
 
+  let lastConnectedPid = null;
+  ctx.onChange((change) => {
+    if (change === "state") {
+      if (ctx.connected()) {
+        const pid = ctx.store?.state?.game?.pid ?? "connected";
+        if (lastConnectedPid !== pid) {
+          lastConnectedPid = pid;
+          if (mount) refreshAll();
+        }
+      } else {
+        lastConnectedPid = null;
+        craftState = null;
+        skillState = null;
+        merchantState = null;
+        renderCraft();
+        renderSkill();
+        renderMerchant();
+      }
+    }
+  });
+
   renderCraft();
   renderSkill();
   renderMerchant();
+  if (mount && ctx.connected()) {
+    lastConnectedPid = ctx.store?.state?.game?.pid ?? "connected";
+    refreshAll();
+  }
 
   return {
+    refreshCraft, refreshSkills, refreshMerchant,
     refresh() {
       return refreshAll();
     },
     get lastResult() {
       return lastResult;
+    },
+    sections: {
+      banner: m16Banner,
+      craftCard,
+      skillCard,
+      merchantCard,
+      resultBox: resultHost,
     },
   };
 }

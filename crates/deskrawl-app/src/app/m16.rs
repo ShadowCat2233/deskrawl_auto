@@ -35,7 +35,7 @@ use deskrawl_store::DocumentKind;
 use super::{App, lock};
 
 /// M16 写操作风险确认文案。
-pub const M16_RISK_TEXT: &str = "宝石制作会永久消耗背包内材料与金币（产出不可还原），技能切换会改变当前战斗技能槽；每次真实写入前会自动完整备份存档目录";
+pub const M16_RISK_TEXT: &str = "宝石制作会永久消耗背包内材料与金币（产出不可还原），技能切换会改变当前战斗技能槽，神秘商人购买会永久扣除对应货币；每次真实写入前会自动完整备份存档目录";
 const M16_PENDING_SCHEMA: u32 = 1;
 const M16_CLAIM_TIMEOUT: Duration = Duration::from_secs(5);
 const M16_DONE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -114,6 +114,20 @@ fn send_cmd(
         deadline_ms: monotonic_ms.saturating_add(M16_DONE_TIMEOUT.as_millis() as u64),
     };
     session.send(&req, M16_CLAIM_TIMEOUT, M16_DONE_TIMEOUT)
+}
+
+fn watcher_backoff_secs(consecutive_failures: &mut u32) -> u64 {
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    let exp = (*consecutive_failures).saturating_sub(1).min(5);
+    30u64.saturating_mul(1u64 << exp).min(900)
+}
+
+fn blind_box_slot(asset: &str) -> Option<&str> {
+    match asset.strip_prefix("Random")? {
+        slot @ ("Helm" | "Chest" | "Belt" | "Boots" | "Necklace" | "Pants" | "Ring" | "Gloves"
+        | "Shoulder" | "Weapon") => Some(slot),
+        _ => None,
+    }
 }
 
 fn outcome_tag(outcome: ProtoOutcome) -> String {
@@ -235,15 +249,16 @@ impl App {
         }
     }
 
-    /// M16 写操作运行时门禁（在 M14 通用门禁基础上额外强制本地离线角色）。
+    /// M16 写操作运行时门禁（在 M14 通用门禁基础上检查在线角色写入权限）。
     pub(super) fn m16_runtime_gates(&self) -> Result<Value, String> {
         let gates = self.m14_runtime_gates(true)?;
         let save = self
             .backend
             .save_state()
             .map_err(|e| format!("读取存档状态失败：{e}"))?;
-        if save.online {
-            return Err("当前是在线角色，M16 制作与技能预设默认仅允许本地离线角色写入".to_owned());
+        let allow_online = self.inner().settings.writes.allow_online;
+        if save.online && !allow_online {
+            return Err("当前是在线角色，请先在顶部或设置中开启「允许对在线角色操作」".to_owned());
         }
         Ok(gates)
     }
@@ -319,12 +334,21 @@ impl App {
             let armed_ok = match cache.session.as_mut() {
                 Some(s) => matches!(
                     send_cmd(s.as_mut(), &ready.adapter_id, now, ExecCommand::ArmM16(arm_payload)),
-                    Ok(SendOutcome::Responded(ref r)) if r.outcome == ProtoOutcome::Ok
+                    Ok(SendOutcome::Responded(ref r))
+                        if r.outcome == ProtoOutcome::Ok && r.m16_armed
                 ),
                 None => false,
             };
             if !armed_ok {
                 cache.m16_armed = false;
+                if cache.session.as_deref().is_some_and(|s| !s.is_healthy()) {
+                    cache.managed_armed = false;
+                    cache.m14_armed = false;
+                    cache.key = None;
+                    if let Some(old) = cache.session.take() {
+                        let _ = old.close();
+                    }
+                }
                 return Err(AppError::Game(
                     "ArmM16 被组件拒绝或超时，未执行 M16 业务命令".to_owned(),
                 ));
@@ -333,11 +357,23 @@ impl App {
         }
 
         let adapter_id = ready.adapter_id.clone();
-        let session = cache
-            .session
-            .as_deref_mut()
-            .ok_or_else(|| AppError::Internal("M16 会话状态异常缺失".to_owned()))?;
-        f(session, &adapter_id)
+        let result = {
+            let session = cache
+                .session
+                .as_deref_mut()
+                .ok_or_else(|| AppError::Internal("M16 会话状态异常缺失".to_owned()))?;
+            f(session, &adapter_id)
+        };
+        if cache.session.as_deref().is_some_and(|s| !s.is_healthy()) {
+            cache.managed_armed = false;
+            cache.m14_armed = false;
+            cache.m16_armed = false;
+            cache.key = None;
+            if let Some(old) = cache.session.take() {
+                let _ = old.close();
+            }
+        }
+        result
     }
 
     fn m16_query(&self, kind: M16QueryKind, offset: u32, limit: u32) -> Result<Value, AppError> {
@@ -410,22 +446,37 @@ impl App {
         Ok((ready && r2, abilities, slots, slots_ready))
     }
 
-    fn inventory_counts_map(&self) -> Result<BTreeMap<String, i64>, AppError> {
+    fn inventory_totals(
+        &self,
+        target: Option<(i64, i64)>,
+    ) -> Result<(BTreeMap<String, i64>, i64, i64), AppError> {
         let snap = self.backend.snapshot()?;
         let mut map = BTreeMap::new();
+        let mut occupied = 0i64;
+        let mut matching = 0;
         for c in &snap.containers {
             if c.kind != ContainerKind::Inventory {
                 continue;
             }
             for s in &c.slots {
-                if let Some(item) = &s.item
-                    && let Some(asset) = &item.asset
-                {
-                    *map.entry(asset.clone()).or_insert(0) += i64::from(s.count.max(0));
+                if let Some(item) = &s.item {
+                    occupied += 1;
+                    if s.count > 0
+                        && target == Some((i64::from(item.item_type), i64::from(item.equip_slot)))
+                    {
+                        matching += 1;
+                    }
+                    if let Some(asset) = &item.asset {
+                        *map.entry(asset.clone()).or_insert(0) += i64::from(s.count.max(0));
+                    }
                 }
             }
         }
-        Ok(map)
+        Ok((map, occupied, matching))
+    }
+
+    fn inventory_counts_map(&self) -> Result<BTreeMap<String, i64>, AppError> {
+        self.inventory_totals(None).map(|(map, _, _)| map)
     }
 
     /// `GET /api/v1/m16/craft/recipes`：只读配方列表 + 目标计划预览。
@@ -562,30 +613,32 @@ impl App {
         if let Some(expected) = expected_revision {
             check_revision(self.store(), DocumentKind::Settings, expected)?;
         }
-        if self.m16_load_craft_pending()?.is_some() {
-            return Err(AppError::Conflict(
-                "存在未闭环的宝石制作标记（m16-craft-pending.json），拒绝叠加新制作；请先核验/清除残留 pending"
-                    .to_owned(),
-            ));
-        }
-        self.m16_runtime_gates().map_err(AppError::InvalidRequest)?;
-        // 严格保证“首次备份在装钩子/开会话之前”：备份失败则 0 会话、0 业务命令、0 pending。
-        let pre_backup = self.m14_backup("m16_craft_precheck")?;
-        let recipes = self.fetch_craft_recipes_all()?;
-
+        // 在任何 pending 校验、运行时门禁、查询与备份前占用操作槽，消除 TOCTOU 竞态。
         let op = self.begin("executor")?;
         let mut guard = M16OpGuard {
             app: self,
             id: op.id.clone(),
             finished: false,
         };
-        let result = self.run_craft_inner(
-            output_asset,
-            times,
-            reserve_gold,
-            &recipes,
-            Some(pre_backup),
-        );
+        let result = (|| {
+            if self.m16_load_craft_pending()?.is_some() {
+                return Err(AppError::Conflict(
+                    "存在未闭环的宝石制作标记（m16-craft-pending.json），拒绝叠加新制作；请先核验/清除残留 pending"
+                        .to_owned(),
+                ));
+            }
+            self.m16_runtime_gates().map_err(AppError::InvalidRequest)?;
+            // 严格保证“首次备份在装钩子/开会话之前”：备份失败则 0 会话、0 业务命令、0 pending。
+            let pre_backup = self.m14_backup("m16_craft_precheck")?;
+            let recipes = self.fetch_craft_recipes_all()?;
+            self.run_craft_inner(
+                output_asset,
+                times,
+                reserve_gold,
+                &recipes,
+                Some(pre_backup),
+            )
+        })();
         guard.finished = true;
         match &result {
             Ok(v) => self.finish(&guard.id, Ok(format!("M16 宝石制作：{}", v["status"]))),
@@ -731,6 +784,15 @@ impl App {
                 }
                 other => {
                     // 非 Ok / Refused / Unknown / TimedOut / Err：绝不重发，仅用外部快照核验。
+                    // 已领取的命令可能延迟生效，快照无变化不能证明未执行。
+                    let rejected = match &other {
+                        Ok(Ok(SendOutcome::NotClaimed)) => true,
+                        Ok(Ok(SendOutcome::Responded(r))) => matches!(
+                            r.outcome,
+                            ProtoOutcome::NotStarted | ProtoOutcome::Refused(_)
+                        ),
+                        _ => false,
+                    };
                     let send_label = match &other {
                         Ok(Ok(SendOutcome::Responded(r))) => outcome_tag(r.outcome),
                         Ok(Ok(SendOutcome::TimedOut)) => "timed_out".to_owned(),
@@ -747,7 +809,7 @@ impl App {
                             outcome_state = 1;
                             break;
                         }
-                        if not_applied {
+                        if rejected && not_applied {
                             outcome_state = 2;
                             break;
                         }
@@ -887,7 +949,40 @@ impl App {
                     .to_owned(),
             ));
         }
-        if confirm_risk {
+        let risky_transitions = [
+            (
+                "gem_recipe_enabled",
+                old.gem_recipe_enabled,
+                next.gem_recipe_enabled,
+            ),
+            (
+                "merchant_buy_enabled",
+                old.merchant_buy_enabled,
+                next.merchant_buy_enabled,
+            ),
+            (
+                "skill_preset_enabled",
+                old.skill_preset_enabled,
+                next.skill_preset_enabled,
+            ),
+            (
+                "skill_auto_preset_enabled",
+                old.skill_auto_preset_enabled,
+                next.skill_auto_preset_enabled,
+            ),
+        ];
+        let newly_enabled: Vec<&str> = risky_transitions
+            .iter()
+            .filter(|(_, o, n)| !*o && *n)
+            .map(|(name, _, _)| *name)
+            .collect();
+        if !newly_enabled.is_empty() && !confirm_risk {
+            return Err(AppError::InvalidRequest(format!(
+                "开启 {} 需要 confirm_risk: true：{M16_RISK_TEXT}",
+                newly_enabled.join(", ")
+            )));
+        }
+        if confirm_risk && !newly_enabled.is_empty() {
             next.risk_confirmed_at = Some(deskrawl_adapt::time::now_rfc3339());
         }
         let to_store = next.clone();
@@ -899,7 +994,7 @@ impl App {
             "m16",
             "skill_preset_settings_updated",
             "更新 M16 技能预设设置".to_owned(),
-            json!({}),
+            json!({ "newly_enabled": newly_enabled }),
         );
         Ok(json!({ "settings": next, "revision": revision }))
     }
@@ -927,21 +1022,23 @@ impl App {
                 "自动切换未同时满足 skill_auto_preset_enabled 与 confirm_auto".to_owned(),
             ));
         }
-        self.m16_runtime_gates().map_err(AppError::InvalidRequest)?;
-        // 首次备份先于开会话/装钩子；若仅预览无差异槽，预检备份无副作用。
-        let pre_backup = self.m14_backup("m16_skill_precheck")?;
+        if let Some(name) = preset_name.as_deref()
+            && !m16_cfg.skill_presets.iter().any(|p| p.name == name)
+        {
+            return Err(AppError::NotFound(format!("技能预设不存在：{name}")));
+        }
+        // 在门禁与执行前立即占用操作槽，防止与后台 watcher 或并发手动点击竞争。
         let op = self.begin("executor")?;
         let mut guard = M16OpGuard {
             app: self,
             id: op.id.clone(),
             finished: false,
         };
-        let result = self.run_skill_preset_inner(
-            &m16_cfg,
-            preset_name.as_deref(),
-            is_auto,
-            Some(pre_backup),
-        );
+        let result = (|| {
+            self.m16_runtime_gates().map_err(AppError::InvalidRequest)?;
+            // 仅在真正准备写入差异槽时才执行独立备份，避免 preset 不存在或 already_active 刷爆备份。
+            self.run_skill_preset_inner(&m16_cfg, preset_name.as_deref(), is_auto, None)
+        })();
         guard.finished = true;
         match &result {
             Ok(v) => self.finish(&guard.id, Ok(format!("M16 技能预设：{}", v["status"]))),
@@ -1105,9 +1202,12 @@ impl App {
     }
 
     /// 后台“按解锁等级自动切换技能”任务：默认关闭，需同时开启 `skill_auto_preset_enabled` 与 `confirm_auto`。
+    /// 失败时记录 `m16` 日志并按指数退避冷却（30s → 60s → 120s → ... → 上限 15 分钟），避免反复备份与重试风暴。
     pub fn spawn_skill_preset_watcher(self: &Arc<Self>) {
         let app = Arc::clone(self);
         tokio::spawn(async move {
+            let mut consecutive_failures = 0u32;
+            let mut backoff_until: Option<std::time::Instant> = None;
             loop {
                 tokio::select! {
                     () = app.shutdown.triggered() => break,
@@ -1117,8 +1217,15 @@ impl App {
                     let s = &app.inner().settings.m16;
                     s.skill_auto_preset_enabled && s.confirm_auto && s.skill_preset_enabled
                 };
-                if !enabled
-                    || app.connected_session().is_none()
+                if !enabled {
+                    consecutive_failures = 0;
+                    backoff_until = None;
+                    continue;
+                }
+                if backoff_until.is_some_and(|until| std::time::Instant::now() < until) {
+                    continue;
+                }
+                if app.connected_session().is_none()
                     || app.require_idle().is_err()
                     || lock(&app.managed).machine().state.status.is_active()
                 {
@@ -1127,29 +1234,103 @@ impl App {
                 let app2 = Arc::clone(&app);
                 let res = tokio::task::spawn_blocking(move || {
                     if app2.m16_runtime_gates().is_err() {
-                        return None;
+                        return Ok(None);
                     }
-                    match app2.m16_skills_overview() {
-                        Ok(v) => {
-                            let plan = v.get("plan")?;
-                            let preset = plan.get("preset")?.as_str()?.to_owned();
-                            if plan.get("status")?.as_str()? != "planned" {
-                                return None;
-                            }
-                            Some((preset, v))
-                        }
-                        Err(_) => None,
+                    let v = app2.m16_skills_overview()?;
+                    let Some(plan) = v.get("plan") else {
+                        return Ok(None);
+                    };
+                    if plan.get("status").and_then(Value::as_str) != Some("planned") {
+                        return Ok(None);
                     }
+                    let preset = plan
+                        .get("preset")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    Ok::<_, AppError>(preset)
                 })
                 .await;
-                let Ok(Some((preset, _))) = res else {
-                    continue;
+                let preset = match res {
+                    Ok(Ok(Some(p))) => p,
+                    Ok(Ok(None)) => {
+                        consecutive_failures = 0;
+                        backoff_until = None;
+                        continue;
+                    }
+                    Ok(Err(e)) => {
+                        let secs = watcher_backoff_secs(&mut consecutive_failures);
+                        backoff_until = Some(std::time::Instant::now() + Duration::from_secs(secs));
+                        app.log(
+                            "m16",
+                            "auto_skill_preset_failed",
+                            format!("后台技能预设规划失败，将在 {secs} 秒后重试：{e}"),
+                            json!({ "consecutive_failures": consecutive_failures, "backoff_secs": secs }),
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        let secs = watcher_backoff_secs(&mut consecutive_failures);
+                        backoff_until = Some(std::time::Instant::now() + Duration::from_secs(secs));
+                        app.log(
+                            "m16",
+                            "auto_skill_preset_failed",
+                            format!("后台技能预设监控任务异常，将在 {secs} 秒后重试：{e}"),
+                            json!({ "consecutive_failures": consecutive_failures, "backoff_secs": secs }),
+                        );
+                        continue;
+                    }
                 };
                 let app3 = Arc::clone(&app);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = app3.m16_skills_apply(Some(preset), true, true);
+                let apply_res = tokio::task::spawn_blocking(move || {
+                    app3.m16_skills_apply(Some(preset), true, true)
                 })
                 .await;
+                match apply_res {
+                    Ok(Ok(v))
+                        if matches!(
+                            v.get("status").and_then(Value::as_str),
+                            Some("completed" | "already_active")
+                        ) =>
+                    {
+                        consecutive_failures = 0;
+                        backoff_until = None;
+                    }
+                    Ok(Ok(v)) => {
+                        let status = v
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        let secs = watcher_backoff_secs(&mut consecutive_failures);
+                        backoff_until = Some(std::time::Instant::now() + Duration::from_secs(secs));
+                        app.log(
+                            "m16",
+                            "auto_skill_preset_failed",
+                            format!("后台自动切换技能预设未完全成功（{status}），将在 {secs} 秒后重试"),
+                            json!({ "status": status, "consecutive_failures": consecutive_failures, "backoff_secs": secs }),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let secs = watcher_backoff_secs(&mut consecutive_failures);
+                        backoff_until = Some(std::time::Instant::now() + Duration::from_secs(secs));
+                        app.log(
+                            "m16",
+                            "auto_skill_preset_failed",
+                            format!("后台自动切换技能预设失败，将在 {secs} 秒后重试：{e}"),
+                            json!({ "consecutive_failures": consecutive_failures, "backoff_secs": secs }),
+                        );
+                    }
+                    Err(e) => {
+                        let secs = watcher_backoff_secs(&mut consecutive_failures);
+                        backoff_until = Some(std::time::Instant::now() + Duration::from_secs(secs));
+                        app.log(
+                            "m16",
+                            "auto_skill_preset_failed",
+                            format!("后台自动切换技能预设任务异常，将在 {secs} 秒后重试：{e}"),
+                            json!({ "consecutive_failures": consecutive_failures, "backoff_secs": secs }),
+                        );
+                    }
+                }
             }
         });
     }
@@ -1176,6 +1357,9 @@ pub struct M16MerchantPendingRecord {
     /// 购买前背包非空格子数（盲盒产出为随机装备而非模板资源名本身，需按背包占格增量核验）。
     #[serde(default)]
     pub occupied_before: i64,
+    /// 盲盒对应的装备类型、部位和购买前该部位格数。
+    #[serde(default)]
+    pub equipment_before: Option<(i64, i64, i64)>,
     /// 发起时间（Unix 毫秒）。
     pub started_at_ms: u64,
 }
@@ -1271,7 +1455,11 @@ impl App {
         }
     }
 
-    fn merchant_currency_total(&self, currency_asset: Option<&str>) -> Result<i64, AppError> {
+    fn merchant_currency_total_with_counts(
+        &self,
+        currency_asset: Option<&str>,
+        counts: &BTreeMap<String, i64>,
+    ) -> Result<i64, AppError> {
         match currency_asset {
             None => self
                 .backend
@@ -1284,13 +1472,17 @@ impl App {
                 if let Some(n) = self.backend.inventory_material_count(asset)? {
                     return Ok(n.max(0));
                 }
-                Ok(self
-                    .inventory_counts_map()?
-                    .get(asset)
-                    .copied()
-                    .unwrap_or(0))
+                Ok(counts.get(asset).copied().unwrap_or(0))
             }
         }
+    }
+
+    fn merchant_currency_total(&self, currency_asset: Option<&str>) -> Result<i64, AppError> {
+        let counts = match currency_asset {
+            Some(_) => self.inventory_counts_map()?,
+            None => BTreeMap::new(),
+        };
+        self.merchant_currency_total_with_counts(currency_asset, &counts)
     }
 
     fn parse_merchant_quotes_value(
@@ -1334,30 +1526,17 @@ impl App {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            if items.is_empty() {
+            let got = items.len();
+            if got == 0 {
                 break;
             }
             out.extend(items);
-            offset = offset.saturating_add(32);
-            if u64::from(offset) >= total || offset > 4096 {
+            offset = offset.saturating_add(got as u32);
+            if got < 32 || u64::from(offset) >= total || offset > 4096 {
                 break;
             }
         }
         Ok(out)
-    }
-
-    fn inventory_occupied_slots(&self) -> i64 {
-        self.backend
-            .snapshot()
-            .ok()
-            .map(|snap| {
-                snap.containers
-                    .into_iter()
-                    .filter(|c| c.kind == ContainerKind::Inventory)
-                    .map(|inv| inv.slots.iter().filter(|s| s.item.is_some()).count() as i64)
-                    .sum()
-            })
-            .unwrap_or(0)
     }
 
     fn live_merchant_quotes(
@@ -1366,43 +1545,43 @@ impl App {
     ) -> Result<Vec<MerchantBuyQuote>, AppError> {
         // 1. 优先从 M16 `MerchantShops` 读取当前场景 NPC 商店商品（离线神秘商人 10 部位盲盒在
         //    `DialogueInteractable.MerchantStock` 中，云端 `SaveSystem.oyh` 离线恒空）。
-        if let Ok(rows) = self.m16_merchant_shop_rows() {
-            let mut out = Vec::new();
-            let mut seen = std::collections::BTreeSet::new();
-            for r in rows {
-                let row_cur = r.get("currency_asset").and_then(Value::as_str);
-                if row_cur != currency_asset {
-                    continue;
-                }
-                let base = r
-                    .get("base_item_id")
+        //    查询错误必须向上透传，绝不静默吞掉后回退到跨币种来源。
+        let rows = self.m16_merchant_shop_rows()?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for r in rows {
+            let row_cur = r.get("currency_asset").and_then(Value::as_str);
+            if row_cur != currency_asset {
+                continue;
+            }
+            let base = r
+                .get("base_item_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let price = r.get("price").and_then(Value::as_i64).unwrap_or(0);
+            if base.is_empty() || price <= 0 {
+                continue;
+            }
+            // 场景中可能存在多个同商品 NPC 实例，报价列表按 (商品, 单价) 去重。
+            if !seen.insert((base.clone(), price)) {
+                continue;
+            }
+            out.push(MerchantBuyQuote {
+                base_item_id: base,
+                slot: r
+                    .get("slot")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .to_owned();
-                let price = r.get("price").and_then(Value::as_i64).unwrap_or(0);
-                if base.is_empty() || price <= 0 {
-                    continue;
-                }
-                // 场景中可能存在多个同商品 NPC 实例，报价列表按 (商品, 单价) 去重。
-                if !seen.insert((base.clone(), price)) {
-                    continue;
-                }
-                out.push(MerchantBuyQuote {
-                    base_item_id: base,
-                    slot: r
-                        .get("slot")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    price,
-                });
-            }
-            if !out.is_empty() {
-                return Ok(out);
-            }
+                    .to_owned(),
+                price,
+            });
+        }
+        if !out.is_empty() {
+            return Ok(out);
         }
 
-        // 2. 回退到 M14 云端库存只读报价（在线/云端缓存库存非空时可用）。
+        // 2. 场景无匹配商店时回退到 M14 云端库存只读报价，并核对条目货币字段避免跨币种混淆。
         let (_, v) = self.m14_query_value(deskrawl_exec_proto::M14QueryKind::MerchantState, 0)?;
         let mut raw = Vec::new();
         if let Some(slots) = v.get("slots").and_then(Value::as_array) {
@@ -1410,6 +1589,11 @@ impl App {
                 let slot_label = slot.get("slot").and_then(Value::as_str).unwrap_or("");
                 if let Some(items) = slot.get("items").and_then(Value::as_array) {
                     for it in items {
+                        if let Some(row_cur) = it.get("currency_asset").and_then(Value::as_str)
+                            && Some(row_cur) != currency_asset
+                        {
+                            continue;
+                        }
                         let mut m = it.clone();
                         if let Some(obj) = m.as_object_mut()
                             && obj
@@ -1488,34 +1672,36 @@ impl App {
         if let Some(expected) = expected_revision {
             check_revision(self.store(), DocumentKind::Settings, expected)?;
         }
-        if self.m16_load_merchant_pending()?.is_some() {
-            return Err(AppError::Conflict(
-                "存在未闭环的神秘商人购买标记（m16-merchant-pending.json），拒绝叠加；请先核验/清除残留 pending"
-                    .to_owned(),
-            ));
-        }
-        self.m16_runtime_gates().map_err(AppError::InvalidRequest)?;
-        // 首次完整备份先于装钩子/开会话（备份失败时 0 会话、0 购买命令、无 pending）。
-        let pre_backup = self.m14_backup("m16_merchant_precheck")?;
-        let quotes = match explicit_quotes {
-            Some(q) => q,
-            None => self.live_merchant_quotes(currency_asset.as_deref())?,
-        };
-
+        // 在任何 pending 校验、运行时门禁、报价拉取与备份前先占用操作槽，消除 TOCTOU 竞态。
         let op = self.begin("executor")?;
         let mut guard = M16OpGuard {
             app: self,
             id: op.id.clone(),
             finished: false,
         };
-        let result = self.run_merchant_inner(
-            currency_asset.as_deref(),
-            reserve_amount,
-            max_count,
-            max_unit_price,
-            &quotes,
-            Some(pre_backup),
-        );
+        let result = (|| {
+            if self.m16_load_merchant_pending()?.is_some() {
+                return Err(AppError::Conflict(
+                    "存在未闭环的神秘商人购买标记（m16-merchant-pending.json），拒绝叠加；请先核验/清除残留 pending"
+                        .to_owned(),
+                ));
+            }
+            self.m16_runtime_gates().map_err(AppError::InvalidRequest)?;
+            // 首次完整备份先于装钩子/开会话（备份失败时 0 会话、0 购买命令、无 pending）。
+            let pre_backup = self.m14_backup("m16_merchant_precheck")?;
+            let quotes = match explicit_quotes {
+                Some(q) => q,
+                None => self.live_merchant_quotes(currency_asset.as_deref())?,
+            };
+            self.run_merchant_inner(
+                currency_asset.as_deref(),
+                reserve_amount,
+                max_count,
+                max_unit_price,
+                &quotes,
+                Some(pre_backup),
+            )
+        })();
         guard.finished = true;
         match &result {
             Ok(v) => self.finish(&guard.id, Ok(format!("M16 商人购买：{}", v["status"]))),
@@ -1524,24 +1710,47 @@ impl App {
         result
     }
 
-    fn verify_merchant_delta(&self, rec: &M16MerchantPendingRecord) -> (bool, bool, Value) {
-        let counts = self.inventory_counts_map().ok();
-        let cur_now = self
-            .merchant_currency_total(rec.currency_asset.as_deref())
-            .ok();
-        // 盲盒模板（如 RandomHelm）不在背包物品中时计数为 0，不能视为快照读取失败。
-        let item_now = counts
-            .as_ref()
-            .map(|m| m.get(&rec.base_item_id).copied().unwrap_or(0));
-        let (Some(cur_now), Some(item_now)) = (cur_now, item_now) else {
-            return (false, false, json!({"snapshot_error": "只读快照不可用"}));
+    fn verify_merchant_delta(
+        &self,
+        rec: &M16MerchantPendingRecord,
+        price: i64,
+    ) -> (bool, bool, Value) {
+        // 同一次只读快照同时统计目标商品计数与占格数，读取失败绝不回退 0（防止误判 not_applied 删 pending）。
+        let (counts, occupied_now, matching) =
+            match self.inventory_totals(rec.equipment_before.map(|(k, p, _)| (k, p))) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return (
+                        false,
+                        false,
+                        json!({"snapshot_error": format!("只读快照不可用：{e}")}),
+                    );
+                }
+            };
+        let cur_now = match self
+            .merchant_currency_total_with_counts(rec.currency_asset.as_deref(), &counts)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                return (
+                    false,
+                    false,
+                    json!({"snapshot_error": format!("只读货币不可用：{e}")}),
+                );
+            }
         };
-        let occupied_now = self.inventory_occupied_slots();
+        // 盲盒模板（如 RandomHelm）不在背包物品中时计数为 0，不属于快照读取失败。
+        let item_now = counts.get(&rec.base_item_id).copied().unwrap_or(0);
         let slot_gained = occupied_now - rec.occupied_before;
         let spent = rec.currency_before - cur_now;
         let gained = item_now - rec.item_before;
-        // 盲盒（RandomEquipment）产出为随机装备而非模板资源名，目标物品数量不变但背包占格增加。
-        let applied = spent >= 1 && (gained >= 1 || slot_gained >= 1);
+        let equipment_gained = rec.equipment_before.map(|(_, _, before)| matching - before);
+        let delivered = if blind_box_slot(&rec.base_item_id).is_some() {
+            slot_gained == 1 && equipment_gained == Some(1)
+        } else {
+            gained == 1
+        };
+        let applied = (1..=rec.quoted_price).contains(&price) && spent == price && delivered;
         let not_applied = spent <= 0 && gained <= 0 && slot_gained <= 0;
         (
             applied,
@@ -1551,7 +1760,7 @@ impl App {
                 "currency_asset": rec.currency_asset,
                 "currency_before": rec.currency_before,
                 "currency_after": cur_now,
-                "currency_spent": spent,
+                "currency_spent": spent, "expected_price": price, "equipment_gained": equipment_gained,
                 "item_before": rec.item_before,
                 "item_after": item_now,
                 "item_gained": gained,
@@ -1579,7 +1788,8 @@ impl App {
                 overall = "pending_unresolved".to_owned();
                 break;
             }
-            let budget = self.merchant_currency_total(currency_asset)?;
+            let counts = self.inventory_counts_map()?;
+            let budget = self.merchant_currency_total_with_counts(currency_asset, &counts)?;
             let remaining_cap = max_count - round;
             let plan: Vec<MerchantBuyStep> = plan_merchant_buy_steps(
                 quotes,
@@ -1592,12 +1802,28 @@ impl App {
                 overall = "completed_budget_or_list_exhausted".to_owned();
                 break;
             };
-            let item_before = self
-                .inventory_counts_map()?
-                .get(&step.base_item_id)
-                .copied()
-                .unwrap_or(0);
-            let occupied_before = self.inventory_occupied_slots();
+            let target = if let Some(slot) = blind_box_slot(&step.base_item_id) {
+                use deskrawl_core::EnumKind;
+                let enums = self.backend.enum_catalog()?;
+                let (Some(kind), Some(part)) = (
+                    enums.value_of(EnumKind::ItemType, "Equipment"),
+                    enums.value_of(EnumKind::EquipSlot, slot),
+                ) else {
+                    return Err(AppError::Internal(format!(
+                        "无法确认盲盒装备部位 {slot}，已停止购买"
+                    )));
+                };
+                Some((kind, part))
+            } else {
+                None
+            };
+            let (counts, occupied_before, matching) = self.inventory_totals(target)?;
+            let budget = self.merchant_currency_total_with_counts(currency_asset, &counts)?;
+            if budget.saturating_sub(reserve_amount) < step.quoted_price {
+                overall = "completed_budget_or_list_exhausted".to_owned();
+                break;
+            }
+            let item_before = counts.get(&step.base_item_id).copied().unwrap_or(0);
             let backup = match pre_backup.take() {
                 Some(b) => b,
                 None => self.m14_backup("m16_merchant_buy")?,
@@ -1611,6 +1837,7 @@ impl App {
                 currency_before: budget,
                 item_before,
                 occupied_before,
+                equipment_before: target.map(|(k, p)| (k, p, matching)),
                 started_at_ms: now_ms(),
             };
             self.write_merchant_pending(&rec)?;
@@ -1634,7 +1861,8 @@ impl App {
                     let mut verified = false;
                     let mut last_detail = Value::Null;
                     for _ in 0..8 {
-                        let (applied, _, detail) = self.verify_merchant_delta(&rec);
+                        let (applied, _, detail) =
+                            self.verify_merchant_delta(&rec, i64::from(r.returned_a));
                         last_detail = detail;
                         if applied {
                             verified = true;
@@ -1667,6 +1895,15 @@ impl App {
                     }
                 }
                 other => {
+                    // 已领取的命令可能延迟生效，快照无变化不能证明未执行。
+                    let rejected = match &other {
+                        Ok(Ok(SendOutcome::NotClaimed)) => true,
+                        Ok(Ok(SendOutcome::Responded(r))) => matches!(
+                            r.outcome,
+                            ProtoOutcome::NotStarted | ProtoOutcome::Refused(_)
+                        ),
+                        _ => false,
+                    };
                     let send_label = match &other {
                         Ok(Ok(SendOutcome::Responded(r))) => outcome_tag(r.outcome),
                         Ok(Ok(SendOutcome::TimedOut)) => "timed_out".to_owned(),
@@ -1677,13 +1914,14 @@ impl App {
                     let mut outcome_state = 0; // 1 applied, 2 not_applied
                     let mut last_detail = Value::Null;
                     for _ in 0..4 {
-                        let (applied, not_applied, detail) = self.verify_merchant_delta(&rec);
+                        let (applied, not_applied, detail) =
+                            self.verify_merchant_delta(&rec, rec.quoted_price);
                         last_detail = detail;
                         if applied {
                             outcome_state = 1;
                             break;
                         }
-                        if not_applied {
+                        if rejected && not_applied {
                             outcome_state = 2;
                             break;
                         }
@@ -1750,7 +1988,7 @@ impl App {
                 "intent_id 与当前 pending 记录不一致".to_owned(),
             ));
         }
-        let (_, _, detail) = self.verify_merchant_delta(&rec);
+        let (_, _, detail) = self.verify_merchant_delta(&rec, rec.quoted_price);
         self.remove_merchant_pending()?;
         self.log(
             "m16",

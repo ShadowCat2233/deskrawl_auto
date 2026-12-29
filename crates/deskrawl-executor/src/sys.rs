@@ -25,8 +25,8 @@ use std::time::{Instant, UNIX_EPOCH};
 use deskrawl_exec_proto::layout::{OFF_HOST_PID, OFF_STATE};
 use deskrawl_exec_proto::{SHM_SIZE, ShmBuf, State};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, STILL_ACTIVE,
-    WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM,
+    LRESULT, STILL_ACTIVE, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -71,13 +71,28 @@ fn safe_read_mbi(addr: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     Some(mbi)
 }
 
-fn safe_read_u64(addr: usize) -> Option<usize> {
+fn safe_read_bytes<const N: usize>(addr: usize) -> Option<[u8; N]> {
     let mbi = safe_read_mbi(addr)?;
-    if (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize) < addr.saturating_add(8) {
+    let end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    if end < addr.checked_add(N)? {
         return None;
     }
-    // SAFETY: 已核实 8 字节位于已提交可读区域内部，使用非对齐读避免对齐假设。
-    Some(unsafe { ptr::read_unaligned(addr as *const u64) } as usize)
+    let mut out = [0u8; N];
+    // SAFETY: 已核实 [addr, addr + N) 位于已提交可读区域内部，按字节拷贝无对齐假设。
+    unsafe { ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), N) };
+    Some(out)
+}
+
+fn safe_read_u64(addr: usize) -> Option<usize> {
+    safe_read_bytes::<8>(addr).map(|b| u64::from_le_bytes(b) as usize)
+}
+
+fn safe_read_i32(addr: usize) -> Option<i32> {
+    safe_read_bytes::<4>(addr).map(i32::from_le_bytes)
+}
+
+fn safe_read_u8(addr: usize) -> Option<u8> {
+    safe_read_bytes::<1>(addr).map(|b| b[0])
 }
 use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -87,8 +102,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
-    MSG, PM_REMOVE, RegisterWindowMessageW, WM_NULL,
+    CallNextHookEx, EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowThreadProcessId,
+    IsWindowVisible, MSG, PM_REMOVE, RegisterWindowMessageW, WM_NULL,
 };
 use windows_sys::core::BOOL;
 
@@ -207,7 +222,8 @@ fn pid_alive(pid: u32) -> bool {
     // SAFETY: 只申请 PROCESS_QUERY_LIMITED_INFORMATION 查询进程退出码，不修改目标进程。
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
-        return false;
+        // SAFETY: 读取刚失败的 Win32 错误码；因权限拒绝无法打开时保守视为仍在运行，防跨完整性级别会话劫持。
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
     }
     let mut code = 0u32;
     // SAFETY: handle 有效且在本函数内关闭，code 指向局部变量。
@@ -428,38 +444,45 @@ impl Drop for SharedView {
     }
 }
 
-/// `address` 所在已提交区域从 `address` 起的可访问长度；不可访问时为 0。
+/// `address` 所在已提交可读区域从 `address` 起的可访问长度；不可访问时为 0。
 fn region_len(address: *const u8) -> usize {
-    // SAFETY: MEMORY_BASIC_INFORMATION 只含整数与指针，全零是合法值。
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { mem::zeroed() };
-    // SAFETY: VirtualQuery 只查询地址空间，不访问 address 处的内存；info 是本函数持有的结构体。
-    let n = unsafe {
-        VirtualQuery(
-            address.cast::<c_void>(),
-            &mut info,
-            mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
+    let Some(info) = safe_read_mbi(address as usize) else {
+        return 0;
     };
-    if n == 0 || info.State != MEM_COMMIT {
-        return 0;
-    }
-    let protect = info.Protect;
-    if protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || protect & READABLE_PROTECT == 0 {
-        return 0;
-    }
     let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
     end.saturating_sub(address as usize)
 }
 
-/// 可读的页保护：只读、读写、写时复制及其可执行版本。
-const READABLE_PROTECT: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
-
 /// Win32 实现的 [`Platform`]。
 struct ProcessPlatform;
+
+const UNITY_WND_CLASS: [u16; 13] = [
+    b'U' as u16,
+    b'n' as u16,
+    b'i' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'C' as u16,
+    b'l' as u16,
+    b'a' as u16,
+    b's' as u16,
+    b's' as u16,
+];
+
+fn is_unity_main_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    // SAFETY: hwnd 来自 EnumWindows，buf 为有效可写缓冲区且传入精确长度。
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    len as usize == UNITY_WND_CLASS.len() && buf[..UNITY_WND_CLASS.len()] == UNITY_WND_CLASS
+}
 
 struct WindowSearch {
     pid: u32,
     thread: Option<u32>,
+    fallback: Option<u32>,
 }
 
 unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -477,10 +500,15 @@ unsafe extern "system" fn find_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let visible = unsafe { IsWindowVisible(hwnd) } != 0;
         // SAFETY: 同上。
         let owned = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
-        if visible && !owned {
-            search.thread = Some(tid);
-            // 返回 0 停止枚举：取第一个可见、无所有者的顶层窗口。
-            return 0;
+        if !owned {
+            if visible {
+                search.thread = Some(tid);
+                // 返回 0 停止枚举：取第一个可见、无所有者的顶层窗口。
+                return 0;
+            }
+            if search.fallback.is_none() && is_unity_main_window(hwnd) {
+                search.fallback = Some(tid);
+            }
         }
         1
     }))
@@ -498,6 +526,7 @@ impl Platform for ProcessPlatform {
             // SAFETY: 无参数。
             pid: unsafe { GetCurrentProcessId() },
             thread: None,
+            fallback: None,
         };
         // SAFETY: 回调签名符合 WNDENUMPROC；lparam 指向本函数的局部变量，EnumWindows 同步返回。
         // 回调提前停止时返回值为 0，按设计忽略。
@@ -507,7 +536,7 @@ impl Platform for ProcessPlatform {
                 &mut search as *mut WindowSearch as LPARAM,
             )
         };
-        search.thread
+        search.thread.or(search.fallback)
     }
 
     fn monotonic_ms(&self) -> u64 {
@@ -628,8 +657,8 @@ il2cpp_exports! {
     il2cpp_array_element_size: fn(CPtr) -> i32;
     il2cpp_array_new: fn(Ptr, usize) -> Ptr;
     il2cpp_object_new: fn(Ptr) -> Ptr;
-    il2cpp_gchandle_new: fn(Ptr, u8) -> u32;
-    il2cpp_gchandle_free: fn(u32) -> ();
+    il2cpp_gchandle_new: fn(Ptr, u8) -> usize;
+    il2cpp_gchandle_free: fn(usize) -> ();
     il2cpp_class_get_element_class: fn(Ptr) -> Ptr;
     il2cpp_string_length: fn(CPtr) -> i32;
     il2cpp_string_chars: fn(CPtr) -> *const u16;
@@ -834,6 +863,37 @@ fn self_field_is_static_raw(ex: &Exports, field: Ptr) -> bool {
     };
     // SAFETY: field 来自运行时字段迭代器，非空有效。
     unsafe { flags_fn(field) & FIELD_ATTRIBUTE_STATIC != 0 }
+}
+
+fn field_is_i32_or_enum_raw(ex: &Exports, field: Ptr) -> bool {
+    let (Some(get_type), Some(type_kind)) = (ex.il2cpp_field_get_type, ex.il2cpp_type_get_type)
+    else {
+        return false;
+    };
+    // SAFETY: field 非空且来自已核对的字段句柄；仅查询类型元数据。
+    unsafe {
+        let ty = get_type(field);
+        if ty.is_null() {
+            return false;
+        }
+        let kind = type_kind(ty);
+        if kind == ELEMENT_TYPE_I4 || kind == ELEMENT_TYPE_U4 {
+            return true;
+        }
+        let (Some(from_type), Some(is_enum), Some(enum_base)) = (
+            ex.il2cpp_class_from_type,
+            ex.il2cpp_class_is_enum,
+            ex.il2cpp_class_enum_basetype,
+        ) else {
+            return false;
+        };
+        let cls = from_type(ty);
+        if cls.is_null() || is_enum(cls) == 0 {
+            return false;
+        }
+        let base = enum_base(cls);
+        !base.is_null() && matches!(type_kind(base), ELEMENT_TYPE_I4 | ELEMENT_TYPE_U4)
+    }
 }
 
 impl Il2cppRuntime for ProcessRuntime {
@@ -1475,9 +1535,13 @@ impl Il2cppRuntime for ProcessRuntime {
         if !self.object_alive(object) || self.field_is_static(field) {
             return None;
         }
-        let get_value = self.exports()?.il2cpp_field_get_value?;
+        let ex = *self.exports()?;
+        if !field_is_i32_or_enum_raw(&ex, field.0 as Ptr) {
+            return None;
+        }
+        let get_value = ex.il2cpp_field_get_value?;
         let mut v: i32 = 0;
-        // SAFETY: object 非空存活、field 为非静态字段（ArmManaged 已核对类型全名）；写入 4 字节。
+        // SAFETY: object 非空存活、field 为非静态 4 字节整数或枚举字段；写入 4 字节。
         unsafe {
             get_value(
                 object.0 as Ptr,
@@ -1541,9 +1605,13 @@ impl Il2cppRuntime for ProcessRuntime {
         if !self.field_is_static(field) {
             return None;
         }
-        let static_get = self.exports()?.il2cpp_field_static_get_value?;
+        let ex = *self.exports()?;
+        if !field_is_i32_or_enum_raw(&ex, field.0 as Ptr) {
+            return None;
+        }
+        let static_get = ex.il2cpp_field_static_get_value?;
         let mut v: i32 = 0;
-        // SAFETY: 静态值类型字段（枚举底层为 Int32）；写入 4 字节。
+        // SAFETY: 静态 4 字节整数或枚举字段；写入 4 字节。
         unsafe { static_get(field.0 as Ptr, (&mut v as *mut i32).cast::<c_void>()) };
         Some(v)
     }
@@ -1906,47 +1974,6 @@ impl Il2cppRuntime for ProcessRuntime {
         let klass_val = class.0 as u64;
         let upper: usize = 0x0000_8000_0000_0000usize;
 
-        fn readable_committed(addr: usize) -> Option<MEMORY_BASIC_INFORMATION> {
-            if !(0x10000..0x0000_8000_0000_0000usize).contains(&addr) {
-                return None;
-            }
-            // SAFETY: MEMORY_BASIC_INFORMATION 为全整数/指针 C 布局结构体，全零合法。
-            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { mem::zeroed() };
-            // SAFETY: mbi 为有效可写局部结构体；VirtualQuery 只查询属性不解引用目标。
-            let n = unsafe {
-                VirtualQuery(
-                    addr as *const c_void,
-                    &mut mbi,
-                    mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                )
-            };
-            if n == 0 || mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
-            {
-                return None;
-            }
-            let readable = mbi.Protect
-                & (PAGE_READONLY
-                    | PAGE_READWRITE
-                    | PAGE_WRITECOPY
-                    | PAGE_EXECUTE_READ
-                    | PAGE_EXECUTE_READWRITE
-                    | PAGE_EXECUTE_WRITECOPY)
-                != 0;
-            if !readable {
-                return None;
-            }
-            Some(mbi)
-        }
-
-        fn read_qword_checked(addr: usize) -> Option<u64> {
-            let mbi = readable_committed(addr)?;
-            if (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize) < addr.saturating_add(8) {
-                return None;
-            }
-            // SAFETY: 上方已通过 VirtualQuery 确认 addr 所在页已提交可读，且 8 字节不跨出该区域末尾。
-            Some(unsafe { ptr::read_unaligned(addr as *const u64) })
-        }
-
         // 仅按“内存 qword 等于类指针”匹配会命中类元数据表、哈希表桶与栈引用等假对象；
         // 真 UnityEngine.Object 托管实例满足：16 字节对齐、m_CachedPtr(+0x10) 指向可读原生实例，
         // 且原生实例首 8 字节 vtable 位于模块映像（MEM_IMAGE）的可读节内。
@@ -1954,22 +1981,24 @@ impl Il2cppRuntime for ProcessRuntime {
             if obj_addr & 0xF != 0 {
                 return false;
             }
-            let Some(m_cached) = read_qword_checked(obj_addr + 0x10) else {
+            let Some(m_cached) = safe_read_u64(obj_addr + 0x10) else {
                 return false;
             };
             if m_cached == 0 {
                 return false;
             }
-            let Some(vtable) = read_qword_checked(m_cached as usize) else {
+            let Some(vtable) = safe_read_u64(m_cached) else {
                 return false;
             };
-            let Some(vm) = readable_committed(vtable as usize) else {
+            let Some(vm) = safe_read_mbi(vtable) else {
                 return false;
             };
             vm.Type == MEM_IMAGE
         };
 
         let mut out: Vec<ObjectHandle> = Vec::new();
+        // 复用单个缓冲避免扫堆时每 MiB 重复向分配器申请/释放内存。
+        let mut buf: Vec<u8> = Vec::new();
         let mut addr: usize = 0x10000;
         // SAFETY: MEMORY_BASIC_INFORMATION 为纯整数与指针的 C 布局结构体，全零为合法初始位模式。
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { mem::zeroed() };
@@ -1990,6 +2019,9 @@ impl Il2cppRuntime for ProcessRuntime {
             if region_size == 0 {
                 break;
             }
+            let Some(region_end) = region_base.checked_add(region_size) else {
+                break;
+            };
             let protect = mbi.Protect;
             let is_rw_private = mbi.State == MEM_COMMIT
                 && mbi.Type == MEM_PRIVATE
@@ -2001,8 +2033,7 @@ impl Il2cppRuntime for ProcessRuntime {
                     let step = (region_size - off).min(CHUNK);
                     let read_len = (step + 32).min(region_size - off);
                     let base_ptr = (region_base + off) as *const u8;
-                    // 读入本地字节缓冲（带 32 字节跨块重叠）再按 8 字节对齐解释 u64。
-                    let mut buf = vec![0u8; read_len];
+                    buf.resize(read_len, 0);
                     // SAFETY: 区域已核实为 MEM_COMMIT 且 PAGE_READWRITE，read_len 不超出该区域末尾。
                     unsafe {
                         ptr::copy_nonoverlapping(base_ptr, buf.as_mut_ptr(), read_len);
@@ -2011,7 +2042,7 @@ impl Il2cppRuntime for ProcessRuntime {
                         let v = u64::from_le_bytes(*chunk);
                         let obj_addr = region_base + off + idx * 8;
                         if v == klass_val
-                            && obj_addr + 32 <= region_base + region_size
+                            && obj_addr + 32 <= region_end
                             && is_real_unity_obj(obj_addr)
                         {
                             if out.iter().any(|h| h.0 == obj_addr) {
@@ -2026,12 +2057,9 @@ impl Il2cppRuntime for ProcessRuntime {
                     off += step;
                 }
             }
-            // 下一区域从当前区域末尾继续（注意溢出保护）。
-            match (region_base + region_size)
-                .checked_add(0xfff)
-                .map(|v| v & !0xfff)
-            {
-                Some(next) if next > addr => addr = next.max(region_base + region_size),
+            // 下一区域从当前区域末尾继续（溢出保护）。
+            match region_end.checked_add(0xfff).map(|v| v & !0xfff) {
+                Some(next) if next > addr => addr = next.max(region_end),
                 _ => break,
             }
         }
@@ -2073,7 +2101,7 @@ impl Il2cppRuntime for ProcessRuntime {
                             .ends_with("[]")
                 }
             });
-            let mut candidates: Vec<(Ptr, usize, usize, usize)> = Vec::new();
+            let mut candidates: Vec<(Ptr, usize, usize, Option<usize>, usize)> = Vec::new();
             for &arr_f in &arr_fields {
                 let arr_ty = get_type(arr_f);
                 if arr_ty.is_null() {
@@ -2097,6 +2125,7 @@ impl Il2cppRuntime for ProcessRuntime {
                 }
                 let mut all_offs = Vec::new();
                 let mut ref_offs = Vec::new();
+                let mut i32_offs = Vec::new();
                 for ef in entry_fields {
                     let o = get_offset(ef);
                     if o == usize::MAX {
@@ -2105,24 +2134,38 @@ impl Il2cppRuntime for ProcessRuntime {
                     all_offs.push(o);
                     if !self.field_is_valuetype_ptr(ef) {
                         ref_offs.push(o);
+                    } else {
+                        let ty = get_type(ef);
+                        if !ty.is_null()
+                            && let Some(kind_fn) = ex.il2cpp_type_get_type
+                            && kind_fn(ty) == ELEMENT_TYPE_I4
+                        {
+                            i32_offs.push(o);
+                        }
                     }
                 }
                 ref_offs.sort_unstable();
                 ref_offs.dedup();
+                i32_offs.sort_unstable();
                 if ref_offs.len() != 2 || all_offs.is_empty() {
                     continue;
                 }
                 let min_off = *all_offs.iter().min()?;
                 let ko = ref_offs[0].saturating_sub(min_off);
                 let vo = ref_offs[1].saturating_sub(min_off);
+                let hash_off = i32_offs
+                    .first()
+                    .map(|o| o.saturating_sub(min_off))
+                    .filter(|&ho| ho + 4 <= elem_step);
                 if ko + 8 <= elem_step && vo + 8 <= elem_step {
-                    candidates.push((arr_f, ko, vo, elem_step));
+                    candidates.push((arr_f, ko, vo, hash_off, elem_step));
                 }
             }
-            let [(entries_f, ko, vo, elem_step)] = candidates.as_slice() else {
+            let [(entries_f, ko, vo, hash_off, elem_step)] = candidates.as_slice() else {
                 return None;
             };
-            let (entries_f, ko, vo, elem_step) = (*entries_f, *ko, *vo, *elem_step);
+            let (entries_f, ko, vo, hash_off, elem_step) =
+                (*entries_f, *ko, *vo, *hash_off, *elem_step);
             let get_value = ex.il2cpp_field_get_value?;
             let mut arr_ptr: usize = 0;
             get_value(
@@ -2137,13 +2180,20 @@ impl Il2cppRuntime for ProcessRuntime {
             if arr_len > MAX_ARRAY_LEN {
                 return None;
             }
+            const MAX_DICT_ENTRIES: usize = 16_384;
             let data_off = (len_off_fn() as usize + 8) & !7usize;
             let mut out = Vec::new();
             for i in 0..arr_len as usize {
-                if out.len() >= 2048 {
-                    break;
-                }
                 let base = arr_ptr + data_off + i * elem_step;
+                if let Some(ho) = hash_off {
+                    let Some(hash_code) = safe_read_i32(base + ho) else {
+                        continue;
+                    };
+                    // .NET/IL2CPP Dictionary 已删除或空闲槽的 hashCode 为负数，必须跳过。
+                    if hash_code < 0 {
+                        continue;
+                    }
+                }
                 let (Some(k), Some(v)) = (
                     safe_read_u64(base + ko).map(|u| u as u64),
                     safe_read_u64(base + vo).map(|u| u as u64),
@@ -2151,6 +2201,10 @@ impl Il2cppRuntime for ProcessRuntime {
                     continue;
                 };
                 if k != 0 && v != 0 {
+                    // 触及上限时返回 None 而非静默截断，避免上层把不完整字典当作权威全集。
+                    if out.len() >= MAX_DICT_ENTRIES {
+                        return None;
+                    }
                     out.push((ObjectHandle(k as usize), ObjectHandle(v as usize)));
                 }
             }
@@ -2219,8 +2273,8 @@ impl Il2cppRuntime for ProcessRuntime {
             return;
         }
         if let Some(f) = self.exports().and_then(|e| e.il2cpp_gchandle_free) {
-            // SAFETY: gc_handle 来自 il2cpp_gchandle_new，且释放后由 GC_TABLE 清零不会二次释放。
-            unsafe { f(gc_handle as u32) };
+            // SAFETY: gc_handle 来自 il2cpp_gchandle_new（Unity 6000.3 为 64 位句柄），释放后由 GC_TABLE 清零不会二次释放。
+            unsafe { f(gc_handle) };
         }
     }
 }
@@ -2271,7 +2325,7 @@ impl ProcessRuntime {
             }
             Some(DelegateRef {
                 object: ObjectHandle(obj as usize),
-                gc_handle: gc as usize,
+                gc_handle: gc,
             })
         }
     }
@@ -2298,22 +2352,37 @@ fn pin_self_module(trampoline_addr: usize) -> bool {
     PIN_RESULT.load(Ordering::Acquire) != 0
 }
 
-/// 纯内存有界读取 IL2CPP `System.String`（不调用 IL2CPP 函数，供跳板使用）。
+/// 纯内存有界读取 IL2CPP `System.String`（不调用 IL2CPP 函数，读前经 `VirtualQuery` 校验整段可读）。
 fn read_string_pure(s: Ptr, max_units: usize) -> String {
     if s.is_null() {
         return String::new();
     }
-    let base = s.cast::<u8>();
-    // SAFETY: s 非空为托管 String 指针；IL2CPP x64 头部长度 i32 在 +0x10，随后校验范围。
-    let len = unsafe { ptr::read_unaligned(base.add(0x10).cast::<i32>()) };
+    let addr = s as usize;
+    let Some(len) = addr.checked_add(0x10).and_then(safe_read_i32) else {
+        return String::new();
+    };
     if len <= 0 {
         return String::new();
     }
     let n = (len as usize).min(max_units);
+    let Some(chars_addr) = addr.checked_add(0x14) else {
+        return String::new();
+    };
+    let byte_len = match n.checked_mul(2) {
+        Some(v) => v,
+        None => return String::new(),
+    };
+    let Some(mbi) = safe_read_mbi(chars_addr) else {
+        return String::new();
+    };
+    let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    if region_end < chars_addr.saturating_add(byte_len) {
+        return String::new();
+    }
     let mut units = Vec::with_capacity(n);
     for i in 0..n {
-        // SAFETY: i < n <= len 且 n 有 max_units 上限；UTF-16 首字符在 +0x14。
-        let u = unsafe { ptr::read_unaligned(base.add(0x14 + i * 2).cast::<u16>()) };
+        // SAFETY: 已通过 VirtualQuery 核实 [chars_addr, chars_addr + n * 2) 整段已提交可读。
+        let u = unsafe { ptr::read_unaligned((chars_addr + i * 2) as *const u16) };
         units.push(u);
     }
     String::from_utf16_lossy(&units)
@@ -2323,8 +2392,10 @@ fn read_ref_ptr_pure(obj: Ptr, off: u32) -> Ptr {
     if obj.is_null() || off == 0 {
         return ptr::null_mut();
     }
-    // SAFETY: obj 非空托管对象，off 为 ArmM14 核对的非零实例引用字段偏移。
-    unsafe { ptr::read_unaligned(obj.cast::<u8>().add(off as usize).cast::<usize>()) as Ptr }
+    (obj as usize)
+        .checked_add(off as usize)
+        .and_then(safe_read_u64)
+        .map_or(ptr::null_mut(), |v| v as Ptr)
 }
 
 fn read_str_field_pure(obj: Ptr, off: u32, max_units: usize) -> String {
@@ -2335,16 +2406,20 @@ fn read_i32_pure(obj: Ptr, off: u32) -> i32 {
     if obj.is_null() || off == 0 {
         return 0;
     }
-    // SAFETY: obj 非空，off 为已核对的 Int32 实例字段偏移。
-    unsafe { ptr::read_unaligned(obj.cast::<u8>().add(off as usize).cast::<i32>()) }
+    (obj as usize)
+        .checked_add(off as usize)
+        .and_then(safe_read_i32)
+        .unwrap_or(0)
 }
 
 fn read_bool_pure(obj: Ptr, off: u32) -> bool {
     if obj.is_null() || off == 0 {
         return false;
     }
-    // SAFETY: obj 非空，off 为已核对的 Boolean 实例字段偏移。
-    unsafe { ptr::read_unaligned(obj.cast::<u8>().add(off as usize).cast::<u8>()) != 0 }
+    (obj as usize)
+        .checked_add(off as usize)
+        .and_then(safe_read_u8)
+        .is_some_and(|b| b != 0)
 }
 
 /// `Action<Boolean,T2,T3>` 原生跳板：首参 `rcx` 来自 `del+0x40`（通道号）。
@@ -2379,49 +2454,35 @@ extern "C" fn action3_trampoline(ctx: usize, ok_flag: u8, a2: *mut c_void, a3: *
                     if !list_arr.is_null()
                         && layout.array_len_off >= 16
                         && layout.array_data_off >= 16
+                        && let Some(len) = (list_arr as usize)
+                            .checked_add(layout.array_len_off as usize)
+                            .and_then(safe_read_u64)
+                        && len <= 1_000_000
                     {
-                        // SAFETY: list_arr 为回调传入的 Listings 数组对象；按运行时数组头偏移读长度与指针元素。
-                        let len = unsafe {
-                            ptr::read_unaligned(
-                                list_arr
-                                    .cast::<u8>()
-                                    .add(layout.array_len_off as usize)
-                                    .cast::<usize>(),
-                            )
-                        };
-                        if len <= 1_000_000 {
-                            data.total_count = len.min(i32::MAX as usize) as i32;
-                            let take = len.min(bridge::LIST_COPY_MAX);
-                            for i in 0..take {
-                                // SAFETY: i < take <= len，元素区偏移 8 字节对齐且元素为指针宽度。
-                                let elem = unsafe {
-                                    ptr::read_unaligned(
-                                        list_arr
-                                            .cast::<u8>()
-                                            .add(layout.array_data_off as usize + i * 8)
-                                            .cast::<usize>(),
-                                    ) as Ptr
-                                };
-                                if elem.is_null() {
-                                    continue;
-                                }
-                                data.listings.push(BridgeListingData {
-                                    instance_id: read_str_field_pure(
-                                        elem,
-                                        layout.al_instance_id,
-                                        48,
-                                    ),
-                                    base_item_id: read_str_field_pure(
-                                        elem,
-                                        layout.al_base_item,
-                                        48,
-                                    ),
-                                    rarity: read_str_field_pure(elem, layout.al_rarity, 24),
-                                    cancel_in: read_i32_pure(elem, layout.al_cancel_in),
-                                    pending: read_bool_pure(elem, layout.al_pending),
-                                    received: read_bool_pure(elem, layout.al_received),
-                                });
+                        data.total_count = len.min(i32::MAX as usize) as i32;
+                        let take = len.min(bridge::LIST_COPY_MAX);
+                        for i in 0..take {
+                            let Some(elem_addr) = (list_arr as usize)
+                                .checked_add(layout.array_data_off as usize)
+                                .and_then(|p| p.checked_add(i * 8))
+                            else {
+                                break;
+                            };
+                            let Some(elem_raw) = safe_read_u64(elem_addr) else {
+                                continue;
+                            };
+                            let elem = elem_raw as Ptr;
+                            if elem.is_null() {
+                                continue;
                             }
+                            data.listings.push(BridgeListingData {
+                                instance_id: read_str_field_pure(elem, layout.al_instance_id, 48),
+                                base_item_id: read_str_field_pure(elem, layout.al_base_item, 48),
+                                rarity: read_str_field_pure(elem, layout.al_rarity, 24),
+                                cancel_in: read_i32_pure(elem, layout.al_cancel_in),
+                                pending: read_bool_pure(elem, layout.al_pending),
+                                received: read_bool_pure(elem, layout.al_received),
+                            });
                         }
                     }
                 }
@@ -2441,16 +2502,28 @@ extern "C" fn predicate_trampoline(ctx: usize, uid_ptr: *const c_void, _extra: u
         if uid_ptr.is_null() {
             return 0;
         }
-        let base = uid_ptr as *const u8;
-        // SAFETY: uid_ptr 由游戏 euu 遍历背包时传入，为 slot.ItemUid 的 String 指针。
-        let len = unsafe { ptr::read_unaligned(base.add(0x10).cast::<i32>()) };
+        let addr = uid_ptr as usize;
+        let Some(len) = addr.checked_add(0x10).and_then(safe_read_i32) else {
+            return 0;
+        };
         if len <= 0 || len as usize > MAX_PRED_UNITS {
             return 0;
         }
-        let mut units = Vec::with_capacity(len as usize);
-        for i in 0..len as usize {
-            // SAFETY: i < len <= MAX_PRED_UNITS。
-            let u = unsafe { ptr::read_unaligned(base.add(0x14 + i * 2).cast::<u16>()) };
+        let n = len as usize;
+        let Some(chars_addr) = addr.checked_add(0x14) else {
+            return 0;
+        };
+        let Some(mbi) = safe_read_mbi(chars_addr) else {
+            return 0;
+        };
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if region_end < chars_addr.saturating_add(n * 2) {
+            return 0;
+        }
+        let mut units = Vec::with_capacity(n);
+        for i in 0..n {
+            // SAFETY: 已通过 VirtualQuery 核实整段 UTF-16 字符位于已提交可读区域内。
+            let u = unsafe { ptr::read_unaligned((chars_addr + i * 2) as *const u16) };
             units.push(u);
         }
         u8::from(bridge::predicate_match(ctx as u32, &units))

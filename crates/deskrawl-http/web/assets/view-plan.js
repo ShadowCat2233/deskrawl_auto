@@ -352,8 +352,8 @@ export function createPlanPreview(ctx, root) {
       wavesHost);
 
     updateToolbarState();
-    tick();
     timer = setInterval(tick, REFRESH_INTERVAL_MS);
+    tick();
   }
 
   function hide() {

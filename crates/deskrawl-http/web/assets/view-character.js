@@ -17,6 +17,26 @@ import {
 const CONTAINER_TEXT = { inventory: "背包", storage: "仓库" };
 const MAX_CANDIDATES = 200;
 
+const HERO_CLASS_LABELS = {
+  Barbarian: "野蛮人",
+  Mage: "法师",
+  Monk: "武僧",
+  Hunter: "猎人",
+};
+
+const PRIMARY_STAT_LABELS = {
+  Strength: "力量",
+  Dexterity: "敏捷",
+  Intelligence: "智力",
+  Vitality: "体能",
+};
+
+function heroNamedText(entry, fallbackMap) {
+  if (!entry) return "";
+  if (entry.label) return entry.label;
+  return fallbackMap[entry.name] ?? namedText(entry);
+}
+
 // 候选装备的部位类型（EquipSlotType 常量名）→ 目标槽位（EquipSlotId）。戒指对应两个槽位。
 function slotTypeName(slot) {
   return slot === "Ring1" || slot === "Ring2" ? "Ring" : slot;
@@ -52,7 +72,7 @@ export function createCharacter(ctx, root) {
     if (selectedSlot && slots.some((s) => s.slot === selectedSlot)) {
       return selectedSlot;
     }
-    return slots.find((s) => s.item)?.slot ?? slots[0]?.slot ?? null;
+    return slots.find((s) => s.asset)?.slot ?? slots[0]?.slot ?? null;
   }
 
   function renderToolbar() {
@@ -88,8 +108,8 @@ export function createCharacter(ctx, root) {
       return;
     }
     const parts = [];
-    if (hero.class) parts.push(`职业：${namedText(hero.class)}`);
-    if (hero.primary_stat) parts.push(`主属性：${namedText(hero.primary_stat)}`);
+    if (hero.class) parts.push(`职业：${heroNamedText(hero.class, HERO_CLASS_LABELS)}`);
+    if (hero.primary_stat) parts.push(`主属性：${heroNamedText(hero.primary_stat, PRIMARY_STAT_LABELS)}`);
     if (hero.level !== null && hero.level !== undefined) parts.push(`等级：${hero.level}`);
     if (hero.max_hp !== null && hero.max_hp !== undefined) parts.push(`生命：${hero.current_hp} / ${hero.max_hp}`);
     if (hero.max_mana !== null && hero.max_mana !== undefined) parts.push(`法力：${hero.current_mana} / ${hero.max_mana}`);
@@ -105,7 +125,7 @@ export function createCharacter(ctx, root) {
     }
     const cards = slots.map((slot) => {
       const label = equipSlotText(slot.slot);
-      const empty = !slot.item;
+      const empty = !slot.asset;
       const rarity = slot.instance?.rarity;
       const card = el(
         "button",
@@ -140,7 +160,7 @@ export function createCharacter(ctx, root) {
       replace(detailHost, el("p", { class: "muted", text: "选择一个槽位查看详情。" }));
       return;
     }
-    if (!slot.item) {
+    if (!slot.asset) {
       replace(
         detailHost,
         el("h3", { text: equipSlotText(slot.slot) }),

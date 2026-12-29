@@ -571,6 +571,9 @@ pub struct DeepRuntime {
     /// 本次回城状态是否已发起过 `ReturnTown`（仅内存）。
     #[serde(skip)]
     pub return_town_issued: bool,
+    /// 回城读条中断/未切场后的自动重试计数（仅内存，上限 3 次）。
+    #[serde(skip)]
+    pub return_town_retries: u32,
     /// 上次 `EnterMap` 因材料/前置被拒后的连续失败次数（退避计数）。
     pub base_entry_failures: u32,
     /// 基础入图被拒下次允许重试时间。
@@ -703,6 +706,7 @@ impl Default for DeepRuntime {
             dispo_initialized: false,
             enter_map_issued: false,
             return_town_issued: false,
+            return_town_retries: 0,
             base_entry_failures: 0,
             base_entry_next_ms: 0,
             entering_from_priority: false,

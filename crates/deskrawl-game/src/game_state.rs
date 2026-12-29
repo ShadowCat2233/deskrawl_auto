@@ -1309,6 +1309,10 @@ impl StateRuntime {
             Err(r) => out.issues.push(r.clone()),
         }
 
+        // 去掉重复的问题提示（例如多个字段共享同一未初始化单例时）。
+        let mut seen = std::collections::BTreeSet::new();
+        out.issues.retain(|msg| seen.insert(msg.clone()));
+
         out
     }
 }

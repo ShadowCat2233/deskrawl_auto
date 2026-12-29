@@ -1,15 +1,16 @@
 // 写操作流程（M7）：先预演，展示将写入的项并确认，再应用；回执的显示。
 
 import { ApiError } from "./api.js";
-import { confirmDialog, el, toast } from "./dom.js";
+import { ensureQuickConsent, hasQuickConsent } from "./consent.js";
+import { el, toast } from "./dom.js";
 import {
   errorSummary,
   formatTime,
   pauseReasonText,
   persistenceText,
-  plannedCount,
   receiptItemText,
   receiptTitle,
+  writeItem,
 } from "./logic.js";
 
 const RECEIPT_WAIT_MS = 120000;
@@ -167,35 +168,86 @@ export function receiptView(receipt, { compact = false } = {}) {
   );
 }
 
-// 预演 → 确认 → 应用。`body` 不含 mode。返回应用的回执；取消或预演无可写项时返回 null。
-export async function previewThenApply(ctx, { path, body, title }) {
-  const preview = await submit(ctx.api, path, { ...body, mode: "dry_run" });
-  const planned = plannedCount(preview);
-  if (planned === 0) {
-    await confirmDialog({
-      title,
-      body: ["预演结果：没有需要写入的项。", receiptView(preview, { compact: true })],
-      confirmText: "知道了",
-    });
-    return null;
-  }
+// 智能写操作：已授权时直接执行并自动处理首次单件拆分；未授权时仅弹一次简洁确认。
+// 返回最终应用的回执；取消或无可写项时返回 null。
+export async function previewThenApply(ctx, { path, body, title, forceConfirm = false }) {
   const firstApply = ctx.store.state?.writes?.applied_before !== true;
-  const ok = await confirmDialog({
-    title,
-    body: [
-      `预演通过，将写入 ${planned} 项。应用前会自动备份游戏存档。`,
-      firstApply ? "这是本数据目录中的第一次应用，只允许一项；成功后才允许批量。" : null,
-      "写入后游戏界面的锁定图标可能要切换一次页面才会更新。",
-      receiptView(preview, { compact: true }),
-    ].filter(Boolean),
-    confirmText: "应用",
-  });
-  if (!ok) {
-    return null;
+  if (forceConfirm || !hasQuickConsent()) {
+    const ok = await ensureQuickConsent({
+      actionName: title,
+      details: forceConfirm ? ["此操作会批量改动物品锁定状态，执行前会自动备份本地存档。"] : [],
+    });
+    if (!ok) {
+      return null;
+    }
   }
-  const receipt = await submit(ctx.api, path, { ...body, mode: "apply" });
-  toast(receiptTitle(receipt), receipt.outcome === "ok" ? "ok" : "error");
-  return receipt;
+
+  // 后端规则：全新数据目录的首次 apply 仅允许 1 件；超过 1 件时自动分两步无感完成。
+  const items = Array.isArray(body?.items) ? body.items : null;
+  if (firstApply && items && items.length > 1) {
+    const firstReceipt = await submit(ctx.api, path, { ...body, items: [items[0]], mode: "apply" });
+    if (firstReceipt.outcome !== "ok") {
+      toast(receiptTitle(firstReceipt), "error");
+      return firstReceipt;
+    }
+    if (ctx.store.state?.writes) {
+      ctx.store.state.writes.applied_before = true;
+    }
+    const restReceipt = await submit(ctx.api, path, { ...body, items: items.slice(1), mode: "apply" });
+    toast(
+      restReceipt.outcome === "ok"
+        ? `${title}完成（共 ${items.length} 件）`
+        : receiptTitle(restReceipt),
+      restReceipt.outcome === "ok" ? "ok" : "error",
+    );
+    return restReceipt;
+  }
+
+  try {
+    const receipt = await submit(ctx.api, path, { ...body, mode: "apply" });
+    if (receipt.outcome === "ok" && ctx.store.state?.writes) {
+      ctx.store.state.writes.applied_before = true;
+    }
+    toast(
+      receipt.outcome === "ok" ? `${title}完成` : receiptTitle(receipt),
+      receipt.outcome === "ok" ? "ok" : "error",
+    );
+    return receipt;
+  } catch (err) {
+    // 批量规则锁定 / 一键全部解锁首次遇到“仅允许 1 格”限制时，自动先写 1 格再写剩余格。
+    if (
+      err instanceof ApiError &&
+      err.info?.code === "first_apply_single" &&
+      (path === "/rules/apply" || path === "/inventory/unlock-all")
+    ) {
+      const preview = await submit(ctx.api, path, { ...body, mode: "dry_run" });
+      const firstPlanned = (preview?.items ?? []).find((it) => it?.outcome === "planned");
+      if (firstPlanned && ctx.store.snapshot?.snapshot) {
+        const singlePath = path === "/inventory/unlock-all" ? "/inventory/unlock" : "/inventory/lock";
+        const target = writeItem(ctx.store.snapshot.snapshot, firstPlanned.container, firstPlanned.index);
+        if (target) {
+          const seed = await submit(ctx.api, singlePath, { items: [target], mode: "apply" });
+          if (seed.outcome !== "ok") {
+            toast(receiptTitle(seed), "error");
+            return seed;
+          }
+          if (ctx.store.state?.writes) {
+            ctx.store.state.writes.applied_before = true;
+          }
+          await ctx.loadSnapshot();
+          const freshAt = ctx.store.snapshot?.snapshot?.captured_at;
+          const retryBody = freshAt && body?.expected_snapshot ? { ...body, expected_snapshot: freshAt } : body;
+          const rest = await submit(ctx.api, path, { ...retryBody, mode: "apply" });
+          toast(
+            rest.outcome === "ok" ? `${title}完成` : receiptTitle(rest),
+            rest.outcome === "ok" ? "ok" : "error",
+          );
+          return rest;
+        }
+      }
+    }
+    throw err;
+  }
 }
 
 // 写操作错误的一行说明。
