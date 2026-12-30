@@ -448,6 +448,15 @@ export function createM14(ctx) {
   renderAll();
 
   return {
+    cards: {
+      cubeCard,
+      growthCard,
+      merchantPlanCard,
+      autoAuctionCard,
+      manualAuctionCard,
+      auctionConfigCard,
+    },
+    refreshOverview,
     mountCraft(panel) {
       replace(panel, el("div", { class: "two-col-grid" }, m16.sections.craftCard, cubeCard), m16.sections.resultBox);
       return {

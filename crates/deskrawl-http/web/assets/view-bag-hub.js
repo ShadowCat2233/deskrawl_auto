@@ -11,7 +11,6 @@ import {
   actionText,
   buildRarityThemeCss,
   filterSlots,
-  formatPower,
   formatValue,
   iconFallbackText,
   isValidIconAsset,
@@ -30,6 +29,8 @@ import {
 } from "./logic.js";
 import { steamFocusFor } from "./steam.js";
 import { previewThenApply } from "./writes.js";
+import { createCharacter } from "./view-character.js";
+import { createM14 } from "./view-m14.js";
 
 const CONTAINER_TEXT = { inventory: "背包", storage: "仓库" };
 
@@ -58,10 +59,17 @@ export function createBagHub(ctx, root) {
   const kpiHost = el("div", { class: "kpi-grid" });
   const blockerHost = el("div", { attrs: { "aria-live": "polite" } });
   const charFold = el("details", { class: "advanced-fold" });
+  const characterHost = el("div", { class: "stack" });
+  const characterView = createCharacter(ctx, characterHost);
   const orgFold = el("details", { class: "advanced-fold" });
+  const tradeFold = el("details", { class: "advanced-fold" });
+  const pendingFold = el("details", { class: "advanced-fold" });
+  const m14 = createM14(ctx);
   const actionCard = el("section", { class: "card stack" });
   const tableCard = el("section", { class: "card" });
   const detailCard = el("aside", { class: "card bag-detail", attrs: { "aria-live": "polite" } });
+  let pendingStatus = null;
+  let pendingError = null;
 
   replace(
     root,
@@ -69,6 +77,8 @@ export function createBagHub(ctx, root) {
     blockerHost,
     charFold,
     orgFold,
+    tradeFold,
+    pendingFold,
     actionCard,
     el("div", { class: "bag-split" }, tableCard, detailCard),
   );
@@ -154,7 +164,7 @@ export function createBagHub(ctx, root) {
     );
   }
 
-  // ---- 折叠条 1：角色属性与已穿戴装备 ----
+  // ---- 折叠条 1：角色属性、已穿戴详情与候选换装对比 ----
   function renderCharFold() {
     const ch = store.character;
     const hero = ch?.hero;
@@ -163,29 +173,57 @@ export function createBagHub(ctx, root) {
     const summaryText = hero
       ? `角色属性与已穿戴装备 · ${hero.class?.label || hero.class?.name || "角色"} Lv ${hero.level ?? "?"} · 已穿戴 ${worn.length} 件`
       : "角色属性与已穿戴装备（连接游戏后查看）";
+    replace(charFold, el("summary", { text: summaryText }), characterHost);
+    characterView.show();
+  }
 
-    const grid = el(
-      "div",
-      { class: "equip-grid" },
-      ...slots.map((s) =>
-        el(
-          "div",
-          { class: "equip-slot" },
-          makeIcon({ asset: s.asset, name: s.name }),
-          el(
-            "div",
-            {},
-            el("div", { class: "small", text: s.name || "空槽" }),
-            el("div", { class: "muted", attrs: { style: "font-size:0.75rem" }, text: `${s.slot_label || s.slot}${s.power?.score != null ? ` · 战力 ${formatPower(s.power.score)}` : ""}` }),
-          ),
-        ),
-      ),
-    );
+  async function refreshPendingTrades() {
+    pendingError = null;
+    try {
+      pendingStatus = await api.get("/m14/auction/status");
+    } catch (err) {
+      pendingStatus = null;
+      pendingError = err?.info?.message || err?.message || "读取待交易状态失败";
+    }
+    renderPendingFold();
+  }
+
+  function renderTradeFold() {
     replace(
-      charFold,
-      el("summary", { text: summaryText }),
-      ch ? grid : el("p", { class: "muted small", text: "连接游戏并进入角色后显示已穿戴装备与参考战力。" }),
+      tradeFold,
+      el("summary", { text: "上架交易所" }),
+      el("div", { class: "stack" }, m14.cards.manualAuctionCard),
     );
+  }
+
+  function renderPendingFold() {
+    const st = pendingStatus || {};
+    const counts = st.open_counts || {};
+    const candidates = Array.isArray(st.candidates) ? st.candidates.filter((c) => c && !c.error) : [];
+    const summary = pendingStatus
+      ? `待交易物品 · 处理中 ${counts.upload_pending ?? 0} · 待挂 Steam ${counts.awaiting_steam_intents ?? 0} · 活跃卖单 ${counts.active_steam_orders ?? 0}`
+      : "待交易物品";
+    const body = pendingError
+      ? el("p", { class: "banner banner-warn small", text: pendingError })
+      : el(
+          "div",
+          { class: "stack" },
+          el("p", {
+            class: "muted small",
+            text: `当前可上架候选 ${candidates.length} 件。完整成交核验与改价将在后续批次补齐。`,
+          }),
+          candidates.length
+            ? el(
+                "ul",
+                { class: "flow-list" },
+                ...candidates.slice(0, 20).map((c) =>
+                  el("li", { class: "flow-item" }, el("span", { text: `格${(c.slot_index ?? 0) + 1} · ${c.base_item_key || c.uid || "物品"}` })),
+                ),
+              )
+            : el("p", { class: "muted small", text: ctx.connected() ? "当前没有待交易候选。" : "连接游戏后显示待交易物品。" }),
+          button("刷新待交易", (e) => ctx.run(e.currentTarget, refreshPendingTrades), { iconName: "refresh" }),
+        );
+    replace(pendingFold, el("summary", { text: summary }), body);
   }
 
   // ---- 折叠条 2：仓库页与自动整理分区 ----
@@ -293,6 +331,29 @@ export function createBagHub(ctx, root) {
         el("div", { class: "storage-pages" }, ...pageCards),
         el("div", { class: "dash-inline-fields" }, ...zoneFields),
       ),
+    );
+  }
+
+  async function lockChecked(btnNode) {
+    const items = [];
+    for (const index of checkedBag) {
+      const target = writeItem(store.snapshot?.snapshot, "inventory", index);
+      if (target) items.push(target);
+    }
+    for (const index of checkedStorage) {
+      const target = writeItem(store.snapshot?.snapshot, "storage", index);
+      if (target) items.push(target);
+    }
+    if (!items.length) {
+      toast("请先勾选要锁定的物品。", "info");
+      return;
+    }
+    await ctx.run(btnNode, () =>
+      previewThenApply(ctx, {
+        path: "/inventory/lock",
+        body: { items },
+        title: `锁定所选（${items.length}）`,
+      }),
     );
   }
 
@@ -412,6 +473,11 @@ export function createBagHub(ctx, root) {
                 }),
               ),
             { kind: "danger-ghost", disabled: !allowed || busy },
+          ),
+          button(
+            `锁定所选 (${checkedBag.size + checkedStorage.size})`,
+            (e) => lockChecked(e.currentTarget),
+            { iconName: "lock", disabled: !allowed || busy || checkedBag.size + checkedStorage.size === 0 },
           ),
           button(`移入仓库 (${checkedBag.size})`, (e) => moveChecked(e.currentTarget, "deposit"), { disabled: !allowed || busy || checkedBag.size === 0 }),
           button(`取回背包 (${checkedStorage.size})`, (e) => moveChecked(e.currentTarget, "withdraw"), { disabled: !allowed || busy || checkedStorage.size === 0 }),
@@ -664,6 +730,8 @@ export function createBagHub(ctx, root) {
     renderBlockers();
     renderCharFold();
     renderOrgFold();
+    renderTradeFold();
+    renderPendingFold();
     renderActionCard();
     renderTable();
     renderDetail();
@@ -683,6 +751,8 @@ export function createBagHub(ctx, root) {
       if (ctx.connected()) {
         ctx.loadStorage();
         ctx.loadCharacter();
+        m14.refreshOverview().catch(() => {});
+        refreshPendingTrades();
       }
       renderAll();
     },

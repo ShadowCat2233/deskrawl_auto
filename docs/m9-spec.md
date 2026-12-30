@@ -60,7 +60,7 @@ M9 分三步：
 - **托盘**：
   - 图标沿用应用图标；
   - 菜单：显示/隐藏窗口、连接游戏、断开、刷新快照、退出；
-  - `settings.window.close_to_tray`（默认 `false`）为 `true` 时，关闭窗口只隐藏到托盘。
+  - `settings.window.close_to_tray`（默认 `true`）为 `true` 时，关闭窗口只隐藏到托盘；无托盘时最小化窗口，不退出进程。为 `false` 时关闭窗口会退出。
 - **老板键**：
   - `settings.hotkeys.toggle_window`，默认 `null`（不注册）；
   - 格式如 `Ctrl+Alt+D`，按下时切换窗口的显示与隐藏；

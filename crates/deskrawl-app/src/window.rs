@@ -207,7 +207,7 @@ impl Geometry {
             width: clamp_edge(self.size.width, MIN_WINDOW_WIDTH),
             height: clamp_edge(self.size.height, MIN_WINDOW_HEIGHT),
             maximized,
-            close_to_tray: false,
+            close_to_tray: true,
         }
     }
 }
@@ -337,8 +337,12 @@ pub fn run(
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
                     save(&geometry, &window);
-                    if tray.is_some() && app.settings().window.close_to_tray {
-                        window.set_visible(false);
+                    if app.settings().window.close_to_tray {
+                        if tray.is_some() {
+                            window.set_visible(false);
+                        } else {
+                            window.set_minimized(true);
+                        }
                     } else {
                         shutdown.trigger();
                         *control_flow = ControlFlow::Exit;

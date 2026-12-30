@@ -4,6 +4,7 @@ import { ensureQuickConsent } from "./consent.js";
 import { button, confirmDialog, el, field, replace, select, toast } from "./dom.js";
 import {
   gemRecipeOptions,
+  merchantBuyCapability,
   parseIntClamped,
   presetDraftFromConfig,
   presetSelectOptions,
@@ -39,7 +40,7 @@ export function createM16Sections(ctx, root, { mount = true } = {}) {
   const resultHost = el("div", { class: "m16-result-host" });
   const m16Banner = el("p", {
     class: "muted small",
-    text: "支持本地角色与已开启写入权限的在线角色；每次写入前均会自动完整备份本地存档。",
+    text: "制作与技能在门禁允许时可执行；神秘商人购买仅本地角色。每次写入前均会自动完整备份本地存档。",
   });
 
   if (mount && root) {
@@ -477,9 +478,13 @@ export function createM16Sections(ctx, root, { mount = true } = {}) {
 
   function renderMerchant() {
     if (!ctx.connected()) {
-      replace(merchantCard, el("h2", { text: "神秘商人自动购买" }), el("p", { class: "muted", text: "连接游戏后自动读取商人报价并支持一键购买（支持在线与本地角色）。" }));
+      replace(merchantCard, el("h2", { text: "神秘商人自动购买" }), el("p", { class: "muted", text: "连接游戏后可读取商人报价。真实购买仅本地角色可用。" }));
       return;
     }
+    const capability = merchantBuyCapability({
+      connected: true,
+      online: ctx.store?.state?.writes?.online === true,
+    });
     const s = merchantState || { enabled: false, quotes: [], pending: null, budget: null };
     const currencyInput = el("input", {
       type: "text",
@@ -520,7 +525,7 @@ export function createM16Sections(ctx, root, { mount = true } = {}) {
         el("h2", { text: "神秘商人自动购买" }),
         button("刷新报价与预算", (e) => ctx.run(e.currentTarget, refreshMerchant), { iconName: "refresh", kind: "ghost" }),
       ),
-      el("p", { class: "muted small", text: "支持本地与已开启写入权限的在线角色。逐件备份并核对货币类型，绝不花错金币。" }),
+      el("p", { class: capability.canBuy ? "muted small" : "banner banner-warn small", text: `${capability.reason} 逐件备份并核对货币类型，绝不花错金币。` }),
       el(
         "div",
         { class: "dash-inline-fields" },
@@ -606,7 +611,7 @@ export function createM16Sections(ctx, root, { mount = true } = {}) {
               }
             });
           },
-          { kind: "primary", disabled: running || Boolean(s.pending) || !hasAffordable },
+          { kind: "primary", disabled: running || Boolean(s.pending) || !hasAffordable || !capability.canBuy },
         ),
       ),
     );

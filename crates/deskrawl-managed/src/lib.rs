@@ -50,7 +50,7 @@ pub use deep::observe::{OBSERVE_CATEGORY_KEYS, observe_gain, observe_snapshot};
 pub use deep::settings::{
     DeathPolicy, DeepSettings, DispositionAction, DispositionSettings, EquipUpgradeSettings,
     FarmPriority, FarmStrategy, GameEnumTables, ObserveMissAction, OverflowPolicy, SlotEquipMode,
-    SlotEquipPref,
+    SlotEquipPref, canonical_equip_slot_id,
 };
 pub use deep::target::{
     DIFFICULTY_RETRY_COOLDOWN_MS, PRIORITY_RETRY_COOLDOWN_MS, choose_next_target,

@@ -142,7 +142,7 @@ trait GameBackend: Send + Sync {
   "monitor": { "enabled": false, "interval_secs": 5 },
   "network": { "enabled": true },
   "adapt": { "sources": [] },
-  "window": { "x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": false },
+  "window": { "x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": true },
   "writes": { "allow_online": false },
   "update": { "repository": "", "auto_check": false },
   "hotkeys": { "toggle_window": null }
