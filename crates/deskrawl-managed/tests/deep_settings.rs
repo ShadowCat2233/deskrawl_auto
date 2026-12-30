@@ -729,6 +729,51 @@ fn return_on_full_chests_and_world_boss_difficulty_validate() {
 }
 
 #[test]
+fn legacy_slot_pref_keys_migrate_to_equip_slot_id() {
+    let value = serde_json::json!({
+        "deep": {
+            "equip_upgrade": {
+                "slot_prefs": {
+                    "Legs": {"mode": "skip"},
+                    "Amulet": {"mode": "legendary_only", "legendary_base": "neck_a", "allow_transition": true},
+                    "Bracers": {"mode": "skip"},
+                    "Cloak": {"mode": "skip"},
+                    "Pants": {"mode": "unrestricted"}
+                },
+                "skip_slots": ["Legs", "Pants", "Cloak"]
+            }
+        }
+    });
+    let settings = ManagedSettings::from_value(&value).unwrap();
+    let eq = &settings.deep.equip_upgrade;
+    assert!(eq.slot_prefs.contains_key("Pants"));
+    assert_eq!(
+        eq.slot_prefs["Pants"].mode,
+        deskrawl_managed::SlotEquipMode::Unrestricted
+    );
+    assert!(eq.slot_prefs.contains_key("Necklace"));
+    assert!(eq.slot_prefs.contains_key("Gloves"));
+    assert!(eq.slot_prefs.contains_key("Back"));
+    assert!(!eq.slot_prefs.contains_key("Legs"));
+    assert!(!eq.slot_prefs.contains_key("Amulet"));
+    assert!(!eq.slot_prefs.contains_key("Bracers"));
+    assert!(!eq.slot_prefs.contains_key("Cloak"));
+    assert_eq!(eq.skip_slots, vec!["Pants".to_owned(), "Back".to_owned()]);
+    let mut catalog = tables();
+    catalog.equip_slot_id.extend([
+        ("Pants".to_owned(), 3),
+        ("Necklace".to_owned(), 8),
+        ("Shoulder".to_owned(), 9),
+        ("Gloves".to_owned(), 10),
+        ("Back".to_owned(), 11),
+    ]);
+    settings
+        .deep
+        .validate_with_catalog(&catalog, false)
+        .unwrap();
+}
+
+#[test]
 fn observe_settings_validate_categories_and_switch_map() {
     let ok = DeepSettings {
         observe_stars: true,

@@ -51,6 +51,21 @@ export function gemCraftCanSubmit({ overview, selectedOutput, times, confirmChec
   return { ok: true, reason: "" };
 }
 
+/** 神秘商人购买能力：仅本地角色可买；在线角色由游戏原生拒绝。 */
+export function merchantBuyCapability({ connected, online }) {
+  if (!connected) {
+    return { canBuy: false, localOnly: true, reason: "连接游戏后可查看报价并购买。" };
+  }
+  if (online) {
+    return {
+      canBuy: false,
+      localOnly: true,
+      reason: "在线角色的神秘商人购买会被游戏拒绝，当前仅本地角色可购买。",
+    };
+  }
+  return { canBuy: true, localOnly: true, reason: "当前为本地角色，可执行真实购买。" };
+}
+
 /** 神秘商人自动购买执行可提交判定。 */
 export function merchantRunCanSubmit({ overview, confirmChecked, maxCount, maxUnitPrice, running = false }) {
   if (running) return { ok: false, reason: "正在执行中，请稍候" };

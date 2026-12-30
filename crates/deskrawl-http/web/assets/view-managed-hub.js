@@ -12,21 +12,8 @@ import { isActive, managedActions, managedStatusText, roundReceiptTitle } from "
 import { mapLabel, normalMaps } from "./quick.js";
 import { buildStarterRules } from "./presets.js";
 import { createM16Sections } from "./view-m16.js";
-
-const EQUIP_PREF_SLOTS = [
-  { key: "Weapon", label: "武器", hints: ["weapon", "sword", "bow", "staff", "axe", "mace", "dagger", "wand", "spear", "crossbow", "blade", "hammer", "orb", "scythe", "剑", "弓", "杖", "斧", "锤", "匕", "弩", "枪", "刃", "镰", "法球", "魔杖", "巨剑"] },
-  { key: "Helm", label: "头盔", hints: ["helm", "hood", "crown", "hat", "mask", "circlet", "cap", "头盔", "兜帽", "王冠", "之冠", "面具", "头饰", "帽"] },
-  { key: "Chest", label: "胸甲", hints: ["chest", "armor", "robe", "plate", "tunic", "vest", "cuirass", "mail", "胸甲", "法袍", "战甲", "长袍", "护甲", "铠甲", "外衣"] },
-  { key: "Legs", label: "裤子", hints: ["leg", "pant", "greave", "trouser", "cuish", "护腿", "裤", "腿甲"] },
-  { key: "Boots", label: "靴子", hints: ["boot", "shoe", "sandal", "step", "tread", "靴", "鞋", "足"] },
-  { key: "Belt", label: "腰带", hints: ["belt", "sash", "girdle", "cord", "waist", "腰带", "束带", "腰"] },
-  { key: "Ring1", label: "戒指 1", hints: ["ring", "band", "signet", "loop", "戒", "指环"] },
-  { key: "Ring2", label: "戒指 2", hints: ["ring", "band", "signet", "loop", "戒", "指环"] },
-  { key: "Amulet", label: "项链", hints: ["amulet", "neck", "pendant", "talisman", "charm", "choker", "项链", "吊坠", "护符", "坠"] },
-  { key: "Bracers", label: "护腕", hints: ["bracer", "wrist", "vambrace", "armguard", "护腕", "腕甲", "臂甲"] },
-  { key: "Gloves", label: "手套", hints: ["glove", "gauntlet", "mitt", "hand", "grip", "手套", "护手", "手甲"] },
-  { key: "Cloak", label: "披风", hints: ["cloak", "cape", "mantle", "shroud", "wing", "披风", "斗篷", "披肩", "羽翼"] },
-];
+import { createM14 } from "./view-m14.js";
+import { EQUIP_PREF_SLOTS, migrateSkipSlots, migrateSlotPrefs } from "./equip-slots.js";
 
 const DISP_ACTIONS = [
   { value: "keep", label: "保留" },
@@ -97,6 +84,7 @@ export function createManagedHub(ctx, root) {
   let localRunStartMs = null;
 
   const m16 = createM16Sections(ctx, null, { mount: false });
+  const m14 = createM14(ctx);
   let m16SyncedPid = null;
   let openPickerSlotKey = null;
 
@@ -113,11 +101,15 @@ export function createManagedHub(ctx, root) {
   });
   const growthModule = el("details", {
     class: "module-card",
-    on: { toggle: () => { if (growthModule.open && ctx.connected()) m16.refreshSkills().catch(() => {}); } },
+    on: { toggle: () => { if (growthModule.open) { if (ctx.connected()) m16.refreshSkills().catch(() => {}); m14.refreshOverview().catch(() => {}); } } },
   });
   const craftModule = el("details", {
     class: "module-card",
     on: { toggle: () => { if (craftModule.open && ctx.connected()) m16.refreshCraft().catch(() => {}); } },
+  });
+  const auctionModule = el("details", {
+    class: "module-card",
+    on: { toggle: () => { if (auctionModule.open) m14.refreshOverview().catch(() => {}); } },
   });
   const lootCard = el("section", { class: "card", attrs: { "aria-label": "本次托管累计掉落" } });
   const flowCard = el("section", { class: "card", attrs: { "aria-label": "当前流程与记录" } });
@@ -128,7 +120,7 @@ export function createManagedHub(ctx, root) {
     el(
       "div",
       { class: "mg-columns" },
-      el("div", { class: "mg-left" }, saveBar, farmModule, dispModule, monitorModule, equipModule, merchantModule, growthModule, craftModule),
+      el("div", { class: "mg-left" }, saveBar, farmModule, dispModule, monitorModule, equipModule, merchantModule, growthModule, craftModule, auctionModule),
       el("aside", { class: "mg-right" }, lootCard, flowCard),
     ),
   );
@@ -189,10 +181,10 @@ export function createManagedHub(ctx, root) {
         equip_upgrade: {
           enabled: Boolean(eq.enabled),
           min_power_gain: eq.min_power_gain ?? 1,
-          skip_slots: Array.isArray(eq.skip_slots) ? [...eq.skip_slots] : [],
+          skip_slots: migrateSkipSlots(eq.skip_slots),
           legendary_classes: Array.isArray(eq.legendary_classes) ? [...eq.legendary_classes] : [],
           require_counted_affixes: eq.require_counted_affixes !== false,
-          slot_prefs: eq.slot_prefs && typeof eq.slot_prefs === "object" ? JSON.parse(JSON.stringify(eq.slot_prefs)) : {},
+          slot_prefs: migrateSlotPrefs(eq.slot_prefs),
         },
         disposition: {
           enabled: Boolean(dp.enabled),
@@ -1286,13 +1278,13 @@ export function createManagedHub(ctx, root) {
   function renderStaticToolModules() {
     replace(
       merchantModule,
-      makeModuleHeader("04 · 消费金币或灵魂碎片", "神秘商人自动购买", "点击展开查看实时报价与一键购买（支持在线与本地角色）", false),
-      el("div", { class: "module-body" }, m16.sections.merchantCard),
+      makeModuleHeader("04 · 消费金币或灵魂碎片", "神秘商人自动购买", "点击展开查看实时报价与一键购买（仅本地角色；在线购买会被游戏拒绝）", false),
+      el("div", { class: "module-body" }, m16.sections.merchantCard, m14.cards.merchantPlanCard),
     );
     replace(
       growthModule,
-      makeModuleHeader("05 · 角色升级自动切换", "战斗技能预设与成长", "点击展开配置 4 槽战斗技能预设与按等级自动切换", false),
-      el("div", { class: "module-body" }, m16.sections.skillCard),
+      makeModuleHeader("05 · 角色升级自动切换", "战斗技能预设与成长", "点击展开配置战斗技能、天赋与生活技能方案", false),
+      el("div", { class: "module-body" }, m16.sections.skillCard, m14.cards.growthCard),
     );
 
     const runCube = (kind, flagKey, label) =>
@@ -1329,6 +1321,11 @@ export function createManagedHub(ctx, root) {
         ),
         m16.sections.resultBox,
       ),
+    );
+    replace(
+      auctionModule,
+      makeModuleHeader("07 · 拍卖行", "拍卖自动上传与规则", "点击展开配置允许类别、强制保留，并手动执行一轮上传", false),
+      el("div", { class: "module-body stack" }, m14.cards.auctionConfigCard, m14.cards.autoAuctionCard),
     );
   }
 

@@ -529,7 +529,7 @@ impl Default for WindowSettings {
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
             maximized: false,
-            close_to_tray: false,
+            close_to_tray: true,
         }
     }
 }
@@ -660,7 +660,7 @@ mod tests {
                 "monitor": {"enabled": false, "interval_secs": 5, "auto_lock_new": false},
                 "network": {"enabled": true},
                 "adapt": {"sources": [], "auto_check": false},
-                "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": false},
+                "window": {"x": null, "y": null, "width": 1280, "height": 800, "maximized": false, "close_to_tray": true},
                 "writes": {"allow_online": false},
                 "update": {"repository": "", "auto_check": false},
                 "hotkeys": {"toggle_window": null},
@@ -752,6 +752,7 @@ mod tests {
             Settings::from_value(&json!({"schema": 1, "monitor": {"enabled": true}})).unwrap();
         assert!(parsed.monitor.enabled);
         assert_eq!(parsed.monitor.interval_secs, 5);
+        assert!(parsed.window.close_to_tray);
         assert!(Settings::from_value(&json!({"schema": 1, "extra": 1})).is_err());
         assert!(Settings::from_value(&json!({"monitor": {"speed": 1}})).is_err());
         assert!(Settings::from_value(&json!([])).is_err());

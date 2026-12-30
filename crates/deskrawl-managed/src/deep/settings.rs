@@ -213,6 +213,43 @@ impl Default for EquipUpgradeSettings {
     }
 }
 
+/// 旧前端曾使用的错误槽位键 → 游戏 `EquipSlotId` 常量名。
+pub fn canonical_equip_slot_id(name: &str) -> &str {
+    match name {
+        "Legs" => "Pants",
+        "Amulet" => "Necklace",
+        "Bracers" => "Gloves",
+        "Cloak" => "Back",
+        other => other,
+    }
+}
+
+impl EquipUpgradeSettings {
+    /// 把旧配置里的错误槽位键改成 `EquipSlotId` 常量名；新旧键并存时保留新键。
+    pub fn migrate_legacy_slot_keys(&mut self) {
+        let mut migrated = BTreeMap::new();
+        for (key, pref) in std::mem::take(&mut self.slot_prefs) {
+            let canonical = canonical_equip_slot_id(&key).to_owned();
+            if key == canonical {
+                migrated.insert(canonical, pref);
+            } else {
+                migrated.entry(canonical).or_insert(pref);
+            }
+        }
+        self.slot_prefs = migrated;
+
+        let mut seen = BTreeSet::new();
+        let mut skip = Vec::new();
+        for slot in std::mem::take(&mut self.skip_slots) {
+            let canonical = canonical_equip_slot_id(&slot).to_owned();
+            if seen.insert(canonical.clone()) {
+                skip.push(canonical);
+            }
+        }
+        self.skip_slots = skip;
+    }
+}
+
 // `min_power_gain` 的校验已保证有限（非 NaN），手动 `Eq` 以便嵌入需要 `Eq` 的 `ManagedSettings`。
 impl Eq for EquipUpgradeSettings {}
 
@@ -639,8 +676,9 @@ impl DeepSettings {
 
     /// 从 JSON 解析并校验（范围与格式校验）。
     pub fn from_value(value: &serde_json::Value) -> Result<Self, Vec<String>> {
-        let s: Self = serde_json::from_value(value.clone())
+        let mut s: Self = serde_json::from_value(value.clone())
             .map_err(|e| vec![format!("deep 设置格式错误：{e}")])?;
+        s.equip_upgrade.migrate_legacy_slot_keys();
         s.validate()?;
         Ok(s)
     }

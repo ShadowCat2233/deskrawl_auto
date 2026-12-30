@@ -120,8 +120,9 @@ impl ManagedSettings {
 
     /// 由 JSON 解析并校验。
     pub fn from_value(value: &serde_json::Value) -> Result<Self, Vec<String>> {
-        let settings: Self = serde_json::from_value(value.clone())
+        let mut settings: Self = serde_json::from_value(value.clone())
             .map_err(|e| vec![format!("设置格式错误：{e}")])?;
+        settings.deep.equip_upgrade.migrate_legacy_slot_keys();
         settings.validate()?;
         Ok(settings)
     }

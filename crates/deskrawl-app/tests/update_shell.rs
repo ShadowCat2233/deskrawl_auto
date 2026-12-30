@@ -111,17 +111,17 @@ fn update_and_hotkey_settings_round_trip() {
         json!({"repository": "", "auto_check": false})
     );
     assert_eq!(defaults["hotkeys"], json!({"toggle_window": null}));
-    assert_eq!(defaults["window"]["close_to_tray"], false);
+    assert_eq!(defaults["window"]["close_to_tray"], true);
 
     let response = save_settings(&h, |s| {
         s["update"] = json!({"repository": "owner/name", "auto_check": true});
         s["hotkeys"]["toggle_window"] = json!("alt+ctrl+d");
-        s["window"]["close_to_tray"] = json!(true);
+        s["window"]["close_to_tray"] = json!(false);
     });
     assert_eq!(response.status, 200, "{}", response.text());
     let saved = response.json()["settings"].clone();
     assert_eq!(saved["hotkeys"]["toggle_window"], "Ctrl+Alt+D");
-    assert_eq!(saved["window"]["close_to_tray"], true);
+    assert_eq!(saved["window"]["close_to_tray"], false);
     assert_eq!(
         h.desktop.hotkeys.lock().unwrap().last().cloned().flatten(),
         Some("Ctrl+Alt+D".to_owned())
@@ -133,11 +133,11 @@ fn update_and_hotkey_settings_round_trip() {
     // 关闭窗口时保存位置不会改掉 close_to_tray。
     let mut window = h.app.settings().window;
     window.width = 1400;
-    window.close_to_tray = false;
+    window.close_to_tray = true;
     h.app.save_window(window).unwrap();
     let settings = h.app.settings();
     assert_eq!(settings.window.width, 1400);
-    assert!(settings.window.close_to_tray);
+    assert!(!settings.window.close_to_tray);
 
     for bad in [
         json!({"hotkeys": {"toggle_window": "D"}}),

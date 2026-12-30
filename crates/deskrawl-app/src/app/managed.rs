@@ -83,7 +83,14 @@ pub(super) fn load(store: &Store) -> Result<ManagedSlot, AppError> {
     let (doc, status, present) = match store.load(DocumentKind::Managed) {
         Ok(Loaded::Missing) => (ManagedDocument::default(), DocStatus::Ok, false),
         Ok(Loaded::Present(doc)) => match doc.deserialize::<ManagedDocument>() {
-            Ok(doc) if doc.settings.validate().is_ok() => (doc, DocStatus::Ok, true),
+            Ok(mut doc) => {
+                doc.settings.deep.equip_upgrade.migrate_legacy_slot_keys();
+                if doc.settings.validate().is_ok() {
+                    (doc, DocStatus::Ok, true)
+                } else {
+                    (ManagedDocument::default(), DocStatus::Corrupt, true)
+                }
+            }
             _ => (ManagedDocument::default(), DocStatus::Corrupt, true),
         },
         Err(StoreError::Corrupt { .. } | StoreError::Migration { .. }) => {
